@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include "common.h"
 #include "types.h"
+#include "backend.h"
 #include "modules.h"
 #include "bitops.h"
 #include "convert.h"
@@ -27,11 +28,10 @@
 
 #define YESCRYPT_HASH_B64_LEN 43
 
-// The loop kernel is cooperative: one workgroup owns one hash and threads 0 to PWXgather-1 are the
-// four pwxform lanes. A workgroup narrower than that leaves lanes unprocessed and silently computes
-// a wrong digest, so this is a hard floor and not a tuning preference.
+// The register-based cooperative kernel exchanges eight u64 words across eight threads.
+// Smaller workgroups wrap the shuffle indices and silently compute a wrong digest.
 
-#define YESCRYPT_MIN_THREADS 4
+#define YESCRYPT_MIN_THREADS 8
 
 // the only flag bit that changes the shape of the computation, see YESCRYPT_FLAG_RW in the kernel
 
@@ -626,7 +626,7 @@ u32 yescrypt_module_kernel_threads_min (MAYBE_UNUSED const hashconfig_t *hashcon
 
 u32 yescrypt_module_kernel_threads_max (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYBE_UNUSED const user_options_t *user_options, MAYBE_UNUSED const user_options_extra_t *user_options_extra)
 {
-  const u32 kernel_threads_max = (user_options->kernel_threads_chgd == true) ? user_options->kernel_threads : YESCRYPT_THREADS;
+  const u32 kernel_threads_max = (user_options->kernel_threads_chgd == true) ? MAX (user_options->kernel_threads, YESCRYPT_MIN_THREADS) : YESCRYPT_THREADS;
 
   return kernel_threads_max;
 }
@@ -655,6 +655,64 @@ static u64 yescrypt_size_per_accel (const hashes_t *hashes)
   return size_per_accel;
 }
 
+// The memory a device's V buffers may take. scrypt_available_mem () is the same figure for the
+// scrypt helper. What is different here is where it is read: this helper decides the candidate count
+// in the tuning-db block, and backend.c then hands the extra buffer out per work item as the size
+// the hook returns divided by kernel_accel_max. So the count the block writes is the only lever on
+// the V memory, and the budget has to know the fixed buffers at that point. size_fixed_pre is what
+// backend.c sums for exactly that, and both callers here read it, so the seed and the enumeration
+// cannot disagree. They did in the first attempt at this, and every candidate got a slot shorter
+// than its V.
+//
+// host_mem is the backend's per-device host reserve. Only the tuning-db block can work it out, since
+// it alone is handed the device count, so the enumeration passes zero as the scrypt helper does. On
+// a device that shares its memory with the host the seed is therefore the lower of the two, and the
+// enumeration never goes above the seed.
+
+static u64 yescrypt_available_mem (const u32 scrypt_r, const hc_device_param_t *device_param, const u64 host_mem)
+{
+  const u64 device_mem = (device_param->device_available_mem > host_mem) ? device_param->device_available_mem - host_mem : 0;
+
+  const u64 fixed_mem = (128ULL * 1024 * 1024) + device_param->size_fixed_pre;
+
+  const u64 usable_mem = MIN (device_mem, (device_param->device_maxmem_alloc * 4));
+
+  // a device that reports less than the reserve would underflow this on a u64, and the accel
+  // computed from the wrapped value asks for far more memory than the device has
+
+  const u64 available_mem = (usable_mem > fixed_mem) ? usable_mem - fixed_mem : 0;
+
+  // The init and comp kernels keep the 128r byte state in private memory, and it spills. The runtime
+  // allocates that scratch at the first launch, after the V buffers, and sizes it for
+  // device_maxworkgroup_size work items on every processor rather than for our launch. spill_mem in
+  // scrypt_common.c makes the same assumption.
+  //
+  // Two copies of the state plus 2048 bytes stood here, and it is short where it matters most. What
+  // an RTX 4090 reports per work item, against what that gave:
+  //
+  //     r    N       two copies   reported
+  //     4    8192    3072         1424
+  //     4    65536   3072         1688
+  //     8    8192    4096         1504
+  //     8    65536   4096         2888
+  //     16   8192    6144         4496
+  //     16   65536   6144         5384
+  //     32   8192    10240        12968
+  //     32   65536   10240        12968
+  //
+  // It does not scale with r the way two copies of the state do, because past r=16 the state no
+  // longer sits in registers. A third copy covers every one of those, 14336 bytes against 12968 at
+  // r=32, and the room it leaves at a smaller r costs about one percent of a 24 GB card. Under the
+  // two copy figure a launch at N=65536 and r=32 died in cuLaunchKernel(): out of memory on this
+  // card with nothing but the hash to hold.
+
+  const u64 spill_mem = ((3ULL * 128 * scrypt_r) + 2048) * device_param->device_processors * device_param->device_maxworkgroup_size;
+
+  const u64 spill_free = (available_mem > spill_mem) ? available_mem - spill_mem : 0;
+
+  return spill_free;
+}
+
 char *yescrypt_module_extra_tuningdb_block (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYBE_UNUSED const user_options_t *user_options, MAYBE_UNUSED const user_options_extra_t *user_options_extra, const backend_ctx_t *backend_ctx, MAYBE_UNUSED const hashes_t *hashes, const u32 device_id, const u32 kernel_accel_user)
 {
   hc_device_param_t *device_param = &backend_ctx->devices_param[device_id];
@@ -669,14 +727,13 @@ char *yescrypt_module_extra_tuningdb_block (MAYBE_UNUSED const hashconfig_t *has
 
   const u32 device_processors = device_param->device_processors;
 
-  const u64 fixed_mem = (128 * 1024 * 1024); // some storage we need for pws[], tmps[], and others
+  const u32 scrypt_r = (hashes->salts_buf[0].scrypt_r == 0) ? hashes->st_salts_buf[0].scrypt_r : hashes->salts_buf[0].scrypt_r;
 
-  const u64 usable_mem = MIN (device_param->device_available_mem, (device_param->device_maxmem_alloc * 4));
+  // Unified memory must also leave room for the backend's per-device host reserve.
 
-  // a device that reports less than the reserve would underflow this on a u64, and the accel
-  // computed from the wrapped value asks for far more memory than the device has
+  const u64 host_mem = (device_param->device_host_unified_memory == 1) ? BACKEND_HOST_MEM_RESERVE / backend_ctx->backend_devices_active : 0;
 
-  const u64 available_mem = (usable_mem > fixed_mem) ? usable_mem - fixed_mem : 0;
+  const u64 spill_free = yescrypt_available_mem (scrypt_r, device_param, host_mem);
 
   u32 kernel_accel_new;
 
@@ -686,9 +743,12 @@ char *yescrypt_module_extra_tuningdb_block (MAYBE_UNUSED const hashconfig_t *has
   }
   else
   {
-    kernel_accel_new = (u32) (available_mem / size_per_accel);
+    kernel_accel_new = (u32) (spill_free / size_per_accel);
 
-    // there is no TMTO to fall back on here, so leave a margin rather than trying to reclaim it later
+    // The margin stays. The spill reserve above is a model of what the runtime allocates at the
+    // first launch, after the V buffers, and it is a model: what it leaves out is not a buffer
+    // anyone sized, so nothing further down can give it back and the launch fails with out of
+    // memory. Measured by removing it, where an RTX 4090 lost every run at N=65536 and above.
 
     kernel_accel_new = (kernel_accel_new * 94) / 100;
 
@@ -727,7 +787,22 @@ u64 yescrypt_module_extra_buffer_size (MAYBE_UNUSED const hashconfig_t *hashconf
 {
   const u64 size_per_accel = yescrypt_size_per_accel (hashes);
 
-  const u64 size_yescrypt = device_param->kernel_accel_max * size_per_accel;
+  u64 size_yescrypt = device_param->kernel_accel_max * size_per_accel;
+
+  // The self-test runs one candidate at the self-test hash's N, which can be larger than the
+  // target's. It sits in the first of the four parts backend.c splits this into, and that part gets
+  // kernel_accel_max / 4 shares of the size, at least one.
+
+  if ((hashconfig->opts_type & OPTS_TYPE_SELF_TEST_DISABLE) == 0)
+  {
+    const u64 size_st = 128ULL * hashes->st_salts_buf[0].scrypt_r * hashes->st_salts_buf[0].scrypt_N;
+
+    const u64 accel_max = MAX (device_param->kernel_accel_max, 1);
+
+    const u64 shares = MAX (accel_max / 4, 1);
+
+    size_yescrypt = MAX (size_yescrypt, accel_max * CEILDIV (size_st, shares));
+  }
 
   return size_yescrypt;
 }
@@ -767,6 +842,7 @@ u64 yescrypt_module_extra_tmp_size (MAYBE_UNUSED const hashconfig_t *hashconfig,
   // in general, since we compile the kernel based on N, r, p and the yescrypt flags, so the JIT can
   // optimize it, we can't have other configuration settings
   // we need to check that all hashes have the same settings
+  // The kernels read N at run time, but from the first salt, and V is sized for one N.
 
   for (u32 i = 1; i < hashes->salts_cnt; i++)
   {
@@ -782,6 +858,9 @@ u64 yescrypt_module_extra_tmp_size (MAYBE_UNUSED const hashconfig_t *hashconfig,
 
     yescrypt_esalt_params (hashes, esalt_size, hashes->salts_buf[i].digests_offset, &ye_flags_i, &ye_t_i);
 
+    // t no longer reaches the kernel, but an association attack runs the iterations of the first
+    // salt for every item, so it still has to match.
+
     if ((ye_flags != ye_flags_i) || (ye_t != ye_t_i))
     {
       return (1ULL << 63) + i;
@@ -793,8 +872,10 @@ u64 yescrypt_module_extra_tmp_size (MAYBE_UNUSED const hashconfig_t *hashconfig,
 
   if ((hashconfig->opts_type & OPTS_TYPE_SELF_TEST_DISABLE) == 0)
   {
-    if ((scrypt_N != hashes->st_salts_buf[0].scrypt_N)
-     || (scrypt_r != hashes->st_salts_buf[0].scrypt_r)
+    // The kernels read N from the salt, see YESCRYPT_SALT_N in inc_hash_yescrypt.h, so only r and p
+    // have to match.
+
+    if ((scrypt_r != hashes->st_salts_buf[0].scrypt_r)
      || (scrypt_p != hashes->st_salts_buf[0].scrypt_p))
     {
       return (1ULL << 62);
@@ -810,7 +891,6 @@ u64 yescrypt_module_extra_tmp_size (MAYBE_UNUSED const hashconfig_t *hashconfig,
 
 char *yescrypt_module_jit_build_options (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYBE_UNUSED const user_options_t *user_options, MAYBE_UNUSED const user_options_extra_t *user_options_extra, MAYBE_UNUSED const hashes_t *hashes, MAYBE_UNUSED const hc_device_param_t *device_param, const u64 esalt_size)
 {
-  const u32 scrypt_N = (hashes->salts_buf[0].scrypt_N == 0) ? hashes->st_salts_buf[0].scrypt_N : hashes->salts_buf[0].scrypt_N;
   const u32 scrypt_r = (hashes->salts_buf[0].scrypt_r == 0) ? hashes->st_salts_buf[0].scrypt_r : hashes->salts_buf[0].scrypt_r;
   const u32 scrypt_p = (hashes->salts_buf[0].scrypt_p == 0) ? hashes->st_salts_buf[0].scrypt_p : hashes->salts_buf[0].scrypt_p;
 
@@ -819,26 +899,29 @@ char *yescrypt_module_jit_build_options (MAYBE_UNUSED const hashconfig_t *hashco
 
   yescrypt_esalt_params (hashes, esalt_size, 0, &ye_flags, &ye_t);
 
-  // The kernel only ever needs the rounded-up rw count. t is passed alongside it because it is what
-  // the kernel cache key uses to tell two otherwise identical configurations apart.
+  // t does not reach the kernel: the second loop runs for the iterations the host launches, and
+  // salt_iter carries its length for each hash, see yescrypt_calc_nloop_all (). N is built in where
+  // the self-test hash has the target's N or no self-test runs, and read from the salt otherwise,
+  // see YESCRYPT_KERNEL_N in inc_hash_yescrypt.h.
 
-  const u64 Nloop_all = yescrypt_calc_nloop_all (scrypt_N, scrypt_p, ye_t, ye_flags);
+  const u32 scrypt_N = (hashes->salts_buf[0].scrypt_N == 0) ? hashes->st_salts_buf[0].scrypt_N : hashes->salts_buf[0].scrypt_N;
 
-  const u64 Nloop_rw = ((ye_flags & YESCRYPT_FLAG_RW) != 0) ? (Nloop_all / scrypt_p) : 0;
+  const bool n_built_in = ((hashconfig->opts_type & OPTS_TYPE_SELF_TEST_DISABLE) != 0) || (hashes->st_salts_buf[0].scrypt_N == scrypt_N);
 
-  const u64 Nloop_rw_even = (Nloop_rw + 1) & ~(u64) 1;
+  char n_option[32];
+
+  n_option[0] = 0;
+
+  if (n_built_in == true) snprintf (n_option, sizeof (n_option), " -D YESCRYPT_N=%u", scrypt_N);
 
   const u64 state_cnt4 = 32ULL * scrypt_r;
 
   const u32 expected_threads = yescrypt_expected_threads (hashconfig, user_options, user_options_extra, device_param);
 
-  // X can live in registers instead of local memory. Thread lid keeps every u64 of it whose
-  // index is lid modulo the thread count, which only works when 16r divides evenly by that
-  // count. Real hashes all have an even r, so this is the normal case and the block below is
-  // the fallback. It leaves local memory holding the Sbox and one u64 per thread for the lane
-  // exchange, instead of the Sbox and the whole 128r block.
+  // Register shuffles require a power-of-two workgroup within one 32-lane warp.
+  // The 16r words must also divide evenly across the threads.
 
-  const bool x_in_regs = (((16 * scrypt_r) % expected_threads) == 0);
+  const bool x_in_regs = (expected_threads >= 8) && (expected_threads <= 32) && ((expected_threads & (expected_threads - 1)) == 0) && (((16 * scrypt_r) % expected_threads) == 0);
 
   const u64 lds_x = (x_in_regs == true) ? (8ULL * expected_threads) : (128ULL * scrypt_r);
 
@@ -869,21 +952,17 @@ char *yescrypt_module_jit_build_options (MAYBE_UNUSED const hashconfig_t *hashco
 
   hc_asprintf (&jit_build_options,
     "-D FIXED_LOCAL_SIZE=%u"
-    " -D YESCRYPT_N=%u"
+    "%s"
     " -D YESCRYPT_R=%u"
     " -D YESCRYPT_P=%u"
-    " -D YESCRYPT_T=%u"
     " -D YESCRYPT_FLAGS=0x%03x"
-    " -D YESCRYPT_NLOOP_RW=%" PRIu64
     " -D YESCRYPT_STATE_CNT4=%" PRIu64
     "%s",
     expected_threads,
-    scrypt_N,
+    n_option,
     scrypt_r,
     scrypt_p,
-    ye_t,
     ye_flags,
-    Nloop_rw_even,
     state_cnt4,
     placement);
 

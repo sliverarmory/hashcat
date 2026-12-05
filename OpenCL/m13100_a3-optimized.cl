@@ -32,12 +32,14 @@
 
 typedef struct krb5tgs
 {
-  u32 account_info[512];
+  u32 raw_token[512];
   u32 checksum[4];
   u32 edata2[5120];
   u32 edata2_len;
   u32 format;
 
+  u32 user[128];
+  u32 realm[128];
 } krb5tgs_t;
 
 DECLSPEC void hmac_md5_pad (PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, PRIVATE_AS u32 *ipad, PRIVATE_AS u32 *opad)
@@ -153,7 +155,7 @@ DECLSPEC int decrypt_and_check (LOCAL_AS u32 *S, PRIVATE_AS u32 *data, GLOBAL_AS
 
   j = rc4_next_12_global (S, i, j, edata2 + 3, out1, lid); i += 12;
 
-  if (((out1[1] & 0x00ffffff) != 0x00000503) && (out1[1] != 0x050307A0)) return 0;
+  if (((out1[1] & 0x00ffffff) != 0x00000503) && (out1[1] != 0x050307A0) && ((out1[1] & 0x0000ffff) != 0x00000005) && (out1[1] != 0x00050307)) return 0;
 
   rc4_init_128 (S, data, lid);
 

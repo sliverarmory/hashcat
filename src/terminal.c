@@ -399,17 +399,38 @@ static void keypress_seek (hashcat_ctx_t *hashcat_ctx, const int direction, cons
   if (quiet == false) send_prompt (hashcat_ctx);
 }
 
+// The statuses of a session that is not attacking yet: autodetect, the kernel builds, the self-test
+// and autotune, the last two again for every later round of a queue.
+
+static bool keypress_too_early (const u32 devices_status)
+{
+  if (devices_status == STATUS_INIT)       return true;
+  if (devices_status == STATUS_AUTODETECT) return true;
+  if (devices_status == STATUS_SELFTEST)   return true;
+  if (devices_status == STATUS_AUTOTUNE)   return true;
+
+  return false;
+}
+
 static void keypress (hashcat_ctx_t *hashcat_ctx)
 {
   status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
   user_options_t *user_options = hashcat_ctx->user_options;
 
-  // this is required, because some of the variables down there are not initialized at that point
-  while (status_ctx->devices_status == STATUS_INIT) usleep (100000);
-
   const bool quiet = user_options->quiet;
 
+  // The terminal leaves canonical mode before the wait below rather than after it. Startup takes a
+  // while, a cold kernel cache makes it a minute or more, and a key pressed in that window used to
+  // be echoed into the output and then thrown away: canonical mode holds a line until a newline
+  // arrives, and turning ICANON off does not hand the partial line to read (). So a user who hit q
+  // while hashcat was still compiling saw a stray q in the log, no quit, and had to send a signal.
+  // With the mode changed first the key waits in the input queue, and the loop acts on it as soon as
+  // the attack is running.
+
   tty_break ();
+
+  // this is required, because some of the variables down there are not initialized at that point
+  while (status_ctx->devices_status == STATUS_INIT) usleep (100000);
 
   while (status_ctx->shutdown_outer == false)
   {
@@ -423,6 +444,15 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
     // arrows, so those two keys do nothing here, not even redraw the prompt.
 
     if ((ch == TTY_KEY_UP) || (ch == TTY_KEY_DOWN)) continue;
+
+    // A key that arrives while the session is still starting is held until the attack runs. The wait
+    // above ends when the status leaves STATUS_INIT, which the self-test or autotune does long before
+    // the attack, and autodetect leaves it before that wait even begins. The commands below are for a
+    // running attack, and myquit () refuses any other session, so a q would be read and dropped.
+
+    while ((status_ctx->shutdown_outer == false) && (keypress_too_early (status_ctx->devices_status) == true)) usleep (100000);
+
+    if (status_ctx->shutdown_outer == true) break;
 
     //https://github.com/hashcat/hashcat/issues/302
     //#if defined (_POSIX)
@@ -1097,6 +1127,15 @@ void hash_info_single_json (json_ctx_t *js, hashcat_ctx_t *hashcat_ctx, user_opt
 
       json_kv_string (js, "salt_type", t_salt_desc);
 
+      if (hashconfig->salt_type == SALT_TYPE_GENERIC)
+      {
+        const char *t_salt_enc = "plain";
+        if (hashconfig->opts_type & OPTS_TYPE_ST_HEX) t_salt_enc = "HEX";
+        else if (hashconfig->opts_type & OPTS_TYPE_ST_BASE64) t_salt_enc = "BASE64";
+
+        json_kv_string (js, "salt_encoding", t_salt_enc);
+      }
+
       if (hashconfig->salt_type == SALT_TYPE_GENERIC || hashconfig->salt_type == SALT_TYPE_EMBEDDED)
       {
         u32 t_salt_min = hashconfig->salt_min;
@@ -1114,6 +1153,8 @@ void hash_info_single_json (json_ctx_t *js, hashcat_ctx_t *hashcat_ctx, user_opt
         json_kv_uint (js, "salt_len_min", t_salt_min);
         json_kv_uint (js, "salt_len_max", t_salt_max);
       }
+
+      if (hashconfig->combined_len_max > 0) json_kv_uint (js, "combined_len_max", hashconfig->combined_len_max);
     }
 
     if ((hashconfig->has_pure_kernel) && (hashconfig->has_optimized_kernel))
@@ -1385,6 +1426,15 @@ void hash_info_single (hashcat_ctx_t *hashcat_ctx, user_options_extra_t *user_op
 
       event_log_info (hashcat_ctx, "  Salt.Type...........: %s", t_salt_desc);
 
+      if (hashconfig->salt_type == SALT_TYPE_GENERIC)
+      {
+        const char *t_salt_enc = "plain";
+        if (hashconfig->opts_type & OPTS_TYPE_ST_HEX) t_salt_enc = "HEX";
+        else if (hashconfig->opts_type & OPTS_TYPE_ST_BASE64) t_salt_enc = "BASE64";
+
+        event_log_info (hashcat_ctx, "  Salt.Encoding.......: %s", t_salt_enc);
+      }
+
       if (hashconfig->salt_type == SALT_TYPE_GENERIC || hashconfig->salt_type == SALT_TYPE_EMBEDDED)
       {
         u32 t_salt_min = hashconfig->salt_min;
@@ -1402,6 +1452,8 @@ void hash_info_single (hashcat_ctx_t *hashcat_ctx, user_options_extra_t *user_op
         event_log_info (hashcat_ctx, "  Salt.Len.Min........: %u", t_salt_min);
         event_log_info (hashcat_ctx, "  Salt.Len.Max........: %u", t_salt_max);
       }
+
+      if (hashconfig->combined_len_max > 0) event_log_info (hashcat_ctx, "  Combined.Len.Max....: %u", hashconfig->combined_len_max);
     }
 
     if ((hashconfig->has_pure_kernel) && (hashconfig->has_optimized_kernel))
@@ -3179,18 +3231,24 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
     cl_uint   opencl_platforms_cnt         = backend_ctx->opencl_platforms_cnt;
     cl_uint  *opencl_platforms_devices_cnt = backend_ctx->opencl_platforms_devices_cnt;
     char    **opencl_platforms_vendor      = backend_ctx->opencl_platforms_vendor;
+    char    **opencl_platforms_name        = backend_ctx->opencl_platforms_name;
     char    **opencl_platforms_version     = backend_ctx->opencl_platforms_version;
 
     for (cl_uint opencl_platforms_idx = 0; opencl_platforms_idx < opencl_platforms_cnt; opencl_platforms_idx++)
     {
       char     *opencl_platform_vendor       = opencl_platforms_vendor[opencl_platforms_idx];
+      char     *opencl_platform_name         = opencl_platforms_name[opencl_platforms_idx];
       char     *opencl_platform_version      = opencl_platforms_version[opencl_platforms_idx];
       cl_uint   opencl_platform_devices_cnt  = opencl_platforms_devices_cnt[opencl_platforms_idx];
 
       // hide empty OpenCL platforms
       if (opencl_platform_devices_cnt == 0) continue;
 
-      const size_t len = event_log_info (hashcat_ctx, "OpenCL API (%s) - Platform #%u [%s]", opencl_platform_version, opencl_platforms_idx + 1, opencl_platform_vendor);
+      // OpenCL is the one API with several platforms, so each platform prints its own API header and
+      // rule, and the platforms and their devices nest under it. Some runtimes fill the version with
+      // their build options, PoCL for one, which is why the rule is measured rather than fixed.
+
+      const size_t len = event_log_info (hashcat_ctx, "OpenCL API (%s)", opencl_platform_version);
 
       char line[HCBUFSIZ_TINY] = { 0 };
 
@@ -3199,6 +3257,21 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
       line[len] = 0;
 
       event_log_info (hashcat_ctx, "%s", line);
+
+      // Two runtimes of one vendor, Mesa's Clover and rusticl for one, report the same vendor and
+      // differ only in their platform name, so the name goes in front of it where it says something
+      // more.
+
+      const bool name_adds = (opencl_platform_name != NULL) && (opencl_platform_name[0] != 0) && (strcmp (opencl_platform_name, "N/A") != 0) && (strcmp (opencl_platform_name, opencl_platform_vendor) != 0);
+
+      if (name_adds == true)
+      {
+        event_log_info (hashcat_ctx, "- Platform #%02u: %s [%s]", opencl_platforms_idx + 1, opencl_platform_name, opencl_platform_vendor);
+      }
+      else
+      {
+        event_log_info (hashcat_ctx, "- Platform #%02u [%s]", opencl_platforms_idx + 1, opencl_platform_vendor);
+      }
 
       if (bridge_ctx->enabled == true)
       {
@@ -3225,7 +3298,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
 
               const char *device_type_desc = ((opencl_device_type & CL_DEVICE_TYPE_CPU) ? "CPU" : ((opencl_device_type & CL_DEVICE_TYPE_GPU) ? "GPU" : "Other"));
 
-              event_log_info (hashcat_ctx, "* Device #%02u -> #%02u: %s, %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
+              event_log_info (hashcat_ctx, "  * Device #%02u -> #%02u: %s, %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
                         device_id + 1, unit_count,
                         device_name,
                         device_type_desc,
@@ -3236,7 +3309,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
             }
             else
             {
-              event_log_info (hashcat_ctx, "* Device #%02u -> #%02u: %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
+              event_log_info (hashcat_ctx, "  * Device #%02u -> #%02u: %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
                         device_id + 1, unit_count,
                         device_name,
                         device_available_mem / 1024 / 1024,
@@ -3249,7 +3322,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
           }
           else
           {
-            event_log_info (hashcat_ctx, "* Device #%02u -> #%02u: %s, skipped",
+            event_log_info (hashcat_ctx, "  * Device #%02u -> #%02u: %s, skipped",
                       device_id + 1, unit_count,
                       device_name);
           }
@@ -3278,7 +3351,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
 
               const char *device_type_desc = ((opencl_device_type & CL_DEVICE_TYPE_CPU) ? "CPU" : ((opencl_device_type & CL_DEVICE_TYPE_GPU) ? "GPU" : "Other"));
 
-              event_log_info (hashcat_ctx, "* Device #%02u: %s, %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
+              event_log_info (hashcat_ctx, "  * Device #%02u: %s, %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
                         device_id + 1,
                         device_name,
                         device_type_desc,
@@ -3289,7 +3362,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
             }
             else
             {
-              event_log_info (hashcat_ctx, "* Device #%02u: %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
+              event_log_info (hashcat_ctx, "  * Device #%02u: %s, %" PRIu64 "/%" PRIu64 " MB (%" PRIu64 " MB allocatable), %uMCU",
                         device_id + 1,
                         device_name,
                         device_available_mem / 1024 / 1024,
@@ -3300,7 +3373,7 @@ void backend_info_compact (hashcat_ctx_t *hashcat_ctx)
           }
           else
           {
-            event_log_info (hashcat_ctx, "* Device #%02u: %s, skipped",
+            event_log_info (hashcat_ctx, "  * Device #%02u: %s, skipped",
                       device_id + 1,
                       device_name);
           }
@@ -3378,12 +3451,18 @@ void status_display_machine_readable (hashcat_ctx_t *hashcat_ctx)
   // would hand over what the human one refuses to print. The keyspace total stays: the operator
   // supplied the wordlist, so it is not news to them.
 
-  const u64 mr_restore_point = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->restore_point;
-  const u64 mr_progress_cur  = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_cur_relative_skip;
+  const u128 mr_restore_point = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->restore_point;
+  const u128 mr_progress_cur  = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_cur_relative_skip;
 
-  printf ("CURKU\t%" PRIu64 "\t", mr_restore_point);
+  // The positions and counts can pass 2^64, and printf has no conversion for them, so they go out as
+  // decimal digits. For a value that fits a u64 they are the digits PRIu64 prints.
 
-  printf ("PROGRESS\t%" PRIu64 "\t%" PRIu64 "\t", mr_progress_cur, hashcat_status->progress_end_relative_skip);
+  char mr_buf1[U128_DEC_SIZE];
+  char mr_buf2[U128_DEC_SIZE];
+
+  printf ("CURKU\t%s\t", u128_to_dec (mr_buf1, mr_restore_point));
+
+  printf ("PROGRESS\t%s\t%s\t", u128_to_dec (mr_buf1, mr_progress_cur), u128_to_dec (mr_buf2, hashcat_status->progress_end_relative_skip));
 
   printf ("RECHASH\t%u\t%u\t", hashcat_status->digests_done, hashcat_status->digests_cnt);
 
@@ -3414,10 +3493,10 @@ void status_display_machine_readable (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
-  printf ("REJECTED\t%" PRIu64 "\t", hashcat_status->progress_rejected);
+  printf ("REJECTED\t%s\t", u128_to_dec (mr_buf1, hashcat_status->progress_rejected));
 
   #ifdef WITH_BRAIN
-  printf ("BRAIN_REJECTED\t%" PRIu64 "\t%" PRIu64 "\t", hashcat_status->brain_rejects_attacks, hashcat_status->brain_rejects_hashes);
+  printf ("BRAIN_REJECTED\t%s\t%" PRIu64 "\t", u128_to_dec (mr_buf1, hashcat_status->brain_rejects_attacks), hashcat_status->brain_rejects_hashes);
   #endif
 
   printf ("UTIL\t");
@@ -3496,9 +3575,12 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
 
   time (&time_now);
 
-  time_t end;
+  // The sum is a u64 rather than a time_t, because a 32-bit time_t ends in January 2038 and the field
+  // is a number, not a date the C library has to format.
 
-  time_t sec_etc = status_get_sec_etc (hashcat_ctx);
+  u64 end;
+
+  const time_t sec_etc = status_get_sec_etc (hashcat_ctx);
 
   if (overflow_check_u64_add (time_now, sec_etc) == true)
   {
@@ -3506,14 +3588,14 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
   }
   else
   {
-    end = time_now + sec_etc;
+    end = (u64) time_now + (u64) sec_etc;
   }
 
   // A few fields are inline fixed-shape tokens the emitter does not model: a percentage printed to
   // two decimals, and the two element [done, total] arrays. They are built into numbuf and emitted
   // raw so their exact spelling is kept, while the emitter owns the object, the commas and the
   // string escaping around them.
-  char numbuf[64];
+  char numbuf[96];
 
   json_ctx_t js;
 
@@ -3538,6 +3620,7 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
   json_kv_string (&js, "guess_mod", hashcat_status->guess_mod);
   json_kv_uint   (&js, "guess_mod_count", hashcat_status->guess_mod_count);
   json_kv_uint   (&js, "guess_mod_offset", hashcat_status->guess_mod_offset);
+  json_kv_uint   (&js, "guess_rules_count", hashcat_status->guess_rules_count);
 
   snprintf (numbuf, sizeof (numbuf), "%.02f", hashcat_status->guess_mod_percent);
   json_key (&js, "guess_mod_percent");
@@ -3556,28 +3639,42 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
 
   // see the note in status_display_machine_readable
 
-  const u64 json_restore_point = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->restore_point;
-  const u64 json_progress_cur  = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_cur_relative_skip;
-  const u64 json_rejected      = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_rejected;
+  const u128 json_restore_point = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->restore_point;
+  const u128 json_progress_cur  = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_cur_relative_skip;
+  const u128 json_rejected      = (pubkey_ctx->enabled == true) ? 0 : hashcat_status->progress_rejected;
 
-  snprintf (numbuf, sizeof (numbuf), "[%" PRIu64 ", %" PRIu64 "]", json_progress_cur, hashcat_status->progress_end_relative_skip);
+  // JSON numbers have no width, so a value past 2^64 is written as the digits it has. json_kv_uint ()
+  // takes a u64, so these go in raw.
+
+  char json_buf1[U128_DEC_SIZE];
+  char json_buf2[U128_DEC_SIZE];
+
+  snprintf (numbuf, sizeof (numbuf), "[%s, %s]", u128_to_dec (json_buf1, json_progress_cur), u128_to_dec (json_buf2, hashcat_status->progress_end_relative_skip));
   json_key (&js, "progress");
   json_raw (&js, numbuf);
 
-  json_kv_uint (&js, "restore_point", json_restore_point);
+  json_key (&js, "restore_point");
+  json_raw (&js, u128_to_dec (json_buf1, json_restore_point));
 
   snprintf (numbuf, sizeof (numbuf), "[%u, %u]", hashcat_status->digests_done, hashcat_status->digests_cnt);
   json_key (&js, "recovered_hashes");
   json_raw (&js, numbuf);
 
+  // Both zero while there is nothing to say, which is how the view reads them too.
+
+  json_kv_uint (&js, "recovered_est_hour", (unsigned long long) hashcat_status->recovered_est_hour);
+  json_kv_uint (&js, "recovered_limit", hashcat_status->recovered_limit);
+
   snprintf (numbuf, sizeof (numbuf), "[%u, %u]", hashcat_status->salts_done, hashcat_status->salts_cnt);
   json_key (&js, "recovered_salts");
   json_raw (&js, numbuf);
 
-  json_kv_uint (&js, "rejected", json_rejected);
+  json_key (&js, "rejected");
+  json_raw (&js, u128_to_dec (json_buf1, json_rejected));
 
   #ifdef WITH_BRAIN
-  json_kv_uint (&js, "brain_rejected_position", hashcat_status->brain_rejects_attacks);
+  json_key (&js, "brain_rejected_position");
+  json_raw (&js, u128_to_dec (json_buf1, hashcat_status->brain_rejects_attacks));
   json_kv_uint (&js, "brain_rejected_candidate", hashcat_status->brain_rejects_hashes);
   #endif
 
@@ -3619,6 +3716,7 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
       const int corespeed   = hm_get_corespeed_with_devices_idx (hashcat_ctx, device_id);
       const int memoryspeed = hm_get_memoryspeed_with_devices_idx (hashcat_ctx, device_id);
       const int buslanes    = hm_get_buslanes_with_devices_idx (hashcat_ctx, device_id);
+      const int busgen      = hm_get_busgen_with_devices_idx (hashcat_ctx, device_id);
       const int64_t power   = hm_get_power_with_devices_idx (hashcat_ctx, device_id);
 
       json_kv_int (&js, "temp",        temp);
@@ -3627,6 +3725,7 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
       json_kv_int (&js, "corespeed",   corespeed);
       json_kv_int (&js, "memoryspeed", memoryspeed);
       json_kv_int (&js, "buslanes",    buslanes);
+      json_kv_int (&js, "busgen",      busgen);
       json_kv_int (&js, "power",       power);
 
       json_object_end (&js);
@@ -3636,7 +3735,8 @@ void status_display_status_json (hashcat_ctx_t *hashcat_ctx)
   json_array_end (&js);
 
   json_kv_uint (&js, "time_start", (u64) status_ctx->runtime_start);
-  json_kv_uint (&js, "estimated_stop", (u64) end);
+  json_kv_uint (&js, "time_running", (u64) (hashcat_status->msec_real / 1000));
+  json_kv_uint (&js, "estimated_stop", end);
 
   json_object_end (&js);
 
@@ -3861,10 +3961,33 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
   }
   */
 
-  event_log_info (hashcat_ctx,
-  "Time.Started.....: %s (%s)",
-  hashcat_status->time_started_absolute,
-  hashcat_status->time_started_relative);
+  // The time since the start includes every pause. After a pause, the time the attack ran is shown
+  // beside it, which is also the time that --runtime counts against its limit.
+
+  if (hashcat_status->msec_paused >= 1000)
+  {
+    const time_t sec_real = (time_t) (hashcat_status->msec_real / 1000);
+
+    struct tm  tm;
+    struct tm *tmp = gmtime_r (&sec_real, &tm);
+
+    char display_real[HCBUFSIZ_TINY];
+
+    format_timer_display (tmp, display_real, sizeof (display_real));
+
+    event_log_info (hashcat_ctx,
+    "Time.Started.....: %s (%s; Runtime: %s)",
+    hashcat_status->time_started_absolute,
+    hashcat_status->time_started_relative,
+    display_real);
+  }
+  else
+  {
+    event_log_info (hashcat_ctx,
+    "Time.Started.....: %s (%s)",
+    hashcat_status->time_started_absolute,
+    hashcat_status->time_started_relative);
+  }
 
   event_log_info (hashcat_ctx,
   "Time.Estimated...: %s (%s)",
@@ -3903,8 +4026,10 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         hashcat_status->guess_base);
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (%s)",
-        hashcat_status->guess_mod);
+        "Guess.Mod........: Rules (%s), %u %s",
+        hashcat_status->guess_mod,
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
 
@@ -3915,7 +4040,9 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         hashcat_status->guess_base);
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (Generated)");
+        "Guess.Mod........: Rules (Generated), %u %s",
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
 
@@ -3932,8 +4059,10 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         "Guess.Base.......: Pipe");
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (%s)",
-        hashcat_status->guess_mod);
+        "Guess.Mod........: Rules (%s), %u %s",
+        hashcat_status->guess_mod,
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
 
@@ -3943,7 +4072,9 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         "Guess.Base.......: Pipe");
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (Generated)");
+        "Guess.Mod........: Rules (Generated), %u %s",
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
 
@@ -4162,8 +4293,10 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         hashcat_status->guess_base);
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (%s)",
-        hashcat_status->guess_mod);
+        "Guess.Mod........: Rules (%s), %u %s",
+        hashcat_status->guess_mod,
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
 
@@ -4174,7 +4307,9 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         hashcat_status->guess_base);
 
       event_log_info (hashcat_ctx,
-        "Guess.Mod........: Rules (Generated)");
+        "Guess.Mod........: Rules (Generated), %u %s",
+        hashcat_status->guess_rules_count,
+        (hashcat_status->guess_rules_count == 1) ? "rule" : "rules");
 
       break;
   }
@@ -4214,7 +4349,8 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     // A feed scoped to one source per round has a queue of rounds and says which one it is on. -a 9 over
     // several wordlists is one round per wordlist, and -a 9 splitting its own hash file is one round per
     // word of the account name. A feed handed every source at once answers 1 of 1 here and says where it
-    // has reached inside Guess.Base instead.
+    // has reached inside Guess.Base instead. The mask feed is the exception: it runs one round per mask,
+    // as -a 3 does, and counts the queue of masks.
 
     case GUESS_MODE_GENERIC:
 
@@ -4303,6 +4439,30 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       break;
   }
 
+  // Progress and Time.Estimated measure the round in progress. With a queue of masks the run is the
+  // whole queue, and these two lines measure that instead. A window given with --skip or --limit is
+  // a position in the queue in base words and there is no candidate count for it here, so the queue
+  // lines are left out rather than shown against a total they do not line up with.
+
+  if ((hashcat_status->queue_keyspace > 0) && (user_options->skip == 0) && (user_options->limit == 0))
+  {
+    const double queue_percent = ((double) hashcat_status->queue_progress_done / (double) hashcat_status->queue_keyspace) * 100;
+
+    char queue_buf1[U128_DEC_SIZE];
+    char queue_buf2[U128_DEC_SIZE];
+
+    event_log_info (hashcat_ctx,
+      "Queue.Keyspace...: %s/%s (%.02f%%)",
+      u128_to_dec (queue_buf1, hashcat_status->queue_progress_done),
+      u128_to_dec (queue_buf2, hashcat_status->queue_keyspace),
+      queue_percent);
+
+    event_log_info (hashcat_ctx,
+      "Queue.Estimated..: %s (%s)",
+      hashcat_status->queue_time_estimated_absolute,
+      hashcat_status->queue_time_estimated_relative);
+  }
+
   if (bridge_ctx->enabled == true)
   {
     status_display_bridge_speed (hashcat_ctx, hashcat_status);
@@ -4340,33 +4500,41 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       hashcat_status->speed_sec_all);
   }
 
+  // A queue of several masks or wordlists also counts the cracks of the queue item running now. The
+  // rounds that -a 9 splits its own hash file into are one attack, so they are not counted apart.
+
+  const bool show_attack = ((hashcat_status->guess_base_count > 1) || (hashcat_status->guess_mod_count > 1)) && (user_options_extra->association_autosplit == false);
+
+  char recovered_buf[HCBUFSIZ_TINY];
+
+  int recovered_len = snprintf (recovered_buf, sizeof (recovered_buf),
+    "%u/%u (%.2f%%) Digests, %u (%.2f%%) new",
+    hashcat_status->digests_done,
+    hashcat_status->digests_cnt,
+    hc_percent_display (hashcat_status->digests_percent),
+    hashcat_status->digests_done_new,
+    hc_percent_display (hashcat_status->digests_percent_new));
+
+  if (show_attack == true)
+  {
+    recovered_len += snprintf (recovered_buf + recovered_len, sizeof (recovered_buf) - recovered_len,
+      ", %u (%.2f%%) attack",
+      hashcat_status->digests_done_attack,
+      hc_percent_display (hashcat_status->digests_percent_attack));
+  }
+
   if (hashcat_status->salts_cnt > 1)
   {
-    event_log_info (hashcat_ctx,
-      "Recovered........: %u/%u (%.2f%%) Digests (total), %u/%u (%.2f%%) Digests (new), %u/%u (%.2f%%) Salts",
-      hashcat_status->digests_done,
-      hashcat_status->digests_cnt,
-      hc_percent_display (hashcat_status->digests_percent),
-      hashcat_status->digests_done_new,
-      hashcat_status->digests_cnt,
-      hc_percent_display (hashcat_status->digests_percent_new),
+    recovered_len += snprintf (recovered_buf + recovered_len, sizeof (recovered_buf) - recovered_len,
+      ", %u/%u (%.2f%%) Salts",
       hashcat_status->salts_done,
       hashcat_status->salts_cnt,
       hc_percent_display (hashcat_status->salts_percent));
   }
-  else
-  {
-    event_log_info (hashcat_ctx,
-      "Recovered........: %u/%u (%.2f%%) Digests (total), %u/%u (%.2f%%) Digests (new)",
-      hashcat_status->digests_done,
-      hashcat_status->digests_cnt,
-      hc_percent_display (hashcat_status->digests_percent),
-      hashcat_status->digests_done_new,
-      hashcat_status->digests_cnt,
-      hc_percent_display (hashcat_status->digests_percent_new));
-  }
 
-  if (hashcat_status->digests_cnt > 1000)
+  event_log_info (hashcat_ctx, "Recovered........: %s", recovered_buf);
+
+  if (hashcat_status->digests_cnt > 1)
   {
     const u32    digests_remain         = hashcat_status->digests_cnt - hashcat_status->digests_done;
     const double digests_remain_percent = (double) digests_remain / (double) hashcat_status->digests_cnt * 100;
@@ -4389,6 +4557,20 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     }
 
     event_log_info (hashcat_ctx, "Recovered/Time...: %s", hashcat_status->cpt);
+
+    // Where the run ends up if it runs forever, which is a different question from the outlook on
+    // the line above and a far longer extrapolation, so it waits for a floor that has settled and
+    // says nothing before. It answers for this attack rather than for the list: one attack mode
+    // reaches far less than every mode together does over a campaign.
+
+    if (hashcat_status->recovered_limit > 0)
+    {
+      event_log_info (hashcat_ctx,
+        "Recovered.Limit..: %u/%u (%.2f%%) Digests, if it ran on",
+        hashcat_status->recovered_limit,
+        hashcat_status->digests_cnt,
+        hc_percent_display (hashcat_status->recovered_limit_percent));
+    }
   }
 
   // How far a protected run has got is itself worth withholding. On a job that takes days, handing
@@ -4403,20 +4585,23 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
   }
   else
   {
+    char progress_buf1[U128_DEC_SIZE];
+    char progress_buf2[U128_DEC_SIZE];
+
     switch (hashcat_status->progress_mode)
     {
       case PROGRESS_MODE_KEYSPACE_KNOWN:
 
         event_log_info (hashcat_ctx,
-          "Progress.........: %" PRIu64 "/%" PRIu64 " (%.02f%%)",
-          hashcat_status->progress_cur_relative_skip,
-          hashcat_status->progress_end_relative_skip,
+          "Progress.........: %s/%s (%.02f%%)",
+          u128_to_dec (progress_buf1, hashcat_status->progress_cur_relative_skip),
+          u128_to_dec (progress_buf2, hashcat_status->progress_end_relative_skip),
           hc_percent_display (hashcat_status->progress_finished_percent));
 
         event_log_info (hashcat_ctx,
-          "Rejected.........: %" PRIu64 "/%" PRIu64 " (%.02f%%)",
-          hashcat_status->progress_rejected,
-          hashcat_status->progress_cur_relative_skip,
+          "Rejected.........: %s/%s (%.02f%%)",
+          u128_to_dec (progress_buf1, hashcat_status->progress_rejected),
+          u128_to_dec (progress_buf2, hashcat_status->progress_cur_relative_skip),
           hc_percent_display (hashcat_status->progress_rejected_percent));
 
         break;
@@ -4424,12 +4609,12 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       case PROGRESS_MODE_KEYSPACE_UNKNOWN:
 
         event_log_info (hashcat_ctx,
-          "Progress.........: %" PRIu64,
-          hashcat_status->progress_cur_relative_skip);
+          "Progress.........: %s",
+          u128_to_dec (progress_buf1, hashcat_status->progress_cur_relative_skip));
 
         event_log_info (hashcat_ctx,
-          "Rejected.........: %" PRIu64,
-          hashcat_status->progress_rejected);
+          "Rejected.........: %s",
+          u128_to_dec (progress_buf1, hashcat_status->progress_rejected));
 
         break;
     }
@@ -4447,10 +4632,13 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     // line is the brain's own share of it, split the way the two client features work: position is
     // feature 2 skipping a keyspace range, candidate is feature 1 dropping a word already seen.
 
+    char brain_buf1[U128_DEC_SIZE];
+    char brain_buf2[U128_DEC_SIZE];
+
     event_log_info (hashcat_ctx,
-      "Brain.Rejects....: %" PRIu64 " (position %" PRIu64 ", candidate %" PRIu64 ")",
-      hashcat_status->brain_rejects_attacks + hashcat_status->brain_rejects_hashes,
-      hashcat_status->brain_rejects_attacks,
+      "Brain.Rejects....: %s (position %s, candidate %" PRIu64 ")",
+      u128_to_dec (brain_buf1, hashcat_status->brain_rejects_attacks + hashcat_status->brain_rejects_hashes),
+      u128_to_dec (brain_buf2, hashcat_status->brain_rejects_attacks),
       hashcat_status->brain_rejects_hashes);
 
     if (bridge_ctx->enabled == true)
@@ -4618,14 +4806,17 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
   }
   else
   {
+    char restore_buf1[U128_DEC_SIZE];
+    char restore_buf2[U128_DEC_SIZE];
+
     switch (hashcat_status->progress_mode)
     {
       case PROGRESS_MODE_KEYSPACE_KNOWN:
 
         event_log_info (hashcat_ctx,
-          "Restore.Point....: %" PRIu64 "/%" PRIu64 " (%.02f%%)%s",
-          hashcat_status->restore_point,
-          hashcat_status->restore_total,
+          "Restore.Point....: %s/%s (%.02f%%)%s",
+          u128_to_dec (restore_buf1, hashcat_status->restore_point),
+          u128_to_dec (restore_buf2, hashcat_status->restore_total),
           hc_percent_display (hashcat_status->restore_percent),
           totals_buf);
 
@@ -4634,8 +4825,8 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       case PROGRESS_MODE_KEYSPACE_UNKNOWN:
 
         event_log_info (hashcat_ctx,
-          "Restore.Point....: %" PRIu64 "%s",
-          hashcat_status->restore_point,
+          "Restore.Point....: %s%s",
+          u128_to_dec (restore_buf1, hashcat_status->restore_point),
           totals_buf);
 
         break;
@@ -5236,6 +5427,16 @@ void status_progress_json (hashcat_ctx_t *hashcat_ctx)
   }
 
   json_array_end (&js);
+
+  // The whole attack at the speed measured above, in milliseconds like the runtime of each device,
+  // or -1 when no device measured a speed. A keyspace too large for the integer is capped.
+
+  const double estimated_msec = status_get_progress_only_msec (hashcat_ctx);
+
+  const i64 estimated_runtime = (estimated_msec >= (double) INT64_MAX) ? INT64_MAX : (i64) estimated_msec;
+
+  json_kv_int (&js, "estimated_runtime", estimated_runtime);
+
   json_object_end (&js);
 
   fwrite (EOL, strlen (EOL), 1, stdout);
@@ -5317,6 +5518,12 @@ void status_progress (hashcat_ctx_t *hashcat_ctx)
         device_info->runtime_msec_dev);
     }
   }
+
+  char *estimate = status_get_progress_only_estimate (hashcat_ctx);
+
+  event_log_info (hashcat_ctx, "Time.Estimated...: %s", estimate);
+
+  hcfree (estimate);
 
   status_status_destroy (hashcat_ctx, hashcat_status);
 

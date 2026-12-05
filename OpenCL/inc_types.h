@@ -24,6 +24,8 @@
 #define PWS_POS             kernel_param->pws_pos
 #define GID_CNT             kernel_param->gid_max
 #define PCFG_LANE_STRIDE    kernel_param->pcfg_lane_stride
+#define MODULE_TUNE         kernel_param->module_tune
+#define SALTS_CNT           kernel_param->salts_cnt
 #else
 #define BITMAP_MASK         kernel_param->bitmap_mask
 #define PCFG_POOL_AT1       kernel_param->pcfg_pool_at1
@@ -42,6 +44,8 @@
 #define PWS_POS             kernel_param->pws_pos
 #define GID_CNT             kernel_param->gid_max
 #define PCFG_LANE_STRIDE    kernel_param->pcfg_lane_stride
+#define MODULE_TUNE         kernel_param->module_tune
+#define SALTS_CNT           kernel_param->salts_cnt
 #endif
 
 #ifdef IS_CUDA
@@ -83,6 +87,36 @@ typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#endif
+
+// A keyspace position or count. No 128-bit integer type builds on every backend, so the kernels keep
+// it as two u64 limbs. Where a backend has one, dividing it by a charset size compiles into a full
+// 128-by-128 division, which is slower than the limbs.
+//
+// The host uses the compiler's own type. GCC and Clang have it on every 64-bit target, and requiring
+// it there keeps every program that includes these headers on one layout of the structs that hold a
+// u128. A 32-bit host keeps u64, and with it the 64-bit limits.
+
+#ifdef KERNEL_STATIC
+
+typedef struct u128
+{
+  u64 lo;
+  u64 hi;
+
+} u128_t;
+
+#else
+
+#if defined (__SIZEOF_INT128__) && (__SIZEOF_POINTER__ == 8)
+#define U128_WIDE
+__extension__ typedef unsigned __int128 u128;
+#elif (__SIZEOF_POINTER__ == 8)
+#error "A 64-bit host needs a compiler with unsigned __int128."
+#else
+typedef uint64_t u128;
+#endif
+
 #endif
 
 //testwise disabled
@@ -1972,6 +2006,32 @@ typedef enum sm3_constants
 
 } sm3_constants_t;
 
+typedef enum xxh64_constants
+{
+  XXH64_PRIME_1=0x9e3779b185ebca87UL,
+  XXH64_PRIME_2=0xc2b2ae3d27d4eb4fUL,
+  XXH64_PRIME_3=0x165667b19e3779f9UL,
+  XXH64_PRIME_4=0x85ebca77c2b2ae63UL,
+  XXH64_PRIME_5=0x27d4eb2f165667c5UL
+
+} xxh64_constants_t;
+
+typedef enum xxh32_constants
+{
+  XXH32_PRIME_1=0x9e3779b1U,
+  XXH32_PRIME_2=0x85ebca77U,
+  XXH32_PRIME_3=0xc2b2ae3dU,
+  XXH32_PRIME_4=0x27d4eb2fU,
+  XXH32_PRIME_5=0x165667b1U
+
+} xxh32_constants_t;
+
+typedef enum lookup8_constants
+{
+  LOOKUP8_GOLDEN=0x9e3779b97f4a7c13UL
+
+} lookup8_constants_t;
+
 typedef enum combinator_mode
 {
   COMBINATOR_MODE_BASE_LEFT   = 10001,
@@ -2103,6 +2163,24 @@ typedef struct kernel_param
   u32 pcfg_pool_at2;        // 41
   u32 pcfg_pool_at3;        // 42
 
+  // The way to run the kernels that autotune picked for this device out of module_tune_variants (),
+  // read at run time so that one build serves them all. Zero for a module without that hook.
+
+  u32 module_tune;          // 43
+
+  // For the run kernels of a mode: how many consecutive right words share the low bytes of w0,
+  // where in its run the first right word of this launch sits, and which bits those are.
+
+  u32 run_len;              // 44
+  u32 run_pos;              // 45
+  u32 run_mask;             // 46
+
+  // The salts a launch walks: every salt of the list, or the one salt of the self-test. A sweep
+  // launch (module_salt_sweep ()) instead counts the live salts of its group, whose positions the
+  // sweep buffer lists, and sets digests_cnt to every digest of the list and digests_offset_host to 0.
+
+  u32 salts_cnt;            // 47
+
 } kernel_param_t;
 
 typedef struct salt
@@ -2114,6 +2192,7 @@ typedef struct salt
   u32 salt_len_pc;
   u32 salt_iter;
   u32 salt_iter2;
+  u32 salt_iter3;
   u32 salt_dimy;
   u32 salt_sign[2];
   u32 salt_repeats;
@@ -2262,11 +2341,11 @@ typedef struct pw_idx
 
 // The fewest waves a cell is given, whatever its rectangle.
 //
-// A cell that reaches one candidate needs one lane, so a floor wastes the rest of the wave. Removing
-// it is worse: what those idle work items buy is launch size, and the autotuner cannot make that up
-// because a base word's cost in work items falls by an order of magnitude without them.
+// A cell that reaches one candidate needs one lane, so any floor above one wave leaves the rest of
+// its waves with nothing to do. A floor of one is faster for PCFG and the table attack, whose cells
+// are small, and makes no measurable difference to the other feeds.
 
-#define PCFG_DEV_FLOOR (PCFG_DEV_LANES / PCFG_DEV_WARP)
+#define PCFG_DEV_FLOOR 1
 
 // The largest work group the device engine's kernels are built for. They keep one odometer per work
 // item in shared memory and one cell descriptor per group of lanes, and both are sized by this, so the
@@ -2409,21 +2488,14 @@ typedef struct pcfg_cell
 
   u32 rect;
 
-  // how many of them one lane takes, which is not simply the rectangle divided by the lanes.
+  // how many of them one lane takes: the rectangle divided by the lanes the cell was given, rounded
+  // up. Lane l takes the candidates from l * blk up to but not including (l + 1) * blk, cut off at
+  // rect, so the lanes tile the rectangle exactly and a lane that starts past its end returns at once.
   //
-  // A step of the odometer rewrites every slot from the leftmost digit it changed onwards, and a warp
-  // runs one instruction at a time, so **one lane carrying costs the whole warp the write**. With
-  // radices around five and thirty two lanes at unrelated places in the rectangle, some lane carries
-  // on nearly every step and the warp writes two or three slots where a lane writes one.
-  //
-  // Rounding a lane's run up to a whole number of turns of the last digit puts every lane in the warp
-  // at the same place in that digit, so they carry together or not at all. It is a rounding rather
-  // than a free choice because the lanes still have to tile the rectangle exactly: the union of the
-  // runs is what the kernel enumerates and the plaintext count is what says it still is.
-  //
-  // The host works it out because it has the radices in hand and the kernel would need two more
-  // global reads before it could know, and those reads would land in front of the bounds check that
-  // makes an idle lane cheap.
+  // The host sets it because the lane count is decided on the host. pcfg_plan_cell () in dispatch.c
+  // gives a cell as many waves as its rectangle needs and the wave map has room for, and nothing else
+  // in the cell records how many that was. A batch laid out without a wave map, and autotune's probe
+  // cell, use PCFG_DEV_LANES lanes a cell instead.
 
   u32 blk;
 

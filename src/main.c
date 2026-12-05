@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <getopt.h>
+#include <signal.h>
 
 #include "types.h"
 #include "user_options.h"
@@ -21,6 +22,7 @@
 #include "status.h"
 #include "status_rc.h"
 #include "shared.h"
+#include "path.h"
 #include "mpsp.h"
 #include "system.h"
 #include "dynloader.h"
@@ -437,10 +439,14 @@ static void main_clear_event_line (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYB
   event_log_info_nn (hashcat_ctx, NULL);
 }
 
+static volatile sig_atomic_t sigterm_received = 0;
+
 static void main_cracker_starting (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
   const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (sigterm_received == 1) hashcat_session_quit (hashcat_ctx);
 
   if (user_options->quiet == true) return;
 
@@ -582,13 +588,15 @@ static void main_calculated_words_base (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx,
 
   if (user_options->lookup != NULL) return;
 
+  char dec_buf[U128_DEC_SIZE];
+
   if (user_options->json == true)
   {
-    event_log_info (hashcat_ctx, "{ \"keyspace\": %" PRIu64 " }", status_ctx->words_base);
+    event_log_info (hashcat_ctx, "{ \"keyspace\": %s }", u128_to_dec (dec_buf, status_ctx->words_base));
   }
   else
   {
-    event_log_info (hashcat_ctx, "%" PRIu64 "", status_ctx->words_base);
+    event_log_info (hashcat_ctx, "%s", u128_to_dec (dec_buf, status_ctx->words_base));
   }
 }
 
@@ -600,13 +608,15 @@ static void main_calculated_words_cnt (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
   if (user_options->keyspace == false) return;
   if (user_options->total_candidates == false) return;
 
+  char dec_buf[U128_DEC_SIZE];
+
   if (user_options->json == true)
   {
-    event_log_info (hashcat_ctx, "{ \"total_candidates\": %" PRIu64 " }", status_ctx->words_cnt);
+    event_log_info (hashcat_ctx, "{ \"total_candidates\": %s }", u128_to_dec (dec_buf, status_ctx->words_cnt));
   }
   else
   {
-    event_log_info (hashcat_ctx, "%" PRIu64 "", status_ctx->words_cnt);
+    event_log_info (hashcat_ctx, "%s", u128_to_dec (dec_buf, status_ctx->words_cnt));
   }
 }
 
@@ -644,6 +654,30 @@ static void main_outcheck_preflight_post (MAYBE_UNUSED hashcat_ctx_t *hashcat_ct
   if (user_options->quiet == true) return;
 
   event_log_info_nn (hashcat_ctx, "Compared hashes with outfile check directory");
+}
+
+static void main_outcheck_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
+{
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (user_options->quiet == true) return;
+
+  const outcheck_cracked_t *cracked = (const outcheck_cracked_t *) buf;
+
+  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  {
+    clear_prompt (hashcat_ctx);
+  }
+
+  event_log_info (hashcat_ctx, "Removed %u %s found in %u %s in the outfile check directory.",
+    cracked->digests, (cracked->digests == 1) ? "hash" : "hashes",
+    cracked->files,   (cracked->files   == 1) ? "file" : "files");
+
+  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  {
+    send_prompt (hashcat_ctx);
+  }
 }
 
 static void main_rulesfiles_parse_pre (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
@@ -721,6 +755,35 @@ static void main_potfile_num_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, M
   {
     event_log_info (hashcat_ctx, "INFO: Removed %d hashes found in the outfile check directory.", hashes->digests_done_outcheck);
     event_log_info (hashcat_ctx, NULL);
+  }
+
+  // Where a crack ends up is a frequent question from new users, and the path depends on the profile
+  // folder and --potfile-path, so it belongs with what the lines above say the potfile already held.
+  // A benchmark and a speed or progress run crack nothing, and where the hash mode or the attack
+  // mode turns the potfile off the main screen has said so already. potfile_ctx is not the place to
+  // ask about the hash mode: potfile_init () runs before hashconfig_init (), so its enabled flag
+  // answers true for a mode that writes no potfile at all.
+
+  const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
+
+  const bool cracks_nothing = (user_options->benchmark == true) || (user_options->speed_only == true) || (user_options->progress_only == true);
+
+  const bool said_above = (hashconfig->potfile_disable == true) || (user_options->attack_mode == ATTACK_MODE_ASSOCIATION);
+
+  if ((cracks_nothing == false) && (said_above == false))
+  {
+    const potfile_ctx_t *potfile_ctx = hashcat_ctx->potfile_ctx;
+
+    if (potfile_ctx->enabled == true)
+    {
+      event_log_advice (hashcat_ctx, "Cracked hashes are saved to the potfile %s", potfile_ctx->filename);
+    }
+    else
+    {
+      event_log_advice (hashcat_ctx, "Cracked hashes are not saved to a potfile in this run.");
+    }
+
+    event_log_advice (hashcat_ctx, NULL);
   }
 }
 
@@ -802,6 +865,23 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
   if (user_options->quiet == true) return;
 
   event_log_info (hashcat_ctx, "Hashes: %u digests; %u unique digests, %u unique salts", hashes->hashes_cnt_orig, hashes->digests_cnt, hashes->salts_cnt);
+
+  if (hashes->combined_salts_cnt > 0)
+  {
+    const char *with = (hashes->combined_salts_cnt == 1) ? "it" : "them";
+
+    char salt_lens[32];
+    char pw_lens[32];
+
+    if (hashes->combined_salt_len_min == hashes->combined_salt_len_max) snprintf (salt_lens, sizeof (salt_lens), "%u", hashes->combined_salt_len_max);
+    else snprintf (salt_lens, sizeof (salt_lens), "%u to %u", hashes->combined_salt_len_min, hashes->combined_salt_len_max);
+
+    if (hashes->combined_pw_len_min == hashes->combined_pw_len_max) snprintf (pw_lens, sizeof (pw_lens), "%u", hashes->combined_pw_len_max);
+    else snprintf (pw_lens, sizeof (pw_lens), "%u to %u", hashes->combined_pw_len_min, hashes->combined_pw_len_max);
+
+    event_log_info (hashcat_ctx, "Salts: %s bytes of the shared buffer, the kernel cracks passwords up to %s bytes long with %s", salt_lens, pw_lens, with);
+  }
+
   event_log_info (hashcat_ctx, "Bitmaps: %u bits, %u entries, 0x%08x mask, %u bytes", bitmap_ctx->bitmap_bits, bitmap_ctx->bitmap_nums, bitmap_ctx->bitmap_mask, bitmap_ctx->bitmap_size);
 
   if ((user_options->attack_mode == ATTACK_MODE_STRAIGHT) || (user_options->attack_mode == ATTACK_MODE_GENERIC) || (user_options->attack_mode == ATTACK_MODE_ASSOCIATION))
@@ -835,6 +915,29 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
       event_log_advice (hashcat_ctx, "See the above message to find out about the exact limits.");
       event_log_advice (hashcat_ctx, NULL);
     }
+  }
+
+  if (hashes->combined_salts_short > 0)
+  {
+    event_log_advice (hashcat_ctx, "ATTENTION! Password and salt share a buffer in this kernel.");
+    event_log_advice (hashcat_ctx, "%u of %u salts leave less room than the maximum password length of %u.", hashes->combined_salts_short, hashes->combined_salts_cnt, hashconfig->pw_max);
+    event_log_advice (hashcat_ctx, "The longest one leaves %u, so longer candidates cannot crack its hashes.", hashes->combined_pw_len_min);
+
+    // A mode with a recipe runs the recipe's pure kernels without -O, which has_pure_kernel does not
+    // count because it probes for the mode's own.
+
+    const bool pure_available = (hashconfig->has_pure_kernel == true) || (module_ctx->module_hash_recipe != MODULE_DEFAULT);
+
+    if (pure_available == true)
+    {
+      event_log_advice (hashcat_ctx, "Remove -O to lift this limit, the pure kernel has none.");
+    }
+    else
+    {
+      event_log_advice (hashcat_ctx, "This hash-mode has no pure kernel without this limit.");
+    }
+
+    event_log_advice (hashcat_ctx, NULL);
   }
 
   if (mask_is_feed (user_options) == true)
@@ -1359,6 +1462,11 @@ static void main_hashconfig_post (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE
       event_log_info (hashcat_ctx, "Minimum salt length supported by kernel: %u", hashconfig->salt_min);
       event_log_info (hashcat_ctx, "Maximum salt length supported by kernel: %u", hashconfig->salt_max);
     }
+
+    if (hashconfig->combined_len_max > 0)
+    {
+      event_log_info (hashcat_ctx, "Maximum combined password and salt length supported by kernel: %u", hashconfig->combined_len_max);
+    }
   }
 
   event_log_info (hashcat_ctx, NULL);
@@ -1531,6 +1639,38 @@ static void main_backend_runtimes_init_post (MAYBE_UNUSED hashcat_ctx_t *hashcat
   if (user_options->quiet == true) return;
 
   event_log_info_nn (hashcat_ctx, "Initialized backend runtimes");
+}
+
+static void main_backend_runtime_slow (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
+{
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  // -I turns on --quiet by itself, and a hang during -I is the case this warning is for
+
+  if ((user_options->quiet == true) && (user_options->backend_info == 0)) return;
+
+  const backend_slow_t *slow = (const backend_slow_t *) buf;
+
+  const char *runtime = NULL;
+  const char *option  = NULL;
+
+  switch (slow->phase)
+  {
+    case BACKEND_PHASE_CUDA:   runtime = "CUDA";   option = "--backend-ignore-cuda";   break;
+    case BACKEND_PHASE_HIP:    runtime = "HIP";    option = "--backend-ignore-hip";    break;
+    case BACKEND_PHASE_METAL:  runtime = "Metal";  option = "--backend-ignore-metal";  break;
+    case BACKEND_PHASE_OPENCL: runtime = "OpenCL"; option = "--backend-ignore-opencl"; break;
+    case BACKEND_PHASE_NONE:                                                           return;
+  }
+
+  // without --quiet, the line above ends on "Please be patient..." with no newline
+
+  if (user_options->quiet == false) event_log_info (hashcat_ctx, NULL);
+
+  event_log_warning (hashcat_ctx, "The %s runtime has not answered for %u seconds.", runtime, slow->seconds);
+  event_log_warning (hashcat_ctx, "If hashcat hangs here, %s leaves %s out.", option, runtime);
+  event_log_warning (hashcat_ctx, "To fix the runtime, update or reinstall the driver the right way: https://hashcat.net/faq/wrongdriver");
+  event_log_warning (hashcat_ctx, NULL);
 }
 
 static void main_backend_devices_init_pre (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
@@ -2001,6 +2141,7 @@ static void event (const u32 id, hashcat_ctx_t *hashcat_ctx, const void *buf, co
     case EVENT_AUTODETECT_STARTING:       main_autodetect_starting       (hashcat_ctx, buf, len); break;
     case EVENT_BACKEND_RUNTIMES_INIT_POST:main_backend_runtimes_init_post(hashcat_ctx, buf, len); break;
     case EVENT_BACKEND_RUNTIMES_INIT_PRE: main_backend_runtimes_init_pre (hashcat_ctx, buf, len); break;
+    case EVENT_BACKEND_RUNTIME_SLOW:      main_backend_runtime_slow      (hashcat_ctx, buf, len); break;
     case EVENT_BACKEND_DEVICES_INIT_POST: main_backend_devices_init_post (hashcat_ctx, buf, len); break;
     case EVENT_BACKEND_DEVICES_INIT_PRE:  main_backend_devices_init_pre  (hashcat_ctx, buf, len); break;
     case EVENT_BITMAP_INIT_POST:          main_bitmap_init_post          (hashcat_ctx, buf, len); break;
@@ -2052,6 +2193,7 @@ static void event (const u32 id, hashcat_ctx_t *hashcat_ctx, const void *buf, co
     case EVENT_BACKEND_DEVICE_INIT_PRE:   main_backend_device_init_pre   (hashcat_ctx, buf, len); break;
     case EVENT_OUTCHECK_PREFLIGHT_POST:   main_outcheck_preflight_post   (hashcat_ctx, buf, len); break;
     case EVENT_OUTCHECK_PREFLIGHT_PRE:    main_outcheck_preflight_pre    (hashcat_ctx, buf, len); break;
+    case EVENT_OUTCHECK_CRACKED:          main_outcheck_cracked          (hashcat_ctx, buf, len); break;
     case EVENT_OUTERLOOP_FINISHED:        main_outerloop_finished        (hashcat_ctx, buf, len); break;
     case EVENT_OUTERLOOP_MAINSCREEN:      main_outerloop_mainscreen      (hashcat_ctx, buf, len); break;
     case EVENT_OUTERLOOP_STARTING:        main_outerloop_starting        (hashcat_ctx, buf, len); break;
@@ -2067,6 +2209,21 @@ static void event (const u32 id, hashcat_ctx_t *hashcat_ctx, const void *buf, co
     case EVENT_WORDLIST_CACHE_GENERATE:   main_wordlist_cache_generate   (hashcat_ctx, buf, len); break;
     case EVENT_WORDLIST_CACHE_HIT:        main_wordlist_cache_hit        (hashcat_ctx, buf, len); break;
   }
+}
+
+static hashcat_ctx_t *volatile sigterm_hashcat_ctx = NULL;
+
+static void sigterm_abort (MAYBE_UNUSED const int sig)
+{
+  sigterm_received = 1;
+
+  if (sigterm_hashcat_ctx == NULL) return;
+
+  // a session that has cracked every hash is already ending, and the quit would overwrite that
+
+  if (sigterm_hashcat_ctx->status_ctx->devices_status == STATUS_CRACKED) return;
+
+  hashcat_session_quit (sigterm_hashcat_ctx);
 }
 
 int main (int argc, char **argv)
@@ -2107,6 +2264,10 @@ int main (int argc, char **argv)
   shared_folder = SHARED_FOLDER;
   #endif
 
+  #if defined (PLUGINS_FOLDER)
+  hashcat_ctx->folder_config->plugins_folder = PLUGINS_FOLDER;
+  #endif
+
   // initialize the user options with some defaults (you can override them later)
 
   if (user_options_init (hashcat_ctx) == -1)
@@ -2137,10 +2298,13 @@ int main (int argc, char **argv)
   // parse commandline parameters and check them
 
   // getopt and sanity reject a wrong command line, so they exit with -2
+  // getopt leaves no option table only when the table could not be allocated, and that exits with -1.
 
   if (user_options_getopt (hashcat_ctx, argc, argv) == -1)
   {
-    main_error_banner (hashcat_ctx, RC_FINAL_ERROR_COMMAND, hashcat_ctx->user_options->quiet);
+    const rc_final_t rc_getopt = (hashcat_ctx->user_options->option_table == NULL) ? RC_FINAL_ERROR : RC_FINAL_ERROR_COMMAND;
+
+    main_error_banner (hashcat_ctx, rc_getopt, hashcat_ctx->user_options->quiet);
 
     user_options_destroy (hashcat_ctx);
 
@@ -2148,7 +2312,7 @@ int main (int argc, char **argv)
 
     hcfree (hashcat_ctx);
 
-    return RC_FINAL_ERROR_COMMAND;
+    return rc_getopt;
   }
 
   if (user_options_sanity (hashcat_ctx) == -1)
@@ -2173,6 +2337,10 @@ int main (int argc, char **argv)
   {
     const int rc = brain_feed (hashcat_ctx);
 
+    user_options_destroy (hashcat_ctx);
+
+    hashcat_destroy (hashcat_ctx);
+
     hcfree (hashcat_ctx);
 
     return rc;
@@ -2180,7 +2348,11 @@ int main (int argc, char **argv)
 
   if (user_options->brain_server == true)
   {
-    const int rc = brain_server (user_options->brain_host, user_options->brain_port, user_options->brain_password, user_options->brain_session_whitelist, user_options->brain_server_timer);
+    const int rc = brain_server_dump_folder (user_options->brain_host, user_options->brain_port, user_options->brain_password, user_options->brain_session_whitelist, user_options->brain_server_timer, user_options->brain_server_dump_dir);
+
+    user_options_destroy (hashcat_ctx);
+
+    hashcat_destroy (hashcat_ctx);
 
     hcfree (hashcat_ctx);
 
@@ -2270,7 +2442,18 @@ int main (int argc, char **argv)
 
       user_options_info (hashcat_ctx);
 
+      sigterm_hashcat_ctx = hashcat_ctx;
+
+      signal (SIGTERM, sigterm_abort);
+
       rc_final = hashcat_session_execute (hashcat_ctx);
+
+      // The attack is over, so there is nothing left to stop gracefully, and a teardown that hangs,
+      // in a driver for example, can still be ended with SIGTERM as before.
+
+      sigterm_hashcat_ctx = NULL;
+
+      signal (SIGTERM, SIG_DFL);
     }
   }
 
@@ -2280,6 +2463,8 @@ int main (int argc, char **argv)
   // while status_ctx is still valid.
 
   const rc_final_t rc_error = status_get_rc_error (hashcat_ctx);
+
+  if ((sigterm_received == 1) && ((rc_final == RC_FINAL_OK) || (rc_final == RC_FINAL_EXHAUSTED)) && (hashcat_ctx->status_ctx->devices_status != STATUS_CRACKED)) rc_final = RC_FINAL_ABORT;
 
   // A bridge failure that did not end the run, such as one only autotune saw, does not turn a later
   // quit into an error.
@@ -2297,6 +2482,21 @@ int main (int argc, char **argv)
 
   const bool quiet = user_options->quiet;
 
+  // A run that stopped short leaves a restore file that continues it, and the session teardown
+  // below frees the context that knows where. Only a file this run wrote counts, so an earlier
+  // session's file is never offered as this one's.
+
+  const restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+
+  char *restore_left = NULL;
+
+  if ((restore_ctx->enabled == true) && (restore_ctx->written == true) && (hc_path_exist (restore_ctx->eff_restore_file) == true))
+  {
+    restore_left = hcstrdup (restore_ctx->eff_restore_file);
+  }
+
+  const bool restore_named = (user_options->restore_file_path != NULL);
+
   // finish the hashcat session, this shuts down backend devices, hwmon, etc
 
   main_timing_start (MAIN_TIMING_SESSION_DESTROY);
@@ -2304,6 +2504,31 @@ int main (int argc, char **argv)
   hashcat_session_destroy (hashcat_ctx);
 
   main_timing_stop (MAIN_TIMING_SESSION_DESTROY);
+
+  // The two timestamps end the output, so what the user does next goes above them rather than after
+  // the last line of the run.
+
+  if ((restore_left != NULL) && (quiet == false))
+  {
+    if (restore_named == true)
+    {
+      event_log_advice (hashcat_ctx, "To continue this session, run hashcat with --restore-file-path %s --restore, which prints the command for it.", restore_left);
+    }
+    else if (user_options->profile_dir != NULL)
+    {
+      // the restore file is in the profile folder's sessions folder, which only --profile-dir finds again
+
+      event_log_advice (hashcat_ctx, "To continue this session, run hashcat with --profile-dir %s --session %s --restore, which prints the command for it.", user_options->profile_dir, user_options->session);
+    }
+    else
+    {
+      event_log_advice (hashcat_ctx, "To continue this session, run hashcat with --session %s --restore, which prints the command for it.", user_options->session);
+    }
+
+    event_log_advice (hashcat_ctx, NULL);
+  }
+
+  hcfree (restore_left);
 
   main_error_banner (hashcat_ctx, rc_final, quiet);
 

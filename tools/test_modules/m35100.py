@@ -8,6 +8,7 @@
 import hashlib
 
 from lib import shacrypt
+from lib.test_helpers import test_iteration_parameters
 
 # sm3crypt: the sha256crypt construction over ShangMi 3, which OpenSSL provides to hashlib by name.
 # The optimized kernel takes a password of at most 15 bytes, see module_pw_max ().
@@ -17,8 +18,24 @@ def sm3(data):
   return hashlib.new("sm3", data).digest()
 
 
-def module_constraints():
-  return [[0, 256], [0, 20], [0, 15], [0, 20], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [0, 20],
+      },
+      'optimized': {
+        'password_length': [0, 15],
+        'salt_length': [0, 20],
+      },
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

@@ -11,6 +11,8 @@ import hmac
 
 from Crypto.Protocol.KDF import bcrypt
 
+from lib.test_helpers import test_iteration_parameters
+
 # bcrypt-sha256 v2 (passlib): the bcrypt password is the standard base64 of
 # HMAC-SHA256(key=bcrypt_base64(salt), msg=word). pycryptodome emits a full $2a crypt string; its
 # last 31 chars are the bcrypt-base64 of the 23 byte hash, which is what the format wants.
@@ -31,8 +33,21 @@ def _de_base64(text):
   return base64.b64decode(std + "=" * (-len(std) % 4))
 
 
-def module_constraints():
-  return [[0, 256], [16, 16], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [16, 16],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 4}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

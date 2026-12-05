@@ -6,14 +6,31 @@
 ##
 
 from lib import pbkdf2_b64
-from lib.test_helpers import random_number
+from lib.test_helpers import random_number, test_iteration_parameters
+
+
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [0, 256],
+      },
+      'optimized': None,
+      'combined_length': None,
+      'association_parameters': [{"iterations": (100, 10000)}],
+    },
+    'reduced': {
+      'parameters': {'iterations': 2},
+    },
+  }
+
 
 # PBKDF2-HMAC-SHA1: sha1:iterations:base64(salt):base64(key), a 16 byte key and a random iteration
 # count, see lib/pbkdf2_b64.py.
 
 
-def module_constraints():
-  return [[0, 256], [0, 256], [-1, -1], [-1, -1], [-1, -1]]
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

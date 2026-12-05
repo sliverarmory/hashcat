@@ -36,8 +36,9 @@ HC_PLUGIN_API off_t  hc_ftell     (HCFILE *fp);
 HC_PLUGIN_API int    hc_fgetc     (HCFILE *fp);
 HC_PLUGIN_API int    hc_feof      (HCFILE *fp);
 HC_PLUGIN_API void   hc_fflush    (HCFILE *fp);
-HC_PLUGIN_API void   hc_fsync     (HCFILE *fp);
-HC_PLUGIN_API void   hc_fclose    (HCFILE *fp);
+HC_PLUGIN_API int    hc_ferror    (HCFILE *fp);
+HC_PLUGIN_API int    hc_fsync     (HCFILE *fp);
+HC_PLUGIN_API int    hc_fclose    (HCFILE *fp);
 HC_PLUGIN_API int    hc_fputc     (int c, HCFILE *fp);
 HC_PLUGIN_API char  *hc_fgets     (char *buf, int len, HCFILE *fp);
 HC_PLUGIN_API size_t hc_fwrite    (const void *ptr, size_t size, size_t nmemb, HCFILE *fp);
@@ -54,6 +55,12 @@ HC_PLUGIN_API size_t superchop_with_length (char *buf, const size_t len);
 // magic table.
 
 HC_PLUGIN_API bool hc_path_is_compressed (const char *path);
+
+// The same question for a file hashcat is about to append to, answered with the name of the
+// container as hc_container_name () gives it, and exactly as hc_fopen () would decide it. A fifo, a
+// terminal or a device is not looked at.
+
+HC_PLUGIN_API const char *hc_path_container_name (const char *path);
 
 // Which compressed container an open file holds, as a name fit to put in a message: "gzip", "xz" or
 // "zstd", and an empty string for a file that is not compressed at all.

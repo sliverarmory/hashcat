@@ -274,8 +274,6 @@ DECLSPEC int mangle_toggle_at (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p
 
 DECLSPEC int mangle_toggle_at_sep (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u8 occurence = 0;
 
   u32 rem = 0;
@@ -584,6 +582,27 @@ DECLSPEC int mangle_replace (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1,
     if (buf[pos] != p0) continue;
 
     buf[pos] = p1;
+  }
+
+  return len;
+}
+
+DECLSPEC int mangle_replace_nth (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, MAYBE_UNUSED const u8 p2, PRIVATE_AS u8 *buf, const int len)
+{
+  int occurrence = 0;
+
+  for (int pos = 0; pos < len; pos++)
+  {
+    if (buf[pos] != p1) continue;
+
+    if (occurrence == p0)
+    {
+      buf[pos] = p2;
+
+      break;
+    }
+
+    occurrence++;
   }
 
   return len;
@@ -1026,189 +1045,161 @@ DECLSPEC int mangle_dupeblock_last (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const
 
 DECLSPEC int mangle_title_sep (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (((t >>  0) & 0xff) == p0) sep |= 0x000000ff;
+    if (((t >>  8) & 0xff) == p0) sep |= 0x0000ff00;
+    if (((t >> 16) & 0xff) == p0) sep |= 0x00ff0000;
+    if (((t >> 24) & 0xff) == p0) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (((t >>  0) & 0xff) == p0) out |= 0x0000ff00;
-    if (((t >>  8) & 0xff) == p0) out |= 0x00ff0000;
-    if (((t >> 16) & 0xff) == p0) out |= 0xff000000;
-    if (((t >> 24) & 0xff) == p0) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_l (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_l ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_l ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_l ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_l ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_l ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_l ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_l ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_l ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_u (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_u ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_u ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_u ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_u ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_u ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_u ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_u ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_u ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_d (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_d ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_d ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_d ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_d ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_d ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_d ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_d ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_d ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_lh (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_lh ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_lh ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_lh ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_lh ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_lh ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_lh ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_lh ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_lh ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_uh (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_uh ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_uh ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_uh ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_uh ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_uh ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_uh ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_uh ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_uh ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
 
 DECLSPEC int mangle_title_sep_class_s (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int len)
 {
-  if (len >= RP_PASSWORD_SIZE) return len;
-
   u32 rem = 0xff;
 
   for (int i = 0, idx = 0; i < len; i += 4, idx += 1)
   {
     const u32 t = buf[idx];
 
-    buf[idx] = t | generate_cmask (t);
+    u32 sep = 0;
 
-    u32 out = rem;
+    if (is_s ((t >>  0) & 0xff)) sep |= 0x000000ff;
+    if (is_s ((t >>  8) & 0xff)) sep |= 0x0000ff00;
+    if (is_s ((t >> 16) & 0xff)) sep |= 0x00ff0000;
+    if (is_s ((t >> 24) & 0xff)) sep |= 0xff000000;
 
-    rem = 0;
-
-    if (is_s ((t >>  0) & 0xff)) out |= 0x0000ff00;
-    if (is_s ((t >>  8) & 0xff)) out |= 0x00ff0000;
-    if (is_s ((t >> 16) & 0xff)) out |= 0xff000000;
-    if (is_s ((t >> 24) & 0xff)) rem |= 0x000000ff;
-
-    buf[idx] &= ~(generate_cmask (buf[idx]) & out);
+    buf[idx] = title_sep_word (t, sep, &rem);
   }
+
+  buf[0] &= ~(0x00000020 & generate_cmask (buf[0]));
 
   return len;
 }
@@ -1225,7 +1216,7 @@ DECLSPEC int mangle_title_sep_class (MAYBE_UNUSED const u8 p0, MAYBE_UNUSED cons
   return len;
 }
 
-DECLSPEC int apply_rule (const u32 name, MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, PRIVATE_AS u32 *buf, const int in_len)
+DECLSPEC int apply_rule (const u32 name, MAYBE_UNUSED const u8 p0, MAYBE_UNUSED const u8 p1, MAYBE_UNUSED const u8 p2, PRIVATE_AS u32 *buf, const int in_len)
 {
   int out_len = in_len;
 
@@ -1257,6 +1248,7 @@ DECLSPEC int apply_rule (const u32 name, MAYBE_UNUSED const u8 p0, MAYBE_UNUSED 
     case RULE_OP_MANGLE_OVERSTRIKE:       out_len = mangle_overstrike       (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
     case RULE_OP_MANGLE_TRUNCATE_AT:      out_len = mangle_truncate_at      (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
     case RULE_OP_MANGLE_REPLACE:          out_len = mangle_replace          (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
+    case RULE_OP_MANGLE_REPLACE_NTH:      out_len = mangle_replace_nth      (p0, p1, p2, (PRIVATE_AS u8 *) buf, out_len); break;
     case RULE_OP_MANGLE_REPLACE_CLASS:    out_len = mangle_replace_class    (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
     case RULE_OP_MANGLE_PURGECHAR:        out_len = mangle_purgechar        (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
     case RULE_OP_MANGLE_PURGECHAR_CLASS:  out_len = mangle_purgechar_class  (p0, p1, (PRIVATE_AS u8 *) buf, out_len); break;
@@ -1296,9 +1288,10 @@ DECLSPEC int apply_rules (CONSTANT_AS const u32 *cmds, PRIVATE_AS u32 *buf, cons
     const u8 name = (cmd >>  0) & 0xff;
     const u8 p0   = (cmd >>  8) & 0xff;
     const u8 p1   = (cmd >> 16) & 0xff;
+    const u8 p2   = (cmd >> 24) & 0xff;
 
     // we need to guarantee input length < 256 otherwise functions like rule_op_mangle_switch_last() and others will read out of boundary
-    out_len = apply_rule (name, p0, p1, buf, out_len);
+    out_len = apply_rule (name, p0, p1, p2, buf, out_len);
   }
 
   return out_len;

@@ -42,12 +42,15 @@ static void out_flush (out_t *out)
 //
 // The widest a candidate can get is "$HEX[" plus two characters a byte plus "]" plus the line
 // ending, which is what STDOUT_CAND_MAX below reserves for it.
+//
+// --outfile-autohex-disable turns it off, for a caller that wants the bytes as they are and will
+// take the ambiguity with them. A rules file is one, because $HEX[] is not rule syntax.
 
-static size_t stdout_append (char *dst, const u8 *pw_buf, const int pw_len, const bool always_ascii)
+static size_t stdout_append (char *dst, const u8 *pw_buf, const int pw_len, const bool always_ascii, const bool autohex)
 {
   size_t len = 0;
 
-  if (need_hexify (pw_buf, (size_t) pw_len, 0, always_ascii) == true)
+  if ((autohex == true) && (need_hexify (pw_buf, (size_t) pw_len, 0, always_ascii) == true))
   {
     memcpy (dst, "$HEX[", 5);
 
@@ -88,7 +91,7 @@ static void out_push (out_t *out, const u8 *pw_buf, const int pw_len)
 {
   char *ptr = out->buf + out->len;
 
-  out->len += (int) stdout_append (ptr, pw_buf, pw_len, out->always_ascii);
+  out->len += (int) stdout_append (ptr, pw_buf, pw_len, out->always_ascii, out->autohex);
 
   // the flush has to leave room for a whole candidate, because the next one is written before the
   // buffer is looked at again
@@ -131,6 +134,7 @@ typedef struct stdout_rule_job
   const kernel_rule_t *rules;
   bool                 optimized;
   bool                 always_ascii;
+  bool                 autohex;
   u32                  pw_max;
 
   char                *buf;
@@ -176,7 +180,7 @@ static HC_THREAD_FUNC stdout_rule_worker (void *p)
 
     if (plain_len > (int) job->pw_max) plain_len = (int) job->pw_max;
 
-    job->len += stdout_append (job->buf + job->len, plain_ptr, plain_len, job->always_ascii);
+    job->len += stdout_append (job->buf + job->len, plain_ptr, plain_len, job->always_ascii, job->autohex);
   }
 
   return 0;
@@ -188,6 +192,7 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
   mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
   outfile_ctx_t        *outfile_ctx        = hashcat_ctx->outfile_ctx;
   straight_ctx_t       *straight_ctx       = hashcat_ctx->straight_ctx;
+  user_options_t       *user_options       = hashcat_ctx->user_options;
   user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
   // prevent wrong candidates in output when backend_ctx->backend_devices_active > 1
@@ -202,7 +207,10 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
   const bool always_ascii = (hashconfig->opts_type & OPTS_TYPE_PT_ALWAYS_ASCII) ? true : false;
 
+  const bool autohex = user_options->outfile_autohex;
+
   out.always_ascii = always_ascii;
+  out.autohex      = autohex;
 
   if (filename)
   {
@@ -253,14 +261,38 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
   int rc = 0;
 
-  if (user_options_extra->attack_kern == ATTACK_KERN_BF)
+  // The host built every candidate already, whatever the attack mode, so there is no rule or mask
+  // left to apply.
+
+  if (user_options->slow_candidates == true)
   {
+    const pw_idx_t *pws_idx  = device_param->pws_idx;
+    const u32      *pws_comp = device_param->pws_comp;
+
+    for (u64 gidvid = 0; gidvid < pws_cnt; gidvid++)
+    {
+      const pw_idx_t *pw_idx = &pws_idx[gidvid];
+
+      const u8 *pw = (const u8 *) &pws_comp[pw_idx->off];
+
+      out_push (&out, pw, (int) pw_idx->len);
+    }
+  }
+  else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
+  {
+    // Every candidate passes through this loop. A batch whose base positions all fit a u64 is decoded
+    // by sp_exec (), which keeps the wide arithmetic out of it for every run below 2^64.
+
+    const u128 l_base = u128_join (device_param->kernel_params_mp_l_buf64[10], device_param->kernel_params_mp_l_buf64[3]);
+
+    const bool l_narrow = u128_fits_u64 (l_base + pws_cnt);
+
     for (u64 gidvid = 0; gidvid < pws_cnt; gidvid++)
     {
       for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
       {
-        u64 l_off = device_param->kernel_params_mp_l_buf64[3] + gidvid;
-        u64 r_off = device_param->kernel_params_mp_r_buf64[3] + il_pos;
+        const u128 l_off = l_base + gidvid;
+        const u64  r_off = device_param->kernel_params_mp_r_buf64[3] + il_pos;
 
         u32 l_start = device_param->kernel_params_mp_l_buf32[5];
         u32 r_start = device_param->kernel_params_mp_r_buf32[5];
@@ -268,8 +300,16 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
         u32 l_stop = device_param->kernel_params_mp_l_buf32[4];
         u32 r_stop = device_param->kernel_params_mp_r_buf32[4];
 
-        sp_exec (l_off, (char *) plain_ptr + l_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, l_start, l_start + l_stop);
-        sp_exec (r_off, (char *) plain_ptr + r_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, r_start, r_start + r_stop);
+        if (l_narrow == true)
+        {
+          sp_exec (u128_lo (l_off), (char *) plain_ptr + l_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, l_start, l_start + l_stop);
+        }
+        else
+        {
+          sp_exec_u128 (l_off, (char *) plain_ptr + l_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, l_start, l_start + l_stop);
+        }
+
+        sp_exec_r (r_off, (char *) plain_ptr + r_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, r_start, r_start + r_stop);
 
         plain_len = mask_ctx->css_cnt;
 
@@ -287,21 +327,26 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
     {
       for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
       {
-        u64 off = device_param->kernel_params_mp_buf64[3] + gidvid;
+        const u128 off = u128_join (device_param->kernel_params_mp_buf64[9], device_param->kernel_params_mp_buf64[3]) + gidvid;
 
         u32 start = 0;
         u32 stop  = device_param->kernel_params_mp_buf32[4];
 
-        sp_exec (off, (char *) plain_ptr, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
+        sp_exec_u128 (off, (char *) plain_ptr, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
 
         plain_len = stop;
 
         char *comb_buf = (char *) device_param->combs_buf[il_pos].i;
         u32   comb_len =          device_param->combs_buf[il_pos].pw_len;
 
-        memcpy (plain_ptr + plain_len, comb_buf, comb_len);
+        // the mask and the word can together be longer than the buffer, and the candidate is cut
+        // to pw_max below anyway
 
-        plain_len += comb_len;
+        const u32 copy_len = MIN (comb_len, PW_MAX - plain_len);
+
+        memcpy (plain_ptr + plain_len, comb_buf, copy_len);
+
+        plain_len += copy_len;
 
         if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
 
@@ -406,6 +451,7 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
                 jobs[t].optimized     = (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) ? true : false;
                 jobs[t].pw_max        = hashconfig->pw_max;
                 jobs[t].always_ascii  = always_ascii;
+                jobs[t].autohex       = autohex;
                 jobs[t].buf           = pool + ((size_t) t * worker_buf_sz);
                 jobs[t].len           = 0;
 
@@ -500,7 +546,7 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
             if (device_param->combs_on_host == true)
             {
-              plain_len = hybrid_amp_rebuild (hashcat_ctx, device_param, il_pos, plain_ptr, pw, pw_idx->len);
+              plain_len = hybrid_amp_rebuild (hashcat_ctx, device_param, il_pos, plain_ptr, PW_MAX, pw, pw_idx->len);
             }
             else
             {
@@ -524,6 +570,11 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
   }
 
   out_flush (&out);
+
+  // Under --stdin-timeout-flush one batch can be all there is for a while, so what it printed goes
+  // to the reader now rather than when the stdio buffer fills or the session ends
+
+  if ((filename == NULL) && (user_options->stdin_timeout_flush > 0)) fflush (stdout);
 
   if (out.write_failed == true)
   {

@@ -13,11 +13,23 @@
 #include "shared.h"
 #include "path.h"
 #include "thread.h"
+#include "status_rc.h"
 #include "outfile_check.h"
 
 static int sort_by_salt_buf (const void *v1, const void *v2, MAYBE_UNUSED void * v3)
 {
   return sort_by_salt (v1, v2);
+}
+
+// out_info[].file_name points into these strings, so free them only together with out_info
+
+static void outfile_files_free (char **out_files)
+{
+  if (out_files == NULL) return;
+
+  for (u32 i = 0; out_files[i] != NULL; i++) hcfree (out_files[i]);
+
+  hcfree (out_files);
 }
 
 static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
@@ -132,7 +144,7 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
     {
       event_log_error (hashcat_ctx, "%s: %s", root_directory, strerror (errno));
 
-      hcfree (out_files);
+      outfile_files_free (out_files);
       hcfree (out_info);
 
       return -1;
@@ -141,6 +153,16 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
     if (outfile_check_stat.st_mtime > folder_mtime)
     {
       char **out_files_new = scan_directory (root_directory);
+
+      if (out_files_new == NULL)
+      {
+        event_log_error (hashcat_ctx, "%s: %s", root_directory, strerror (errno));
+
+        outfile_files_free (out_files);
+        hcfree (out_info);
+
+        return -1;
+      }
 
       int out_cnt_new = count_dictionaries (out_files_new);
 
@@ -173,7 +195,7 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       }
 
       hcfree (out_info);
-      hcfree (out_files);
+      outfile_files_free (out_files);
 
       out_files = out_files_new;
       out_cnt   = out_cnt_new;
@@ -189,6 +211,11 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
     const bool announce = ((once == true) && (out_cnt > 0));
 
     if (announce == true) EVENT (EVENT_OUTCHECK_PREFLIGHT_PRE);
+
+    outcheck_cracked_t cracked_pass;
+
+    cracked_pass.digests = 0;
+    cracked_pass.files   = 0;
 
     for (int j = 0; j < out_cnt; j++)
     {
@@ -217,6 +244,8 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       // leaves room for a terminator
 
       char *line_buf = (char *) hcmalloc (HCBUFSIZ_LARGE + 1);
+
+      u32 digests_file = 0;
 
       // large portion of the following code is the same as in potfile_remove_parse
       // maybe subject of a future optimization
@@ -319,6 +348,8 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
               hashes->digests_done++;
 
+              digests_file++;
+
               salt_buf->digests_done++;
 
               if (salt_buf->digests_done == salt_buf->digests_cnt)
@@ -342,6 +373,12 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
       hcfree (line_buf);
 
+      if (digests_file > 0)
+      {
+        cracked_pass.digests += digests_file;
+        cracked_pass.files   += 1;
+      }
+
       out_info[j].seek = hc_ftell (&fp);
 
       hc_fclose (&fp);
@@ -350,6 +387,11 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
     }
 
     if (announce == true) EVENT (EVENT_OUTCHECK_PREFLIGHT_POST);
+
+    // The preflight count is printed on the startup screen. During the attack a removal would only
+    // move the Recovered counter, so each pass that removes hashes prints a line for them.
+
+    if ((once == false) && (cracked_pass.digests > 0)) EVENT_DATA (EVENT_OUTCHECK_CRACKED, &cracked_pass, sizeof (cracked_pass));
   }
 
   hcfree (hash_buf.esalt);
@@ -361,7 +403,7 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
   hcfree (out_info);
 
-  hcfree (out_files);
+  outfile_files_free (out_files);
 
   return 0;
 }
@@ -377,7 +419,11 @@ HC_THREAD_FUNC thread_outfile_remove (void *p)
 
   if (outcheck_ctx->enabled == false) return 0;
 
-  outfile_remove (hashcat_ctx, false);
+  // The checks end with the error, so the run ends with it too, as the preflight pass does.
+
+  const int rc = outfile_remove (hashcat_ctx, false);
+
+  if (rc == -1) status_abort_with_error (hashcat_ctx, RC_FINAL_ERROR_TASK);
 
   return 0;
 }

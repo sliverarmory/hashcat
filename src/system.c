@@ -46,23 +46,8 @@
 #endif
 void setup_environment_variables (const folder_config_t *folder_config)
 {
-  char *compute = getenv ("COMPUTE");
-
-  if (compute)
-  {
-    char *display;
-
-    hc_asprintf (&display, "DISPLAY=%s", compute);
-
-    putenv (display);
-
-    hcfree (display);
-  }
-  else
-  {
-    if (getenv ("DISPLAY") == NULL)
-      putenv ((char *) "DISPLAY=:0");
-  }
+  if (getenv ("DISPLAY") == NULL)
+    putenv ((char *) "DISPLAY=:0");
 
   // a debug build turns off our own kernel cache, so the runtime caches have to go too, or a stale
   // binary from an earlier run is what gets executed
@@ -74,6 +59,13 @@ void setup_environment_variables (const folder_config_t *folder_config)
   if (getenv ("POCL_KERNEL_CACHE") == NULL)
     putenv ((char *) "POCL_KERNEL_CACHE=0");
   #endif
+
+  // the Intel CPU runtime vectorizes each kernel on its own, on top of our explicit vector types.
+  // that costs compile time on every kernel it builds, and with it on, the RAR3 optimized kernels
+  // of 12500 and 23700 fault
+
+  if (getenv ("CL_CONFIG_CPU_VECTORIZER_MODE") == NULL)
+    putenv ((char *) "CL_CONFIG_CPU_VECTORIZER_MODE=1");
 
   if (getenv ("TMPDIR") == NULL)
   {
@@ -208,6 +200,33 @@ int select_write_timeout (int sockfd, const int sec)
 int select_read_timeout_console (const int sec)
 {
   const HANDLE hStdIn = GetStdHandle (STD_INPUT_HANDLE);
+
+  // An anonymous pipe handle is always signalled, so waiting on it returns at once whether or not
+  // anything has arrived, and the read after it blocks. A silent pipe then never times out, and
+  // --stdin-timeout-abort never fires. PeekNamedPipe () returns the number of bytes waiting, so a
+  // pipe is polled with it for the time the caller allows.
+
+  if (GetFileType (hStdIn) == FILE_TYPE_PIPE)
+  {
+    const ULONGLONG deadline = GetTickCount64 () + ((ULONGLONG) sec * 1000);
+
+    while (1)
+    {
+      DWORD avail = 0;
+
+      // A peek that fails counts as readable, so that the read after it reports what happened: the
+      // end of the input for a writer that has gone away, an error otherwise. GetFileType () also
+      // calls a socket a pipe, and PeekNamedPipe () refuses one, so a socket is read as before.
+
+      if (PeekNamedPipe (hStdIn, NULL, 0, NULL, &avail, NULL) == FALSE) return 1;
+
+      if (avail > 0) return 1;
+
+      if (GetTickCount64 () >= deadline) return 0;
+
+      Sleep (10);
+    }
+  }
 
   const DWORD rc = WaitForSingleObject (hStdIn, sec * 1000);
 

@@ -7,6 +7,7 @@
 #include "types.h"
 #include "memory.h"
 #include "locking.h"
+#include "secp256k1_comb.h"
 #include "thread.h"
 #include "timer.h"
 #include "tuningdb.h"
@@ -41,6 +42,8 @@
 #include "status_rc.h"
 
 #if defined (__linux__)
+#include <sys/ioctl.h>
+
 static const char *const  dri_card0_path = "/dev/dri/card0";
 
 static const char *const  drm_card0_vendor_path = "/sys/class/drm/card0/device/vendor";
@@ -61,6 +64,8 @@ static const u32 full80 = 0x80808080;
 // ATTACK_MODE_GENERIC and a mode that hashes outside the kernel keeps its feed on the host. -a 3 and
 // the combinator kernels have no host side index to permute, or rebuild the base word from the work
 // item id, and outfile.c reads that id back unmapped.
+
+static int run_hook23_host (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 salt_pos, const u64 pws_cnt);
 
 static bool length_sort_possible (const hashcat_ctx_t *hashcat_ctx)
 {
@@ -163,6 +168,52 @@ u64 gidvid_to_feed_pos (const hc_device_param_t *device_param, const u64 gidvid)
   return feed_pos;
 }
 
+// Where in the keyspace the word behind a work item came from. A batch counts on from
+// words_off_launch until a run of its own begins, and from there the last run that begins at or
+// before the word gives its position. See pw_run_t.
+//
+// A batch can hold a run after every reject, so the run is found by bisection rather than by a walk.
+// The runs begin at ascending candidates, because pw_runs_from () moves a run that has none yet.
+
+u128 gidvid_to_word_pos (const hc_device_param_t *device_param, const u64 gidvid)
+{
+  const u64 feed_pos = gidvid_to_feed_pos (device_param, gidvid);
+
+  u32 lo = 0;
+  u32 hi = device_param->runs_launch_cnt;
+
+  while (lo < hi)
+  {
+    const u32 mid = lo + ((hi - lo) / 2);
+
+    if (device_param->runs_launch_buf[mid].pws_idx > feed_pos)
+    {
+      hi = mid;
+    }
+    else
+    {
+      lo = mid + 1;
+    }
+  }
+
+  // lo is the number of runs that begin at or before the word
+
+  u64  run_idx = 0;
+  u128 run_off = device_param->words_off_launch;
+
+  if (lo > 0)
+  {
+    const pw_run_t *run = &device_param->runs_launch_buf[lo - 1];
+
+    run_idx = run->pws_idx;
+    run_off = run->words_off;
+  }
+
+  const u128 word_pos = run_off + (feed_pos - run_idx);
+
+  return word_pos;
+}
+
 // How long one launch is allowed to take. It was a table of four, selected by -w, and a user who
 // wanted speed had no reason to pick any of the lower three. The cost model does not produce the
 // long launches the search based tuner did, so the responsiveness those profiles bought is no
@@ -219,6 +270,8 @@ static const cl_mem_flags opencl_mem_flags[HC_DEV_BUF_CNT] =
   [HC_DEV_BUF_PCFG_CELLS]     = CL_MEM_READ_ONLY,
   [HC_DEV_BUF_PCFG_POOL]      = CL_MEM_READ_ONLY,
   [HC_DEV_BUF_PCFG_WMAP]      = CL_MEM_READ_ONLY,
+  [HC_DEV_BUF_SWEEP_BUF]      = CL_MEM_READ_ONLY,
+  [HC_DEV_BUF_GTABLE]         = CL_MEM_READ_ONLY,
 };
 
 #if defined (__APPLE__)
@@ -267,6 +320,8 @@ static const metalResourceStorageMode_t metal_storage_modes[HC_DEV_BUF_CNT] =
   [HC_DEV_BUF_PCFG_CELLS]     = MTL_STORAGE_MODE_SHARED,
   [HC_DEV_BUF_PCFG_POOL]      = MTL_STORAGE_MODE_SHARED,
   [HC_DEV_BUF_PCFG_WMAP]      = MTL_STORAGE_MODE_SHARED,
+  [HC_DEV_BUF_SWEEP_BUF]      = MTL_STORAGE_MODE_SHARED,
+  [HC_DEV_BUF_GTABLE]         = MTL_STORAGE_MODE_SHARED,
 };
 #endif // __APPLE__
 
@@ -721,11 +776,19 @@ static const hc_dev_kern_t kern_run_all[] =
   HC_DEV_KERN_INIT2,
   HC_DEV_KERN_LOOP2P,
   HC_DEV_KERN_LOOP2,
+  HC_DEV_KERN_INIT3,
+  HC_DEV_KERN_LOOP3P,
+  HC_DEV_KERN_LOOP3,
   HC_DEV_KERN_AUX1,
   HC_DEV_KERN_AUX2,
   HC_DEV_KERN_AUX3,
   HC_DEV_KERN_AUX4,
   HC_DEV_KERN_AUX5,
+  HC_DEV_KERN_AUX6,
+  HC_DEV_KERN_AUX7,
+  HC_DEV_KERN_1R,
+  HC_DEV_KERN_2R,
+  HC_DEV_KERN_3R,
 };
 
 static const int kern_run_cnt = sizeof (kern_run_all) / sizeof (kern_run_all[0]);
@@ -749,24 +812,30 @@ static hc_dev_kern_t kern_run_to_slot (const int kern_run)
     case KERN_RUN_INIT2:  return HC_DEV_KERN_INIT2;
     case KERN_RUN_LOOP2P: return HC_DEV_KERN_LOOP2P;
     case KERN_RUN_LOOP2:  return HC_DEV_KERN_LOOP2;
+    case KERN_RUN_INIT3:  return HC_DEV_KERN_INIT3;
+    case KERN_RUN_LOOP3P: return HC_DEV_KERN_LOOP3P;
+    case KERN_RUN_LOOP3:  return HC_DEV_KERN_LOOP3;
     case KERN_RUN_AUX1:   return HC_DEV_KERN_AUX1;
     case KERN_RUN_AUX2:   return HC_DEV_KERN_AUX2;
     case KERN_RUN_AUX3:   return HC_DEV_KERN_AUX3;
     case KERN_RUN_AUX4:   return HC_DEV_KERN_AUX4;
     case KERN_RUN_AUX5:   return HC_DEV_KERN_AUX5;
     case KERN_RUN_AUX6:   return HC_DEV_KERN_AUX6;
+    case KERN_RUN_AUX7:   return HC_DEV_KERN_AUX7;
   }
 
   return HC_DEV_KERN_CNT;
 }
 
 // The auxiliary kernels in slot order, so the kernel setup and the association run walk them rather
-// than repeat a block per slot. Adding a slot is 7 lines: one entry here, one in the switch above,
-// one in aux_kern_run_selftest in selftest.c, and in types.h one each in kern_run_t, hc_dev_kern_t,
-// the KERN_BIT_ defines and AUX_KERNEL_CNT.
+// than repeat a block per slot. Adding a slot is eight lines: one entry here, one in the switch
+// above, one in kern_run_all above that, one in aux_kern_run_selftest in selftest.c, and in types.h
+// one each in kern_run_t, hc_dev_kern_t, the KERN_BIT_ defines and AUX_KERNEL_CNT.
 //
-// Only the 4 in types.h are checked for you. Raising AUX_KERNEL_CNT without extending both tables
-// compiles without a diagnostic and leaves the new slot reading kern_run 0.
+// Only the four in types.h are checked for you. Raising AUX_KERNEL_CNT without extending both
+// aux_kern_run tables compiles without a diagnostic and leaves the new slot reading kern_run 0. A
+// slot missing from kern_run_all compiles too, and its private memory is left out of the device
+// memory estimate.
 
 static const int aux_kern_run[AUX_KERNEL_CNT] =
 {
@@ -776,6 +845,7 @@ static const int aux_kern_run[AUX_KERNEL_CNT] =
   KERN_RUN_AUX4,
   KERN_RUN_AUX5,
   KERN_RUN_AUX6,
+  KERN_RUN_AUX7,
 };
 
 static void **kernel_params_mp_with_id (hc_device_param_t *device_param, const int kern_run)
@@ -1022,6 +1092,167 @@ static bool amd_free_mem_disabled (void)
 
   return hc_env_flag ("HASHCAT_NO_AMD_FREE_MEM", &cache);
 }
+
+#if defined (__linux__)
+
+// DRM_XE_DEVICE_QUERY_MEM_REGIONS reports the size of each memory region of an xe card and the
+// bytes every process together holds there. The layouts are those of the kernel's drm/xe_drm.h,
+// which older distributions do not ship.
+
+typedef struct xe_device_query
+{
+  u64 extensions;
+  u32 query;
+  u32 size;
+  u64 data;
+  u64 reserved[2];
+
+} xe_device_query_t;
+
+typedef struct xe_mem_region
+{
+  u16 mem_class;
+  u16 instance;
+  u32 min_page_size;
+  u64 total_size;
+  u64 used;
+  u64 cpu_visible_size;
+  u64 cpu_visible_used;
+  u64 reserved[6];
+
+} xe_mem_region_t;
+
+typedef struct xe_query_mem_regions
+{
+  u32 num_mem_regions;
+  u32 pad;
+
+  xe_mem_region_t mem_regions[];
+
+} xe_query_mem_regions_t;
+
+#define XE_IOCTL_DEVICE_QUERY       _IOWR ('d', 0x40 + 0x00, xe_device_query_t)
+#define XE_DEVICE_QUERY_MEM_REGIONS 1
+#define XE_MEM_REGION_CLASS_VRAM    1
+
+// Returns false when the driver gives no figure. Linux 6.18, 6.17.4 and 6.12.54 report the used
+// figure to every process. Earlier kernels report it only to a process with CAP_PERFMON or
+// CAP_SYS_ADMIN, and 0 to everyone else. A real reading is never 0, because the driver keeps some
+// VRAM for itself. A full card is an answer, 0 bytes free, and not a missing one.
+
+static bool xe_vram_free_fd (const int fd, u64 *vram_free)
+{
+  xe_device_query_t query;
+
+  memset (&query, 0, sizeof (query));
+
+  query.query = XE_DEVICE_QUERY_MEM_REGIONS;
+
+  if (ioctl (fd, XE_IOCTL_DEVICE_QUERY, &query) == -1) return false;
+
+  if (query.size < sizeof (xe_query_mem_regions_t)) return false;
+
+  xe_query_mem_regions_t *regions = (xe_query_mem_regions_t *) hccalloc (1, query.size);
+
+  if (regions == NULL) return false;
+
+  query.data = (u64) (uintptr_t) regions;
+
+  u64 total = 0;
+  u64 used  = 0;
+
+  if (ioctl (fd, XE_IOCTL_DEVICE_QUERY, &query) == 0)
+  {
+    const u32 regions_max = (query.size - sizeof (xe_query_mem_regions_t)) / sizeof (xe_mem_region_t);
+
+    const u32 regions_cnt = MIN (regions->num_mem_regions, regions_max);
+
+    for (u32 i = 0; i < regions_cnt; i++)
+    {
+      const xe_mem_region_t *region = &regions->mem_regions[i];
+
+      if (region->mem_class != XE_MEM_REGION_CLASS_VRAM) continue;
+
+      total += region->total_size;
+      used  += region->used;
+    }
+  }
+
+  hcfree (regions);
+
+  if (used == 0) return false;
+
+  *vram_free = (used >= total) ? 0 : total - used;
+
+  return true;
+}
+
+// The OpenCL device is found by its PCI address. It counts only if the driver bound to it is xe,
+// and its render node is the one listed in the device's drm folder in sysfs.
+
+static bool xe_vram_free (const hc_device_param_t *device_param, u64 *vram_free)
+{
+  char syspath[64];
+
+  snprintf (syspath, sizeof (syspath), "/sys/bus/pci/devices/%04x:%02x:%02x.%x", device_param->pcie_domain, device_param->pcie_bus, device_param->pcie_device, device_param->pcie_function);
+
+  char link_path[HCBUFSIZ_TINY];
+
+  snprintf (link_path, sizeof (link_path), "%s/driver", syspath);
+
+  char driver[HCBUFSIZ_TINY];
+
+  const ssize_t driver_len = readlink (link_path, driver, sizeof (driver) - 1);
+
+  if (driver_len == -1) return false;
+
+  driver[driver_len] = 0;
+
+  const char *driver_name = strrchr (driver, '/');
+
+  if (driver_name == NULL) return false;
+
+  if (strcmp (driver_name, "/xe") != 0) return false;
+
+  char drm_path[HCBUFSIZ_TINY];
+
+  snprintf (drm_path, sizeof (drm_path), "%s/drm", syspath);
+
+  DIR *dir = opendir (drm_path);
+
+  if (dir == NULL) return false;
+
+  char node_path[HCBUFSIZ_TINY];
+
+  node_path[0] = 0;
+
+  struct dirent *entry = NULL;
+
+  while ((entry = readdir (dir)) != NULL)
+  {
+    if (strncmp (entry->d_name, "renderD", 7) != 0) continue;
+
+    snprintf (node_path, sizeof (node_path), "/dev/dri/%s", entry->d_name);
+
+    break;
+  }
+
+  closedir (dir);
+
+  if (node_path[0] == 0) return false;
+
+  const int fd = open (node_path, O_RDWR | O_CLOEXEC);
+
+  if (fd == -1) return false;
+
+  const bool answered = xe_vram_free_fd (fd, vram_free);
+
+  close (fd);
+
+  return answered;
+}
+
+#endif
 
 // Drop a device, and say what for.
 //
@@ -1706,11 +1937,11 @@ static u64 kernel_file_chksum (const char *kernel_file)
   return chksum;
 }
 
-static u64 kernel_shared_chksum (const char *kernel_dir)
+static bool kernel_shared_chksum (const char *kernel_dir, u64 *out)
 {
   char **files = scan_directory (kernel_dir);
 
-  if (files == NULL) return 0;
+  if (files == NULL) return false;
 
   u64 chksum = 0;
 
@@ -1733,7 +1964,9 @@ static u64 kernel_shared_chksum (const char *kernel_dir)
 
   hcfree (files);
 
-  return chksum;
+  *out = chksum;
+
+  return true;
 }
 
 // The cache directory belongs to the user, not to one run, so two hashcat processes on the same host
@@ -1765,9 +1998,12 @@ static bool write_kernel_binary (hashcat_ctx_t *hashcat_ctx, const char *kernel_
 {
   if (binary_size > 0)
   {
-    // Leave room for the unique suffix after a full kernel path.
+    // The kernel path is built in KERNEL_PATH_SZ bytes of its own, and the suffix adds twenty one on
+    // top, so the room here is the one plus the other. Sized to KERNEL_PATH_SZ alone it would truncate
+    // a deep --cache-path, and two kernels cut to the same temporary name is the collision this suffix
+    // is here to avoid.
 
-    char tmp_file[HCBUFSIZ_SMALL + 32];
+    char tmp_file[KERNEL_PATH_SZ + 32];
 
     snprintf (tmp_file, sizeof (tmp_file), "%s.tmp.%016" PRIx64, kernel_file, hc_tmp_tag ());
 
@@ -1781,7 +2017,7 @@ static bool write_kernel_binary (hashcat_ctx_t *hashcat_ctx, const char *kernel_
       // The kernels directory is created at startup without a check, so on a cache path that does
       // not allow it the open fails with "No such file or directory". Name the directory instead.
 
-      char dir[HCBUFSIZ_SMALL + 32];
+      char dir[KERNEL_PATH_SZ + 32];
 
       snprintf (dir, sizeof (dir), "%s", tmp_file);
 
@@ -1867,6 +2103,28 @@ static u32 pcfg_dev_rules (const user_options_t *user_options)
   return 0;
 }
 
+// A kernel path that filled its buffer was cut to fit, and what follows is a read that fails or a
+// build that fails, naming a file which looks plausible. Both messages then point at the kernel,
+// which is the one thing that is not wrong, so the install path is named here instead.
+
+bool kernel_path_fits (hashcat_ctx_t *hashcat_ctx, const char *path)
+{
+  if (strlen (path) < KERNEL_PATH_SZ - 1) return true;
+
+  event_log_error (hashcat_ctx, "A kernel path did not fit in %d bytes and was cut short:", KERNEL_PATH_SZ);
+  event_log_error (hashcat_ctx, "%s", path);
+  event_log_error (hashcat_ctx, NULL);
+
+  event_log_warning (hashcat_ctx, "The kernel is fine. What is too long is the path it is under. A cut path loses the");
+  event_log_warning (hashcat_ctx, "end of the checksum that tells one device and one set of build options from another,");
+  event_log_warning (hashcat_ctx, "so two different builds could come to share a cache entry.");
+  event_log_warning (hashcat_ctx, "Install hashcat somewhere shorter. On a POSIX system the cache path can also be moved");
+  event_log_warning (hashcat_ctx, "with XDG_CACHE_HOME and the profile path with XDG_DATA_HOME.");
+  event_log_warning (hashcat_ctx, NULL);
+
+  return false;
+}
+
 void generate_source_kernel_filename (const bool slow_candidates, const u32 attack_exec, const u32 attack_kern, const u32 kern_type, const u32 opti_type, char *shared_dir, char *source_file)
 {
   if (opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
@@ -1875,12 +2133,12 @@ void generate_source_kernel_filename (const bool slow_candidates, const u32 atta
     {
       if (slow_candidates == true)
       {
-        snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
+        snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
       }
       else
       {
         if (attack_kern == ATTACK_KERN_STRAIGHT)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
         // 43 modes ship an _a4-optimized.cl, from when -a 4 gained a device engine on the modes that
         // have only an optimized kernel. A mode without one never reaches this arm, because
         // generic_instance_init () refuses -O there and says to run without it.
@@ -1890,18 +2148,18 @@ void generate_source_kernel_filename (const bool slow_candidates, const u32 atta
         // names _s04, and the entry point lookup fails on a file that is otherwise correct.
 
         else if (attack_kern == ATTACK_KERN_PCFG)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a4-optimized.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a4-optimized.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_COMBI)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a1-optimized.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a1-optimized.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_BF)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a3-optimized.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a3-optimized.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_NONE)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-optimized.cl", shared_dir, (int) kern_type);
       }
     }
     else
     {
-      snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d-optimized.cl", shared_dir, (int) kern_type);
+      snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d-optimized.cl", shared_dir, (int) kern_type);
     }
   }
   else
@@ -1910,25 +2168,25 @@ void generate_source_kernel_filename (const bool slow_candidates, const u32 atta
     {
       if (slow_candidates == true)
       {
-        snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
+        snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
       }
       else
       {
         if (attack_kern == ATTACK_KERN_STRAIGHT)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_PCFG)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a4-pure.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a4-pure.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_COMBI)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a1-pure.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a1-pure.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_BF)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a3-pure.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a3-pure.cl", shared_dir, (int) kern_type);
         else if (attack_kern == ATTACK_KERN_NONE)
-          snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
+          snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d_a0-pure.cl", shared_dir, (int) kern_type);
       }
     }
     else
     {
-      snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/m%05d-pure.cl", shared_dir, (int) kern_type);
+      snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/m%05d-pure.cl", shared_dir, (int) kern_type);
     }
   }
 }
@@ -1941,12 +2199,12 @@ void generate_cached_kernel_filename (const bool slow_candidates, const u32 atta
     {
       if (slow_candidates == true)
       {
-        snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+        snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
       }
       else
       {
         if (attack_kern == ATTACK_KERN_STRAIGHT)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         // 43 modes ship an _a4-optimized.cl, from when -a 4 gained a device engine on the modes that
         // have only an optimized kernel. A mode without one never reaches this arm, because
         // generic_instance_init () refuses -O there and says to run without it.
@@ -1956,18 +2214,18 @@ void generate_cached_kernel_filename (const bool slow_candidates, const u32 atta
         // names _s04, and the entry point lookup fails on a file that is otherwise correct.
 
         else if (attack_kern == ATTACK_KERN_PCFG)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a4-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a4-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_COMBI)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a1-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a1-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_BF)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a3-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a3-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_NONE)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
       }
     }
     else
     {
-      snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+      snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d-optimized.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
     }
   }
   else
@@ -1976,48 +2234,48 @@ void generate_cached_kernel_filename (const bool slow_candidates, const u32 atta
     {
       if (slow_candidates == true)
       {
-        snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+        snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
       }
       else
       {
         if (attack_kern == ATTACK_KERN_STRAIGHT)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_PCFG)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a4-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a4-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_COMBI)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a1-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a1-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_BF)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a3-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a3-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
         else if (attack_kern == ATTACK_KERN_NONE)
-          snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+          snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d_a0-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
       }
     }
     else
     {
-      snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/m%05d-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
+      snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/m%05d-pure.%s.%s", cache_dir, (int) kern_type, device_name_chksum, (is_metal == true) ? "metallib" : "kernel");
     }
   }
 }
 
 void generate_source_kernel_shared_filename (char *shared_dir, char *source_file)
 {
-  snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/shared.cl", shared_dir);
+  snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/shared.cl", shared_dir);
 }
 
 void generate_cached_kernel_shared_filename (char *cache_dir, const char *device_name_chksum_amp_mp, char *cached_file, bool is_metal)
 {
-  snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/shared.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
+  snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/shared.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
 }
 
 void generate_source_kernel_mp_filename (const u32 opti_type, const u64 opts_type, char *shared_dir, char *source_file)
 {
   if ((opti_type & OPTI_TYPE_BRUTE_FORCE) && (opts_type & OPTS_TYPE_PT_GENERATE_BE))
   {
-    snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/markov_be.cl", shared_dir);
+    snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/markov_be.cl", shared_dir);
   }
   else
   {
-    snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/markov_le.cl", shared_dir);
+    snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/markov_le.cl", shared_dir);
   }
 }
 
@@ -2025,22 +2283,22 @@ void generate_cached_kernel_mp_filename (const u32 opti_type, const u64 opts_typ
 {
   if ((opti_type & OPTI_TYPE_BRUTE_FORCE) && (opts_type & OPTS_TYPE_PT_GENERATE_BE))
   {
-    snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/markov_be.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
+    snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/markov_be.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
   }
   else
   {
-    snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/markov_le.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
+    snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/markov_le.%s.%s", cache_dir, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
   }
 }
 
 void generate_source_kernel_amp_filename (const u32 attack_kern, char *shared_dir, char *source_file)
 {
-  snprintf (source_file, HCBUFSIZ_SMALL, "%s/OpenCL/amp_a%u.cl", shared_dir, attack_kern);
+  snprintf (source_file, KERNEL_PATH_SZ, "%s/OpenCL/amp_a%u.cl", shared_dir, attack_kern);
 }
 
 void generate_cached_kernel_amp_filename (const u32 attack_kern, char *cache_dir, const char *device_name_chksum_amp_mp, char *cached_file, bool is_metal)
 {
-  snprintf (cached_file, HCBUFSIZ_SMALL, "%s/kernels/amp_a%u.%s.%s", cache_dir, attack_kern, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
+  snprintf (cached_file, KERNEL_PATH_SZ, "%s/kernels/amp_a%u.%s.%s", cache_dir, attack_kern, device_name_chksum_amp_mp, (is_metal == true) ? "metallib" : "kernel");
 }
 
 int gidd_to_pw_t (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 gidd, pw_t *pw)
@@ -2455,7 +2713,42 @@ bool is_opti_kernel_no_pcfg (const hashcat_ctx_t *hashcat_ctx)
   return true;
 }
 
-int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u32 fast_iteration, const u32 salt_pos, const bool is_autotune)
+// A slow hash builds a chunk's candidates in the amp kernel, once for all the salts the chunk is tested
+// against. Four modes then convert them to UTF-16 in place. A fast hash builds its candidates inside
+// its own kernel and has nothing to prepare here.
+
+static int prepare_candidates (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_cnt)
+{
+  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL) return 0;
+
+  if (user_options->slow_candidates == false)
+  {
+    const u64 amp_base_cnt = (device_param->amp_base_cnt > 0) ? device_param->amp_base_cnt : pws_cnt;
+
+    // A single-item mask amplifier updates the coalesced base copy in place, because building those
+    // candidates in the kernel copies a whole pw_t per work item, which a slow hash with few
+    // iterations pays for in full.
+
+    if ((user_options->attack_mode == ATTACK_MODE_BF) && (amp_base_cnt == pws_cnt))
+    {
+      if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], 0, device_param->d_buf[HC_DEV_BUF_PWS_AMP_BUF], 0, pws_cnt * sizeof (pw_t)) == -1) return -1;
+    }
+
+    if (run_kernel_amp (hashcat_ctx, device_param, amp_base_cnt, pws_cnt) == -1) return -1;
+  }
+
+  if (hashconfig->opts_type & OPTS_TYPE_POST_AMP_UTF16LE)
+  {
+    if (run_kernel_utf8toutf16le (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], pws_cnt) == -1) return -1;
+  }
+
+  return 0;
+}
+
+static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u32 chunk_kind, const u32 salt_pos, const bool is_autotune)
 {
   bridge_ctx_t   *bridge_ctx   = hashcat_ctx->bridge_ctx;
   hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
@@ -2471,22 +2764,6 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
   if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
   {
-    if (user_options->attack_mode == ATTACK_MODE_BF)
-    {
-      if (hashconfig->kern_bits & KERN_BIT_TM)
-      {
-        const u32 size_tm = device_param->size_tm;
-
-        if (run_kernel_bzero (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_TM_C], size_tm) == -1) return -1;
-
-        if (run_kernel_tm (hashcat_ctx, device_param) == -1) return -1;
-
-        if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_BFS_C], 0, device_param->d_buf[HC_DEV_BUF_TM_C], 0, size_tm) == -1) return -1;
-
-        if (hc_dev_queue_flush (hashcat_ctx, device_param) == -1) return -1;
-      }
-    }
-
     hc_timer_t timer_fast;
 
     pipe_mark (&timer_fast);
@@ -2497,20 +2774,20 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
       if (highest_pw_len < 16)
       {
-        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_1, pws_pos, pws_cnt, true, fast_iteration, is_autotune) == -1) return -1;
+        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_1, pws_pos, pws_cnt, true, chunk_kind, is_autotune) == -1) return -1;
       }
       else if (highest_pw_len < 32)
       {
-        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_2, pws_pos, pws_cnt, true, fast_iteration, is_autotune) == -1) return -1;
+        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_2, pws_pos, pws_cnt, true, chunk_kind, is_autotune) == -1) return -1;
       }
       else
       {
-        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_3, pws_pos, pws_cnt, true, fast_iteration, is_autotune) == -1) return -1;
+        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_3, pws_pos, pws_cnt, true, chunk_kind, is_autotune) == -1) return -1;
       }
     }
     else
     {
-      if (run_kernel (hashcat_ctx, device_param, KERN_RUN_4, pws_pos, pws_cnt, true, fast_iteration, is_autotune) == -1) return -1;
+      if (run_kernel (hashcat_ctx, device_param, KERN_RUN_4, pws_pos, pws_cnt, true, chunk_kind, is_autotune) == -1) return -1;
     }
 
     pipe_acc (device_param, PIPE_LAUNCH, &timer_fast);
@@ -2544,9 +2821,7 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
     /* workflow overview:
 
       ATTACK_EXEC_OUTSIDE_KERNEL:
-        COPY_AMPLIFIER_MATERIAL
-        RUN_AMPLIFIER
-        RUN_UTF16_CONVERT
+        (the amplifier and the UTF-16 conversion run once per chunk, in run_cracker_loop ())
         RUN_INIT
         COPY_HOOK_DATA_TO_HOST
         CALL_HOOK12
@@ -2582,36 +2857,6 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
     if (true)
     {
-      // The amp kernel writes every candidate of the launch from the base words in pws_amp, the copy of
-      // the base word included, so only slow candidates still need them copied across. With more than
-      // one amplifier item in the launch the copy would cover just the first.
-
-      if (user_options->slow_candidates == true)
-      {
-        if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], 0, device_param->d_buf[HC_DEV_BUF_PWS_AMP_BUF], 0, pws_cnt * sizeof (pw_t)) == -1) return -1;
-      }
-      else
-      {
-        const u64 amp_base_cnt = (device_param->amp_base_cnt > 0) ? device_param->amp_base_cnt : pws_cnt;
-
-        // The exception is a mask launch with one amplifier item. Its base words go across in one
-        // coalesced copy and amp_a3 sets the first word in place, because building those candidates
-        // in the kernel copies a whole pw_t per work item, which a slow hash with few iterations pays
-        // for in full.
-
-        if ((user_options->attack_mode == ATTACK_MODE_BF) && (amp_base_cnt == pws_cnt))
-        {
-          if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], 0, device_param->d_buf[HC_DEV_BUF_PWS_AMP_BUF], 0, pws_cnt * sizeof (pw_t)) == -1) return -1;
-        }
-
-        if (run_kernel_amp (hashcat_ctx, device_param, amp_base_cnt, pws_cnt) == -1) return -1;
-      }
-
-      if (hashconfig->opts_type & OPTS_TYPE_POST_AMP_UTF16LE)
-      {
-        if (run_kernel_utf8toutf16le (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], pws_cnt) == -1) return -1;
-      }
-
       if (hashconfig->kern_bits & KERN_BIT_INIT)
       {
         if (run_kernel (hashcat_ctx, device_param, KERN_RUN_1, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
@@ -2757,8 +3002,9 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
             const u32 iter1r = hashes->salts_buf[salt_pos].salt_iter  * (salt_repeats + 1);
             const u32 iter2r = hashes->salts_buf[salt_pos].salt_iter2 * (salt_repeats + 1);
+            const u32 iter3r = hashes->salts_buf[salt_pos].salt_iter3 * (salt_repeats + 1);
 
-            const double iter_part = (double) ((iter * salt_repeat) + loop_pos + loop_left) / (double) (iter1r + iter2r);
+            const double iter_part = (double) ((iter * salt_repeat) + loop_pos + loop_left) / (double) (iter1r + iter2r + iter3r);
 
             const u64 perf_sum_all = (u64) (pws_cnt * iter_part);
 
@@ -2774,7 +3020,9 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
             {
               if (speed_msec > 4000)
               {
-                device_param->speed_pos = 1;
+                // the launches booked before this one stay in the window
+
+                device_param->speed_pos = speed_pos + 1;
 
                 device_param->speed_only_finish = true;
 
@@ -2791,55 +3039,18 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
             if (hc_dev_synchronize (hashcat_ctx, device_param) == -1) return -1;
 
-            const int hook_threads = (int) user_options->hook_threads;
+            // a deep-comp mode answers one digest per comp pass, so its host hook runs inside
+            // that loop (below), once per digest, instead of once here
 
-            hook_thread_param_t *hook_threads_param = (hook_thread_param_t *) hcmalloc (hook_threads * sizeof (hook_thread_param_t));
-            hc_thread_t         *c_threads          = (hc_thread_t *)         hcmalloc (hook_threads * sizeof (hc_thread_t));
+            const bool hook_per_digest = (hashconfig->opts_type & OPTS_TYPE_DEEP_COMP_KERNEL)
+                                      && (user_options->attack_mode != ATTACK_MODE_ASSOCIATION);
 
-            int hook_threads_live = 0;
-
-            for (int i = 0; i < hook_threads; i++)
+            if (hook_per_digest == false)
             {
-              hook_thread_param_t *hook_thread_param = hook_threads_param + i;
+              if (run_hook23_host (hashcat_ctx, device_param, salt_pos, pws_cnt) == -1) return -1;
 
-              hook_thread_param->tid = i;
-              hook_thread_param->tsz = hook_threads;
-
-              hook_thread_param->module_ctx = module_ctx;
-              hook_thread_param->status_ctx = status_ctx;
-
-              hook_thread_param->device_param = device_param;
-
-              hook_thread_param->hook_extra_param = module_ctx->hook_extra_params[i];
-              hook_thread_param->hook_salts_buf = hashes->hook_salts_buf;
-
-              hook_thread_param->salt_pos = salt_pos;
-
-              hook_thread_param->salt_per_pw = (user_options->attack_mode == ATTACK_MODE_ASSOCIATION);
-              hook_thread_param->pws_pos     = device_param->kernel_param.pws_pos;
-
-              hook_thread_param->pws_cnt = pws_cnt;
-
-              // this runs on every kernel launch for a mode with a hook, so a failed create must
-              // not leave an unset handle for hc_thread_wait () to join. Run the hook here and
-              // keep the handles that started packed at the front.
-
-              if (hc_thread_create_ok (c_threads[hook_threads_live], hook23_thread, hook_thread_param) == true)
-              {
-                hook_threads_live++;
-              }
-              else
-              {
-                hook23_thread (hook_thread_param);
-              }
+              if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_HOOKS], 0, device_param->hooks_buf, pws_cnt * hashconfig->hook_size) == -1) return -1;
             }
-
-            hc_thread_wait (hook_threads_live, c_threads);
-
-            hcfree (c_threads);
-            hcfree (hook_threads_param);
-
-            if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_HOOKS], 0, device_param->hooks_buf, pws_cnt * hashconfig->hook_size) == -1) return -1;
           }
         }
       }
@@ -2893,8 +3104,9 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
 
             const u32 iter1r = hashes->salts_buf[salt_pos].salt_iter  * (salt_repeats + 1);
             const u32 iter2r = hashes->salts_buf[salt_pos].salt_iter2 * (salt_repeats + 1);
+            const u32 iter3r = hashes->salts_buf[salt_pos].salt_iter3 * (salt_repeats + 1);
 
-            const double iter_part = (double) (iter1r + (iter * salt_repeat) + loop_pos + loop_left) / (double) (iter1r + iter2r);
+            const double iter_part = (double) (iter1r + (iter * salt_repeat) + loop_pos + loop_left) / (double) (iter1r + iter2r + iter3r);
 
             const u64 perf_sum_all = (u64) (pws_cnt * iter_part);
 
@@ -2923,6 +3135,69 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
             if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_TMPS], 0, device_param->h_tmps, pws_cnt * hashconfig->tmp_size) == -1) return -1;
 
             if (hc_dev_synchronize (hashcat_ctx, device_param) == -1) return -1;
+          }
+        }
+      }
+    }
+
+    if (hashconfig->kern_bits & KERN_BIT_INIT3)
+    {
+      if (run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT3, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
+    }
+
+    if (true)
+    {
+      const u32 salt_repeats = hashes->salts_buf[salt_pos].salt_repeats;
+
+      for (u32 salt_repeat = 0; salt_repeat <= salt_repeats; salt_repeat++)
+      {
+        device_param->kernel_param.salt_repeat = salt_repeat;
+
+        if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
+        {
+          if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3P, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
+        }
+
+        if (hashconfig->kern_bits & KERN_BIT_LOOP3)
+        {
+          u32 iter = hashes->salts_buf[salt_pos].salt_iter3;
+
+          u32 loop_step = device_param->kernel_loops;
+
+          for (u32 loop_pos = 0, slow_iteration = 0; loop_pos < iter; loop_pos += loop_step, slow_iteration++)
+          {
+            u32 loop_left = iter - loop_pos;
+
+            loop_left = MIN (loop_left, loop_step);
+
+            device_param->kernel_param.loop_pos = loop_pos;
+            device_param->kernel_param.loop_cnt = loop_left;
+
+            if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3, pws_pos, pws_cnt, true, slow_iteration, is_autotune) == -1) return -1;
+
+            //bug?
+            //while (status_ctx->run_thread_level2 == false) break;
+            if (status_ctx->run_thread_level2 == false) break;
+
+            /**
+             * speed
+             */
+
+            const u32 iter1r = hashes->salts_buf[salt_pos].salt_iter  * (salt_repeats + 1);
+            const u32 iter2r = hashes->salts_buf[salt_pos].salt_iter2 * (salt_repeats + 1);
+            const u32 iter3r = hashes->salts_buf[salt_pos].salt_iter3 * (salt_repeats + 1);
+
+            const double iter_part = (double) (iter1r + iter2r + (iter * salt_repeat) + loop_pos + loop_left) / (double) (iter1r + iter2r + iter3r);
+
+            const u64 perf_sum_all = (u64) (pws_cnt * iter_part);
+
+            double speed_msec = hc_timer_get (device_param->timer_speed);
+
+            const u32 speed_pos = device_param->speed_pos;
+
+            device_param->speed_cnt[speed_pos] = perf_sum_all;
+
+            device_param->speed_msec[speed_pos] = speed_msec;
           }
         }
       }
@@ -2987,6 +3262,23 @@ int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
           {
             device_param->kernel_param.loop_pos = loops_pos;
             device_param->kernel_param.loop_cnt = loops_cnt;
+
+            // a hook that answers one digest per comp pass runs on the host once per digest,
+            // so each pass only carries the verdict for its own digest
+
+            if (hashconfig->kern_bits & KERN_BIT_HOOK23)
+            {
+              const int rc_hook = run_hook23_host (hashcat_ctx, device_param, salt_pos, pws_cnt);
+
+              if (rc_hook == -1) return -1;
+
+              // the host buffer still holds the verdicts of the previous digest, so a pass the hook
+              // did not finish must not reach the comp kernel
+
+              if (rc_hook == 1) break;
+
+              if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_HOOKS], 0, device_param->hooks_buf, pws_cnt * hashconfig->hook_size) == -1) return -1;
+            }
 
             const u32 deep_comp_kernel = module_ctx->module_deep_comp_kernel (hashes, salt_pos, loops_pos);
 
@@ -3691,6 +3983,28 @@ static u32 launch_vector_width (const hashconfig_t *hashconfig, const hc_device_
   return vector_width;
 }
 
+// How many work items a launch of a mode with OPTS_TYPE_THREAD_MULTI_DISABLE gives one candidate. The
+// flag gives each a whole work group, and that stays where the module's tuning variant does not say
+// otherwise. Where it does, the loop kernels of the phases it names give a candidate loop_lanes work
+// items, several candidates to a work group, and every other kernel of the mode one, see
+// tune_variant_t. Whole work groups there would launch up to 32 times the groups the work needs, and
+// on an RTX 4090 that cost the single-lane scrypt kernel 17 percent of its speed.
+
+static u64 launch_items_per_candidate (const hc_device_param_t *device_param, const u32 kern_run, const u64 kernel_threads)
+{
+  if (device_param->kernel_loop_lanes == 0) return kernel_threads;
+
+  u32 phase = 0;
+
+  if ((kern_run == KERN_RUN_2P)     || (kern_run == KERN_RUN_2))     phase = 1u << 0;
+  if ((kern_run == KERN_RUN_LOOP2P) || (kern_run == KERN_RUN_LOOP2)) phase = 1u << 1;
+  if ((kern_run == KERN_RUN_LOOP3P) || (kern_run == KERN_RUN_LOOP3)) phase = 1u << 2;
+
+  const u64 items = ((device_param->kernel_loop_phases & phase) != 0) ? device_param->kernel_loop_lanes : 1;
+
+  return items;
+}
+
 // A batch shorter than one full launch, a small wordlist or the end of any wordlist, used to run in
 // work groups of the tuned thread count. 1000 candidates at 1024 threads are one work group, so one
 // compute unit does all the work while the others idle, and for a slow hash that costs seconds.
@@ -3740,14 +4054,57 @@ static u64 launch_threads_short_batch (const hashconfig_t *hashconfig, const hc_
 // parameters and copies the count back asynchronously through pinned memory, and its wait sleeps
 // through the time the same kernel took last time and polls for the rest.
 //
-// The margin is how early the sleep ends. It doubles when the launch was already done at the first
-// poll, because then the thread may have woken late, and it shrinks when the poll took more than half
-// of it. It settles near the time this host needs to wake up, so the poll costs little CPU.
+// The margin is how early the sleep ends. It has to cover how late this host wakes, which the sleep
+// below measures for itself, and the run to run variation of the kernel, which the floor covers.
 
-#define LAUNCH_MARGIN_START_US 1000
-#define LAUNCH_MARGIN_MIN_US     50
-#define LAUNCH_MARGIN_MAX_US   2000
+#define LAUNCH_MARGIN_MIN_US   1000
+#define LAUNCH_MARGIN_MAX_US  20000
 #define LAUNCH_POLL_MIN_US      400
+
+// Older mingw headers do not carry the flag, and a Windows that does not know it fails the call,
+// which falls back to usleep () below.
+
+#if defined (_WIN)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
+
+// usleep () returns on the operating system's timer tick, and on Windows that tick is 15.6 ms unless
+// a process asks for a shorter one. A sleep of a few milliseconds there therefore returns many
+// milliseconds late, and the device waits for the host while it does. A high resolution waitable
+// timer sleeps for the time it was given instead. It needs Windows 10 1803, and where it is missing
+// the margin above grows to cover whatever the host does.
+
+static void launch_sleep (const double usec)
+{
+  if (usec <= 0) return;
+
+  #if defined (_WIN)
+
+  HANDLE timer = CreateWaitableTimerExW (NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+  if (timer != NULL)
+  {
+    LARGE_INTEGER due;
+
+    // a negative due time is relative, in units of 100 ns
+
+    due.QuadPart = -((LONGLONG) (usec * 10));
+
+    const BOOL armed = SetWaitableTimer (timer, &due, 0, NULL, NULL, FALSE);
+
+    if (armed != 0) WaitForSingleObject (timer, INFINITE);
+
+    CloseHandle (timer);
+
+    if (armed != 0) return;
+  }
+
+  #endif
+
+  usleep ((useconds_t) usec);
+}
 
 // CUDA and HIP record an event behind the crack count, OpenCL gets one back from reading it.
 
@@ -3783,33 +4140,329 @@ static void launch_wait (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 {
   if (expected_us < LAUNCH_POLL_MIN_US) return;
 
-  double margin_us = (device_param->launch_margin_us > 0) ? device_param->launch_margin_us : LAUNCH_MARGIN_START_US;
+  double margin_us = (device_param->launch_margin_us > 0) ? device_param->launch_margin_us : LAUNCH_MARGIN_MIN_US;
 
-  margin_us = MIN (margin_us, MIN (LAUNCH_MARGIN_MAX_US, expected_us / 4));
   margin_us = MAX (margin_us, LAUNCH_MARGIN_MIN_US);
+  margin_us = MIN (margin_us, LAUNCH_MARGIN_MAX_US);
 
-  usleep ((useconds_t) (expected_us - margin_us));
+  // The margin is how late this host wakes. A launch that is not longer than that cannot be slept
+  // through at all, because the sleep would end after the launch whatever it is given, so poll it
+  // instead. The margin is left alone here: the longer launches keep it current.
 
-  hc_timer_t timer;
-
-  hc_timer_set (&timer);
-
-  u32 polls = 0;
-
-  while (launch_done (hashcat_ctx, device_param, opencl_event) == false) polls++;
-
-  const double poll_us = hc_timer_get (timer) * 1000;
-
-  if (polls == 0)
+  if (expected_us < (margin_us * 2))
   {
-    margin_us = MIN (margin_us * 2, LAUNCH_MARGIN_MAX_US);
+    while (launch_done (hashcat_ctx, device_param, opencl_event) == false) continue;
+
+    return;
   }
-  else if (poll_us > (margin_us / 2))
-  {
-    margin_us = MAX (margin_us * 0.75, LAUNCH_MARGIN_MIN_US);
-  }
+
+  // last, because a launch shorter than the floor would otherwise be given a margin longer than
+  // itself, and the sleep below would be handed a negative time
+
+  margin_us = MIN (margin_us, expected_us / 4);
+
+  const double sleep_us = expected_us - margin_us;
+
+  hc_timer_t sleep_timer;
+
+  hc_timer_set (&sleep_timer);
+
+  launch_sleep (sleep_us);
+
+  const double late_us = (hc_timer_get (sleep_timer) * 1000) - sleep_us;
+
+  while (launch_done (hashcat_ctx, device_param, opencl_event) == false) continue;
+
+  // The sleep just told us how late this host wakes, so the next one can end that much earlier. A
+  // single late wake up is enough to raise the margin, and one that was an outlier decays again over
+  // the launches after it.
+
+  margin_us = MAX (late_us + LAUNCH_MARGIN_MIN_US, margin_us * 0.75);
+
+  margin_us = MIN (margin_us, LAUNCH_MARGIN_MAX_US);
 
   device_param->launch_margin_us = margin_us;
+}
+
+// Where a kernel's time sits in launch_salt_t. A slow hash keeps its init, loop and comp kernel there.
+// A fast hash runs one kernel per launch, picked by the password length, and its pure kernel takes the
+// first place. The loop extended kernel keeps none. VeraCrypt runs its header check only in the launch
+// that crosses a PIM boundary, so that time is not the salt's.
+
+static u32 launch_salt_idx (const u32 slot)
+{
+  if (slot == HC_DEV_KERN_1) return 0;
+  if (slot == HC_DEV_KERN_2) return 1;
+  if (slot == HC_DEV_KERN_3) return 2;
+  if (slot == HC_DEV_KERN_4) return 0;
+
+  return LAUNCH_SALT_KERNS;
+}
+
+// Every salt reaches a loop position in turn, so a position holds the previous salt's launch. Salts can
+// differ in cost at the same loop count, Argon2 hashes in their memory size or zip entries in their
+// length. A fast kernel's cost can depend on the hash as well: the challenge of 5600 decides how many
+// MD5 blocks a candidate takes. A launch is therefore predicted from its salt where it can be.
+//
+// A launch that follows a launch of the same kernel for the same salt in the same chunk takes that
+// launch: the later loop launches, and the comp launch of each further digest. The first launch of a
+// kernel for a salt in a chunk takes the salt's own record from an earlier chunk.
+//
+// The last chunk of a batch is shorter than the others where the amplifier does not divide evenly, and
+// a rejected amplifier line shortens a chunk too. A salt therefore keeps one record for a chunk of the
+// full step and one for a shorter chunk, so that a short chunk never stands in for a full one.
+//
+// The candidates of a chunk can make every salt cheaper alike, as a shorter password does for RAR3.
+// The record is then scaled by how much the chunk changed the salt before it. The first salt of a
+// chunk has no such salt and takes its record as it is.
+//
+// The position is the fallback while a salt has no record of this launch size.
+
+static void launch_salt_expected (const hc_device_param_t *device_param, const u32 slot, double *recorded_us, u32 *recorded_loops)
+{
+  if (device_param->launch_salt == NULL) return;
+
+  const u32 idx = launch_salt_idx (slot);
+
+  if (idx == LAUNCH_SALT_KERNS) return;
+
+  const u32 salt_pos = device_param->kernel_param.salt_pos_host;
+
+  if ((device_param->launch_last_salt[idx] == salt_pos) && (device_param->launch_last_chunk[idx] == device_param->launch_chunk))
+  {
+    recorded_us[0]    = device_param->launch_last_us[idx];
+    recorded_loops[0] = device_param->launch_last_loops[idx];
+
+    return;
+  }
+
+  const u32 kind = device_param->launch_chunk_kind;
+
+  if (device_param->launch_salt_num[kind] != device_param->kernel_param.gid_max) return;
+  if (device_param->launch_salt_il[kind]  != device_param->kernel_param.il_cnt)  return;
+
+  const launch_salt_t *own = &device_param->launch_salt[(kind * device_param->launch_salt_cnt) + salt_pos];
+
+  if (own->us[idx] == 0) return;
+
+  const double factor = (device_param->launch_factor_chunk[idx] == device_param->launch_chunk) ? device_param->launch_factor[idx] : 1;
+
+  recorded_us[0]    = own->us[idx] * factor;
+  recorded_loops[0] = (slot == HC_DEV_KERN_2) ? own->loops : 0;
+}
+
+static void launch_salt_record (hc_device_param_t *device_param, const u32 slot, const u32 loops, const double exec_us)
+{
+  if (device_param->launch_salt == NULL) return;
+
+  const u32 idx = launch_salt_idx (slot);
+
+  if (idx == LAUNCH_SALT_KERNS) return;
+
+  const u32 salt_pos = device_param->kernel_param.salt_pos_host;
+
+  const u32 chunk = device_param->launch_chunk;
+
+  // a later launch of the kernel for the salt, which keeps the launch with the most loops as a position
+  // does
+
+  const bool again = (device_param->launch_last_salt[idx] == salt_pos) && (device_param->launch_last_chunk[idx] == chunk);
+
+  if ((again == true) && (loops < device_param->launch_last_loops[idx])) return;
+
+  device_param->launch_last_salt[idx]  = salt_pos;
+  device_param->launch_last_chunk[idx] = chunk;
+  device_param->launch_last_loops[idx] = loops;
+  device_param->launch_last_us[idx]    = (float) exec_us;
+
+  if (again == true) return;
+
+  const u32 kind = device_param->launch_chunk_kind;
+
+  const u64 num    = device_param->kernel_param.gid_max;
+  const u32 il_cnt = device_param->kernel_param.il_cnt;
+
+  launch_salt_t *records = &device_param->launch_salt[kind * device_param->launch_salt_cnt];
+
+  // The records of this kind were taken at another launch size. A fast hash runs the same work items
+  // over a different number of amplifier items when a chunk is cut short or a new mask begins, and a
+  // slow hash builds a different number of candidates. A shorter launch must not inherit the time of a
+  // full one.
+
+  if ((device_param->launch_salt_num[kind] != num) || (device_param->launch_salt_il[kind] != il_cnt))
+  {
+    memset (records, 0, device_param->launch_salt_cnt * sizeof (launch_salt_t));
+
+    device_param->launch_salt_num[kind] = num;
+    device_param->launch_salt_il[kind]  = il_cnt;
+  }
+
+  launch_salt_t *own = &records[salt_pos];
+
+  // How much this chunk changed the cost since the salt's record, per loop for a loop launch. A launch
+  // too short to be slept through measures mostly noise. The factor only ever shortens a prediction. One
+  // that is too short polls for the rest, and one that is too long leaves the device idle.
+
+  if ((own->us[idx] >= LAUNCH_POLL_MIN_US) && (exec_us >= LAUNCH_POLL_MIN_US))
+  {
+    double factor = exec_us / own->us[idx];
+
+    if ((slot == HC_DEV_KERN_2) && (own->loops > 0) && (loops > 0)) factor = (factor * own->loops) / loops;
+
+    device_param->launch_factor[idx]       = (float) MIN (factor, 1);
+    device_param->launch_factor_chunk[idx] = chunk;
+  }
+
+  own->us[idx] = (float) exec_us;
+
+  if (slot == HC_DEV_KERN_2) own->loops = loops;
+}
+
+// Salts of different iteration counts take turns at the same loop position, and the last launch of a
+// salt runs fewer loops than a full one. So a loop position keeps the launch with the most loops it
+// has seen, and a launch with fewer scales that time down. Sleeping for the full time would wake the
+// host after a short launch has ended, and the device would sit idle until then. Until the longest
+// launch has been seen, a longer one sleeps for the recorded time and polls for the rest.
+//
+// On CUDA a loop position this shape has not reached yet takes the last loop launch of the same kernel
+// instead, scaled the same way. cuda_event_done has no blocking sync, so a launch without a prediction
+// spins in cuEventSynchronize () for as long as it runs. Without the borrowed time, every loop launch
+// of the first salt after a shape change would do so, and with it only the first one does.
+//
+// A launch without a loop count, which includes every fast hash launch, borrows nothing, because there
+// is no count to scale the borrowed time by. Neither does the loop extended kernel, whose time does not
+// follow its loop count: VeraCrypt runs the header check only in a launch that crosses a PIM boundary.
+// HIP and OpenCL keep the recorded times alone. HIP sleeps in its synchronize
+// (hipDeviceScheduleBlockingSync), and OpenCL leaves the wait to the runtime. On both, a borrowed
+// prediction under twice the margin would be polled to its end instead, which costs CPU time.
+
+static double launch_expected_us (const hc_device_param_t *device_param, const u32 slot, const u32 iterationm, const u32 loops)
+{
+  double recorded_us = device_param->exec_us_prev[slot][iterationm];
+
+  u32 recorded_loops = device_param->exec_loops_prev[slot][iterationm];
+
+  launch_salt_expected (device_param, slot, &recorded_us, &recorded_loops);
+
+  if ((recorded_us == 0) && (loops > 0) && (slot != HC_DEV_KERN_2E) && (device_param->is_cuda == true))
+  {
+    recorded_us    = device_param->exec_us_last[slot];
+    recorded_loops = device_param->exec_loops_last[slot];
+  }
+
+  if (loops >= recorded_loops) return recorded_us;
+
+  const double expected_us = (recorded_us * loops) / recorded_loops;
+
+  return expected_us;
+}
+
+static void launch_record (hc_device_param_t *device_param, const u32 slot, const u32 iterationm, const u32 loops, const double exec_us)
+{
+  launch_salt_record (device_param, slot, loops, exec_us);
+
+  device_param->exec_us_last[slot]    = (float) exec_us;
+  device_param->exec_loops_last[slot] = loops;
+
+  if (device_param->exec_loops_prev[slot][iterationm] > loops) return;
+
+  device_param->exec_us_prev[slot][iterationm]    = (float) exec_us;
+  device_param->exec_loops_prev[slot][iterationm] = loops;
+}
+
+// The salts a launch is tested against in turn. -a 9 takes each work item's salt from its position in
+// the batch, so one launch serves every salt of the batch and there is a single turn.
+
+u32 salts_in_turn (const hashcat_ctx_t *hashcat_ctx)
+{
+  const hashes_t       *hashes       = hashcat_ctx->hashes;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION) return 1;
+
+  return hashes->salts_cnt;
+}
+
+// Whether a device tests many salts of the list in one launch, which a module declares for its kernels
+// in module_salt_sweep (). Only a fast hash can, because a slow hash keeps state for one salt from one
+// kernel to the next. -a 9 is left out, since each of its launches already serves every salt of its
+// batch, and --stdout launches nothing.
+
+static bool salt_sweep_wanted (const hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const hashes_t             *hashes             = hashcat_ctx->hashes;
+  const module_ctx_t         *module_ctx         = hashcat_ctx->module_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (module_ctx->module_salt_sweep == MODULE_DEFAULT) return false;
+
+  // the list of live salts reaches the kernel through the extra0 argument, so a mode with an
+  // extra buffer of its own cannot sweep
+
+  if (module_ctx->module_extra_buffer_size != MODULE_DEFAULT) return false;
+
+  if (hashconfig->attack_exec != ATTACK_EXEC_INSIDE_KERNEL) return false;
+
+  if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION) return false;
+
+  if (user_options->stdout_flag == true) return false;
+
+  const bool salt_sweep = module_ctx->module_salt_sweep (hashconfig, user_options, user_options_extra, hashes, device_param);
+
+  return salt_sweep;
+}
+
+// Whether this session loads the run kernels beside the single-hash ones: a mode that has them, a
+// single hash, and a brute-force attack on the device, which is the one kernel file that carries
+// them. --slow-candidates builds the straight kernel file and so has none to load.
+
+bool run_kernels_wanted (hashcat_ctx_t *hashcat_ctx)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if ((hashconfig->opts_type & OPTS_TYPE_RUN_KERNEL) == 0) return false;
+
+  if ((hashconfig->opti_type & OPTI_TYPE_SINGLE_HASH) == 0) return false;
+
+  if (user_options_extra->attack_kern != ATTACK_KERN_BF) return false;
+
+  if (user_options->slow_candidates == true) return false;
+
+  // a big-endian mode puts its first position in the high byte of w0, where no run forms
+
+  if (hashconfig->opts_type & (OPTS_TYPE_PT_GENERATE_BE | OPTS_TYPE_PT_UTF16BE)) return false;
+
+  return true;
+}
+
+// Which kernel a run index launches. A session with run kernels launches them for a mask whose right
+// side holds all four bytes of w0 and keeps their low bytes fixed for at least two vectors of
+// candidates, which is what the kernel's handling of a vector that straddles two runs relies on.
+// Every other case keeps the single-hash kernel, which is unchanged.
+
+hc_dev_kern_t run_kernel_slot (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u32 kern_run)
+{
+  const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+  const hc_dev_kern_t slot = kern_run_to_slot (kern_run);
+
+  if (run_kernels_wanted (hashcat_ctx) == false) return slot;
+
+  if (device_param->kernel_params_mp_r_buf32[4] != 4) return slot;
+
+  const u32 run_min = MAX (2, 2 * (u32) device_param->vector_width);
+
+  if (mask_ctx->bfs_run < run_min) return slot;
+
+  if (slot == HC_DEV_KERN_1) return HC_DEV_KERN_1R;
+  if (slot == HC_DEV_KERN_2) return HC_DEV_KERN_2R;
+  if (slot == HC_DEV_KERN_3) return HC_DEV_KERN_3R;
+
+  return slot;
 }
 
 int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 kern_run, const u64 pws_pos, const u64 num_base, const u32 event_update, const u32 iteration, const bool is_autotune)
@@ -3839,7 +4492,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
   const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
   const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
 
-  const hc_dev_kern_t slot = kern_run_to_slot (kern_run);
+  const hc_dev_kern_t slot = run_kernel_slot (hashcat_ctx, device_param, kern_run);
 
   if (slot == HC_DEV_KERN_CNT) return -1;
 
@@ -3893,8 +4546,56 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     }
   }
 
+  const kernel_exec_shape_t exec_shape =
+  {
+    .num                 = num,
+    .threads             = MAX (kernel_threads, 1),
+    .dimy                = dimy,
+    .vector_width        = launch_vector_width (hashconfig, device_param, kern_run),
+    .items_per_candidate = launch_items_per_candidate (device_param, kern_run, MAX (kernel_threads, 1)),
+    .shared_mem          = dynamic_shared_mem,
+  };
+
+  // A shorter launch must not inherit the predicted wait of a full batch.
+
+  if (memcmp (&device_param->exec_us_prev_shape[slot], &exec_shape, sizeof (exec_shape)) != 0)
+  {
+    memset (device_param->exec_us_prev[slot],    0, sizeof (device_param->exec_us_prev[slot]));
+    memset (device_param->exec_loops_prev[slot], 0, sizeof (device_param->exec_loops_prev[slot]));
+
+    device_param->exec_us_last[slot]    = 0;
+    device_param->exec_loops_last[slot] = 0;
+
+    device_param->exec_us_prev_shape[slot] = exec_shape;
+  }
+
+  // Only the loop launches of a slow hash run loop_cnt loops. A fast hash kernel ignores loop_cnt, which
+  // keeps whatever autotune left in it. A slow hash launch that passes no event_update is not a loop
+  // launch either. Every other launch therefore counts as having none.
+
+  const bool has_loops = (event_update != 0) && (hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL);
+
+  const u32 launch_loops = (has_loops == true) ? (u32) device_param->kernel_param.loop_cnt : 0;
+
   device_param->kernel_param.pws_pos = pws_pos;
   device_param->kernel_param.gid_max = num;
+
+  // where this launch's right words sit in their run, for a run kernel
+
+  if ((slot == HC_DEV_KERN_1R) || (slot == HC_DEV_KERN_2R) || (slot == HC_DEV_KERN_3R))
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    device_param->kernel_param.run_len  = mask_ctx->bfs_run;
+    device_param->kernel_param.run_pos  = (u32) (device_param->kernel_params_mp_r_buf64[3] % mask_ctx->bfs_run);
+    device_param->kernel_param.run_mask = mask_ctx->bfs_run_mask;
+  }
+
+  // Only a pinned launch below copies the crack count back to the host and marks the copy valid. Any
+  // other launch, such as one issued while paused or stopping, leaves the copy stale. check_cracked ()
+  // then reads the count from the device.
+
+  device_param->launch_result_valid = false;
 
   u64 num_elements = num;
 
@@ -3949,6 +4650,10 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     {
       num_elements = CEILDIV (num_elements, kernel_threads);
     }
+    else
+    {
+      num_elements = CEILDIV (num_elements * launch_items_per_candidate (device_param, kern_run, kernel_threads), kernel_threads);
+    }
 
     if (kern_run == KERN_RUN_1)
     {
@@ -4001,7 +4706,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     if ((hashconfig->opti_type & OPTI_TYPE_SLOW_HASH_DIMY_COMP) && (kern_run == KERN_RUN_3))
       blockDimY = dimy;
 
-    if (is_autotune == true)
+    if ((is_autotune == true) && (device_param->at_warm == false))
     {
       if (hc_cuLaunchKernel (hashcat_ctx, cuda_function, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, dynamic_shared_mem, device_param->cuda_stream, device_param->kernel_params, NULL) == -1) return -1;
     }
@@ -4021,15 +4726,13 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     if (pinned == true)
     {
-      device_param->launch_result_valid = false;
-
       if (hc_cuMemcpyDtoHAsync (hashcat_ctx, device_param->launch_result_host, device_param->d_buf[HC_DEV_BUF_RESULT].cuda, sizeof (u32), device_param->cuda_stream) == -1) return -1;
 
       if (hc_cuEventRecord (hashcat_ctx, device_param->cuda_event_done, device_param->cuda_stream) == -1) return -1;
 
       done = device_param->cuda_event_done;
 
-      launch_wait (hashcat_ctx, device_param, device_param->exec_us_prev[slot][iterationm], NULL);
+      launch_wait (hashcat_ctx, device_param, launch_expected_us (device_param, slot, iterationm, launch_loops), NULL);
     }
 
     if (hc_cuEventSynchronize (hashcat_ctx, done) == -1) return -1;
@@ -4042,7 +4745,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     {
       device_param->launch_result_valid = true;
 
-      device_param->exec_us_prev[slot][iterationm] = exec_ms * 1000;
+      launch_record (device_param, slot, iterationm, launch_loops, exec_ms * 1000);
     }
 
     if (event_update)
@@ -4086,6 +4789,10 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     if ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) == 0)
     {
       num_elements = CEILDIV (num_elements, kernel_threads);
+    }
+    else
+    {
+      num_elements = CEILDIV (num_elements * launch_items_per_candidate (device_param, kern_run, kernel_threads), kernel_threads);
     }
 
     if (kern_run == KERN_RUN_1)
@@ -4141,7 +4848,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     //printf ("%d %d %d %d %d %d %d\n", kern_run, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ);
 
-    if (is_autotune == true)
+    if ((is_autotune == true) && (device_param->at_warm == false))
     {
       if (hc_hipLaunchKernel (hashcat_ctx, hip_function, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, dynamic_shared_mem, device_param->hip_stream, device_param->kernel_params, NULL) == -1) return -1;
     }
@@ -4158,15 +4865,13 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     if (pinned == true)
     {
-      device_param->launch_result_valid = false;
-
       if (hc_hipMemcpyDtoHAsync (hashcat_ctx, device_param->launch_result_host, device_param->d_buf[HC_DEV_BUF_RESULT].hip, sizeof (u32), device_param->hip_stream) == -1) return -1;
 
       if (hc_hipEventRecord (hashcat_ctx, device_param->hip_event_done, device_param->hip_stream) == -1) return -1;
 
       done = device_param->hip_event_done;
 
-      launch_wait (hashcat_ctx, device_param, device_param->exec_us_prev[slot][iterationm], NULL);
+      launch_wait (hashcat_ctx, device_param, launch_expected_us (device_param, slot, iterationm, launch_loops), NULL);
     }
 
     if (hc_hipEventSynchronize (hashcat_ctx, done) == -1) return -1;
@@ -4179,7 +4884,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     {
       device_param->launch_result_valid = true;
 
-      device_param->exec_us_prev[slot][iterationm] = exec_ms * 1000;
+      launch_record (device_param, slot, iterationm, launch_loops, exec_ms * 1000);
     }
 
     if (event_update)
@@ -4278,7 +4983,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     }
     else
     {
-      num_elements = num_elements * kernel_threads;
+      num_elements = round_up_multiple_32 (num_elements * launch_items_per_candidate (device_param, kern_run, kernel_threads), kernel_threads);
     }
 
     unsigned int work_dim = 1;
@@ -4306,7 +5011,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     double ms = 0;
 
-    if (is_autotune == true)
+    if ((is_autotune == true) && (device_param->at_warm == false))
     {
       hc_mtlEncodeComputeCommand (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer, work_dim, global_work_size, local_work_size, &ms);
 
@@ -4369,9 +5074,9 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
       if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, i, sizeof (cl_mem), device_param->kernel_params[i]) == -1) return -1;
     }
 
-    // --spin-damp keeps the wait it asked for, and a CPU device has no idle device to wait for.
+    // A CPU device has no idle device to wait for.
 
-    const bool pinned = (is_autotune == false) && (status_ctx->devices_status == STATUS_RUNNING) && (device_param->spin_damp == 0) && ((device_param->opencl_device_type & CL_DEVICE_TYPE_CPU) == 0) && (device_param->launch_param_host != NULL) && (device_param->launch_result_host != NULL);
+    const bool pinned = (is_autotune == false) && (status_ctx->devices_status == STATUS_RUNNING) && ((device_param->opencl_device_type & CL_DEVICE_TYPE_CPU) == 0) && (device_param->launch_param_host != NULL) && (device_param->launch_result_host != NULL);
 
     if (pinned == true)
     {
@@ -4445,7 +5150,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     }
     else
     {
-      num_elements = num_elements * kernel_threads;
+      num_elements = round_up_multiple_64 (num_elements * launch_items_per_candidate (device_param, kern_run, kernel_threads), kernel_threads);
     }
 
     size_t global_work_size[3] = { num_elements,   1, 1 };
@@ -4471,7 +5176,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
       work_dim = 2;
     }
 
-    if (is_autotune == true)
+    if ((is_autotune == true) && (device_param->at_warm == false))
     {
       // This event is never read: the enqueue below overwrites the handle before anything looks at
       // it, and only that second one reaches hc_clReleaseEvent (). Asking for none leaves nothing
@@ -4489,15 +5194,13 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     if (pinned == true)
     {
-      device_param->launch_result_valid = false;
-
       cl_event read_event = NULL;
 
       if (hc_clEnqueueReadBuffer (hashcat_ctx, device_param->opencl_command_queue, device_param->d_buf[HC_DEV_BUF_RESULT].opencl, CL_FALSE, 0, sizeof (u32), device_param->launch_result_host, 0, NULL, &read_event) == -1) return -1;
 
       if (hc_clFlush (hashcat_ctx, device_param->opencl_command_queue) == -1) return -1;
 
-      launch_wait (hashcat_ctx, device_param, device_param->exec_us_prev[slot][iterationm], read_event);
+      launch_wait (hashcat_ctx, device_param, launch_expected_us (device_param, slot, iterationm, launch_loops), read_event);
 
       if (hc_clWaitForEvents (hashcat_ctx, 1, &read_event) == -1) return -1;
 
@@ -4506,49 +5209,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
       device_param->launch_result_valid = true;
     }
 
-    // spin damper section
-
-    if (device_param->spin_damp > 0)
-    {
-      cl_int opencl_event_status;
-
-      size_t param_value_size_ret;
-
-      if (hc_clFlush (hashcat_ctx, device_param->opencl_command_queue) == -1) return -1;
-
-      if (hc_clGetEventInfo (hashcat_ctx, opencl_event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof (opencl_event_status), &opencl_event_status, &param_value_size_ret) == -1) return -1;
-
-      double spin_total = device_param->spin_damp;
-
-      while (opencl_event_status != CL_COMPLETE)
-      {
-        if (status_ctx->devices_status == STATUS_RUNNING)
-        {
-          if (device_param->exec_us_prev[slot][iterationm] > 0) usleep ((useconds_t) (device_param->exec_us_prev[slot][iterationm] * device_param->spin_damp));
-        }
-        else
-        {
-          // we were told to be nice
-
-          sleep (0);
-        }
-
-        if (hc_clGetEventInfo (hashcat_ctx, opencl_event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof (opencl_event_status), &opencl_event_status, &param_value_size_ret) == -1) return -1;
-
-        spin_total += device_param->spin_damp;
-
-        if (spin_total > 1)
-        {
-          if (hc_clWaitForEvents (hashcat_ctx, 1, &opencl_event) == -1) return -1;
-
-          break;
-        }
-      }
-    }
-    else
-    {
-      if (hc_clWaitForEvents (hashcat_ctx, 1, &opencl_event) == -1) return -1;
-    }
+    if (hc_clWaitForEvents (hashcat_ctx, 1, &opencl_event) == -1) return -1;
 
     cl_ulong time_start;
     cl_ulong time_end;
@@ -4558,11 +5219,11 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     const double exec_us = (double) (time_end - time_start) / 1000;
 
-    if ((device_param->spin_damp > 0) || (pinned == true))
+    if (pinned == true)
     {
       if (status_ctx->devices_status == STATUS_RUNNING)
       {
-        device_param->exec_us_prev[slot][iterationm] = exec_us;
+        launch_record (device_param, slot, iterationm, launch_loops, exec_us);
       }
     }
 
@@ -4711,6 +5372,7 @@ int run_kernel_mp (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
       }
 
       if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0, 8, NULL, device_param->kernel_params_mp[8], sizeof (u64)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
+      if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0, 9, NULL, device_param->kernel_params_mp[9], sizeof (u64)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
     }
     else if (kern_run == KERN_RUN_MP_R)
     {
@@ -4742,7 +5404,8 @@ int run_kernel_mp (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
         if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0, i, NULL, device_param->kernel_params_mp_l[i], sizeof (u32)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
       }
 
-      if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0, 9, NULL, device_param->kernel_params_mp_l[9], sizeof (u64)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
+      if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0,  9, NULL, device_param->kernel_params_mp_l[ 9], sizeof (u64)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
+      if (hc_mtlSetCommandEncoderArg (hashcat_ctx, device_param, metal_command_encoder, 0, 10, NULL, device_param->kernel_params_mp_l[10], sizeof (u64)) == -1) return hc_mtlEncodeComputeCommand_abort (hashcat_ctx, device_param, metal_command_encoder, metal_command_buffer);
     }
 
     num_elements = round_up_multiple_32 (num_elements, kernel_threads);
@@ -4768,6 +5431,7 @@ int run_kernel_mp (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 6, sizeof (cl_uint),  device_param->kernel_params_mp[6]) == -1) return -1;
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 7, sizeof (cl_uint),  device_param->kernel_params_mp[7]) == -1) return -1;
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 8, sizeof (cl_ulong), device_param->kernel_params_mp[8]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 9, sizeof (cl_ulong), device_param->kernel_params_mp[9]) == -1) return -1;
                           break;
       case KERN_RUN_MP_R: if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 3, sizeof (cl_ulong), device_param->kernel_params_mp_r[3]) == -1) return -1;
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 4, sizeof (cl_uint),  device_param->kernel_params_mp_r[4]) == -1) return -1;
@@ -4776,13 +5440,14 @@ int run_kernel_mp (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, 
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 7, sizeof (cl_uint),  device_param->kernel_params_mp_r[7]) == -1) return -1;
                           if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 8, sizeof (cl_ulong), device_param->kernel_params_mp_r[8]) == -1) return -1;
                           break;
-      case KERN_RUN_MP_L: if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 3, sizeof (cl_ulong), device_param->kernel_params_mp_l[3]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 4, sizeof (cl_uint),  device_param->kernel_params_mp_l[4]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 5, sizeof (cl_uint),  device_param->kernel_params_mp_l[5]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 6, sizeof (cl_uint),  device_param->kernel_params_mp_l[6]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 7, sizeof (cl_uint),  device_param->kernel_params_mp_l[7]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 8, sizeof (cl_uint),  device_param->kernel_params_mp_l[8]) == -1) return -1;
-                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 9, sizeof (cl_ulong), device_param->kernel_params_mp_l[9]) == -1) return -1;
+      case KERN_RUN_MP_L: if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  3, sizeof (cl_ulong), device_param->kernel_params_mp_l[ 3]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  4, sizeof (cl_uint),  device_param->kernel_params_mp_l[ 4]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  5, sizeof (cl_uint),  device_param->kernel_params_mp_l[ 5]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  6, sizeof (cl_uint),  device_param->kernel_params_mp_l[ 6]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  7, sizeof (cl_uint),  device_param->kernel_params_mp_l[ 7]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  8, sizeof (cl_uint),  device_param->kernel_params_mp_l[ 8]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel,  9, sizeof (cl_ulong), device_param->kernel_params_mp_l[ 9]) == -1) return -1;
+                          if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, 10, sizeof (cl_ulong), device_param->kernel_params_mp_l[10]) == -1) return -1;
                           break;
     }
 
@@ -5398,9 +6063,8 @@ int run_copy (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const
 
         if (user_options_extra->base_source == BASE_SOURCE_MASK)
         {
-          const u64 off = device_param->words_off;
-
-          device_param->kernel_params_mp_buf64[3] = off;
+          device_param->kernel_params_mp_buf64[3] = u128_lo (device_param->words_off);
+          device_param->kernel_params_mp_buf64[9] = u128_hi (device_param->words_off);
 
           if (run_kernel_mp (hashcat_ctx, device_param, KERN_RUN_MP, pws_cnt) == -1) return -1;
         }
@@ -5423,9 +6087,8 @@ int run_copy (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const
     }
     else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
     {
-      const u64 off = device_param->words_off;
-
-      device_param->kernel_params_mp_l_buf64[3] = off;
+      device_param->kernel_params_mp_l_buf64[ 3] = u128_lo (device_param->words_off);
+      device_param->kernel_params_mp_l_buf64[10] = u128_hi (device_param->words_off);
 
       if (run_kernel_mp (hashcat_ctx, device_param, KERN_RUN_MP_L, pws_cnt) == -1) return -1;
     }
@@ -5492,18 +6155,12 @@ static void combs_buf_reject (hashcat_ctx_t *hashcat_ctx, const u32 salt_pos, co
 {
   if (rejects == 0) return;
 
-  status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
-  user_options_t *user_options = hashcat_ctx->user_options;
+  // An association attack took a branch of its own here, booking its rejects against the first
+  // pws_cnt salts of the list rather than its own. It could not run: rejects only becomes non-zero
+  // in amp_prepare ()'s ATTACK_KERN_COMBI arm, and ATTACK_MODE_ASSOCIATION takes
+  // ATTACK_KERN_STRAIGHT, so the count is always 0 here and the return above fires first.
 
-  if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
-  {
-    for (u32 association_salt_pos = 0; association_salt_pos < pws_cnt; association_salt_pos++)
-    {
-      status_ctx->words_progress_rejected[association_salt_pos] += rejects;
-    }
-
-    return;
-  }
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
 
   status_ctx->words_progress_rejected[salt_pos] += pws_cnt * rejects;
 }
@@ -5750,7 +6407,7 @@ static int hybrid_combs_fill (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
 
   if (mask_ctx->has_q == true)
   {
-    words_cnt = hashcat_ctx->generic_ctx[GENERIC_ROLE_AMP].keyspace;
+    words_cnt = generic_ctx_keyspace_u64 (hashcat_ctx, GENERIC_ROLE_AMP);
 
     if (generic_thread_seek (hashcat_ctx, GENERIC_ROLE_AMP, device_param->device_id, innerloop_pos % words_cnt) != 0) return -1;
   }
@@ -5953,8 +6610,8 @@ static int hybrid_combs_fill (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
 }
 
 // Everything that has to be on the device before a launch that is not the base words: the rule chunk,
-// the combinator chunk, or the mask processor's output. None of it depends on the salt, which is what
-// lets the salt inner order prepare it once and hand the same chunk to every salt.
+// the combinator chunk, or the mask processor's output. None of it depends on the salt, so it is
+// prepared once per chunk and the same chunk serves every salt.
 //
 // innerloop_left is in and out. A short amplifier chunk shortens it, and the caller needs the
 // shortened value for the progress accounting. rejects comes back for the caller to book, because
@@ -6000,6 +6657,7 @@ static int amp_prepare (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_pa
         // rebuild this candidate from the same starting index without knowing how it was produced.
 
         device_param->kernel_params_mp_buf64[3] = innerloop_pos;
+        device_param->kernel_params_mp_buf64[9] = 0;
 
         // A mask that is the one piece behind the base word is what the mask processor already
         // produces for -a 6, so it produces it here as well, on the device and without an upload.
@@ -6071,6 +6729,22 @@ static int amp_prepare (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_pa
       if (run_kernel_mp (hashcat_ctx, device_param, KERN_RUN_MP_R, innerloop_left) == -1) return -1;
 
       if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_BFS_C], 0, device_param->d_buf[HC_DEV_BUF_BFS], 0, innerloop_left * sizeof (bf_t)) == -1) return -1;
+
+      // The bitsliced -a 3 modes rebuild the staged chunk in place as their table. That has to happen
+      // once for each staging, so it happens here.
+
+      if (hashconfig->kern_bits & KERN_BIT_TM)
+      {
+        const u32 size_tm = device_param->size_tm;
+
+        if (run_kernel_bzero (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_TM_C], size_tm) == -1) return -1;
+
+        if (run_kernel_tm (hashcat_ctx, device_param) == -1) return -1;
+
+        if (hc_dev_memcpy_d2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_BFS_C], 0, device_param->d_buf[HC_DEV_BUF_TM_C], 0, size_tm) == -1) return -1;
+
+        if (hc_dev_queue_flush (hashcat_ctx, device_param) == -1) return -1;
+      }
     }
   }
 
@@ -6134,9 +6808,9 @@ static u64 slow_amp_step (const hashcat_ctx_t *hashcat_ctx, const hc_device_para
 {
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
-  if (slow_amp_pack (hashcat_ctx) == false) return 1;
+  // run_cracker () set amp_base_cnt from slow_amp_pack (), to pws_cnt or 0
 
-  if (pws_cnt == 0) return 1;
+  if (device_param->amp_base_cnt == 0) return 1;
 
   u64 items_max = KERNEL_RULES;
 
@@ -6149,9 +6823,6 @@ static u64 slow_amp_step (const hashcat_ctx_t *hashcat_ctx, const hc_device_para
 
   return step;
 }
-
-// The salt loop outside the amplifier loop, which is the order hashcat has always used. Every attack
-// runs this unless the salt inner order below is switched on for a slow hash.
 
 // A paused run is waiting on a keypress. Polling the flag once a second means a device can sit idle
 // for most of a second after the user presses resume, and a quit taken while paused waits the same
@@ -6166,378 +6837,342 @@ static void wait_while_paused (const status_ctx_t *status_ctx)
   }
 }
 
-static int run_cracker_salt_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_pos, const u64 pws_cnt, const u32 highest_pw_len, const pw_transform_t *transform)
+// The modifier items a batch is tested with: the rules, the second wordlist or the mask. Under -S each
+// base word arrives as a finished candidate, so there is one item. The device engine's inner loop is
+// the rules it applies, or without them the cell, at the width the feed chose.
+
+static u64 amp_loop_cnt (const hashcat_ctx_t *hashcat_ctx)
 {
-  combinator_ctx_t      *combinator_ctx     = hashcat_ctx->combinator_ctx;
-  hashconfig_t          *hashconfig         = hashcat_ctx->hashconfig;
-  hashes_t              *hashes             = hashcat_ctx->hashes;
-  mask_ctx_t            *mask_ctx           = hashcat_ctx->mask_ctx;
-  status_ctx_t          *status_ctx         = hashcat_ctx->status_ctx;
-  straight_ctx_t        *straight_ctx       = hashcat_ctx->straight_ctx;
-  user_options_t        *user_options       = hashcat_ctx->user_options;
-  user_options_extra_t  *user_options_extra = hashcat_ctx->user_options_extra;
+  const combinator_ctx_t     *combinator_ctx     = hashcat_ctx->combinator_ctx;
+  const mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
+  const straight_ctx_t       *straight_ctx       = hashcat_ctx->straight_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
-  // loop start: most outer loop = salt iteration, then innerloops (if multi)
+  if (user_options->slow_candidates == true) return 1;
 
-  u32 salts_cnt = hashes->salts_cnt;
+  u64 innerloop_cnt = 0;
 
-  if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
+  if      (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) innerloop_cnt = straight_ctx->kernel_rules_cnt;
+  else if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)    innerloop_cnt = combinator_ctx->combs_cnt;
+  else if (user_options_extra->attack_kern == ATTACK_KERN_BF)       innerloop_cnt = mask_ctx->bfs_cnt;
+  else if (user_options_extra->attack_kern == ATTACK_KERN_PCFG)
   {
-    // We will replace in-kernel salt_pos with GID via macro
-
-    salts_cnt = 1;
+    if (pcfg_dev_rules (user_options) == 1) innerloop_cnt = straight_ctx->kernel_rules_cnt;
+    else                                    innerloop_cnt = hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE].dev_il_cnt;
   }
 
-  for (u32 salt_pos = 0; salt_pos < salts_cnt; salt_pos++)
+  return innerloop_cnt;
+}
+
+// How many of those items one launch takes. A fast hash runs kernel_loops of them inside its kernel,
+// and a slow hash as many as slow_amp_step () packs over the base words. A cell cannot be split: its
+// digits say where a work item starts and the kernel counts up from zero, so a second chunk would
+// emit the first chunk's candidates again. Without rules the cell is therefore one chunk.
+
+static u64 amp_loop_step (const hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u64 pws_cnt, const u64 innerloop_cnt)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (user_options->slow_candidates == true) return 1;
+
+  if ((user_options_extra->attack_kern == ATTACK_KERN_PCFG) && (pcfg_dev_rules (user_options) == 0)) return innerloop_cnt;
+
+  if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL) return device_param->kernel_loops;
+
+  const u64 innerloop_step = slow_amp_step (hashcat_ctx, device_param, pws_cnt);
+
+  return innerloop_step;
+}
+
+// The launches of the speed ring so far, summed over one of its arrays, their time or their base words.
+// Entry 0 counts even when the ring is empty, which is where the -S stop below leaves its one launch.
+
+static double speed_ring_sum (const hc_device_param_t *device_param, const double *ring)
+{
+  double total = ring[0];
+
+  for (u32 speed_pos = 1; speed_pos < device_param->speed_pos; speed_pos++)
+  {
+    total += ring[speed_pos];
+  }
+
+  return total;
+}
+
+// The benchmark and --speed-only measure until the launches add up to four seconds, or until the speed
+// ring is one entry short of full. Under -S only the last launch is kept. The stop sets
+// speed_only_finish and says whether it did.
+
+static bool speed_only_stop (hc_device_param_t *device_param, const bool slow_candidates)
+{
+  const double total_msec = speed_ring_sum (device_param, device_param->speed_msec);
+
+  // it's unclear if 4s is enough to turn on boost mode for all backend device
+
+  if ((total_msec > 4000) || (device_param->speed_pos == SPEED_CACHE - 1))
+  {
+    if (slow_candidates == true)
+    {
+      const u32 speed_pos = device_param->speed_pos;
+
+      if (speed_pos > 0)
+      {
+        device_param->speed_cnt[0]   = device_param->speed_cnt[speed_pos - 1];
+        device_param->speed_msec[0]  = device_param->speed_msec[speed_pos - 1];
+        device_param->speed_words[0] = device_param->speed_words[speed_pos - 1];
+      }
+
+      device_param->speed_pos = 0;
+    }
+
+    device_param->speed_only_finish = true;
+
+    return true;
+  }
+
+  return false;
+}
+
+// --progress-only reports outerloop_progress and outerloop_msec as one pair, and the measurement runs
+// until it has spent enough time. That usually takes more batches of base words than the one this call
+// was handed. Both sides come from the same entries of the speed ring. A launch's words are its share
+// of the base words of its batch, the unit --keyspace, --skip and --limit count in, so the time is the
+// time to test those words against every salt.
+
+static void speed_only_window (hc_device_param_t *device_param)
+{
+  const double total_words = speed_ring_sum (device_param, device_param->speed_words);
+
+  // The count reported is a whole number of base words and the pair is read as a rate, so the time
+  // is scaled to the count that survives the rounding. A window covering less than one base word
+  // then reports the rate it measured, instead of rounding that rate up to a whole word's worth.
+  //
+  // It goes in a field of its own rather than in outerloop_left. That one is the batch the device
+  // is working on, and the status display turns it into an index into the candidate buffer, so a
+  // measurement spanning several batches wrote an index that buffer never had.
+
+  const u64 outerloop_progress = MAX ((u64) total_words, 1);
+
+  double total_msec = speed_ring_sum (device_param, device_param->speed_msec);
+
+  if (total_words > 0) total_msec *= (double) outerloop_progress / total_words;
+
+  device_param->outerloop_progress = outerloop_progress;
+  device_param->outerloop_msec     = total_msec;
+}
+
+// How many salts the next sweep launch tests, of the left_cnt still to test in this chunk, for a launch
+// of work candidates per salt. The count was sized against the target on a launch of sweep_group_work
+// candidates per salt. A launch with more of them takes at most proportionally longer, so it takes
+// proportionally fewer salts, and one with fewer keeps the count. The salts left are spread evenly over
+// the launches they need, so the launches of a chunk run the same length.
+//
+// The count never falls below the group autotune tuned the launch for and timed within the target. A
+// launch is not always shorter for fewer salts: a kernel that hashes each candidate once per window of
+// salts, as 5500 does, takes as long for part of a window as for all of it, and a smaller group would
+// only hash the candidates again.
+
+static u32 salt_sweep_group (const hc_device_param_t *device_param, const u32 left_cnt, const u64 work)
+{
+  double group_cnt = (double) device_param->sweep_group_cnt;
+
+  if ((device_param->sweep_group_work > 0) && (work > device_param->sweep_group_work))
+  {
+    group_cnt = (group_cnt * (double) device_param->sweep_group_work) / (double) work;
+  }
+
+  group_cnt = MAX (group_cnt, (double) device_param->sweep_group_tuned);
+  group_cnt = MAX (group_cnt, 1);
+
+  if ((double) left_cnt <= group_cnt) return left_cnt;
+
+  const u64 launches = CEILDIV ((u64) left_cnt, (u64) group_cnt);
+
+  const u32 even_cnt = (u32) CEILDIV ((u64) left_cnt, launches);
+
+  return even_cnt;
+}
+
+// The salts a launch of this work tests in the target time, from the kernel time of the launch that
+// just tested group_cnt of them. It is the time autotune holds against the target as well. A launch
+// takes about proportionally longer for more salts, so a group of that many runs about as long as the
+// target.
+
+static void salt_sweep_measured (const hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 group_cnt, const u64 work)
+{
+  const u32 exec_last = (device_param->exec_pos + EXEC_CACHE - 1) % EXEC_CACHE;
+
+  const double exec_msec = device_param->exec_msec[exec_last];
+
+  if (exec_msec <= 0) return;
+
+  // A count past the live salts is kept, so a launch with more work is sized from what this one could
+  // have tested rather than from the salts it had.
+
+  const double fit = ((double) group_cnt * hashcat_ctx->backend_ctx->target_msec) / exec_msec;
+
+  device_param->sweep_group_cnt  = (u32) MIN (MAX (fit, 1), (double) 0xffffffff);
+  device_param->sweep_group_work = work;
+}
+
+// The sweep of a device whose kernels test many salts in one launch, see module_salt_sweep (). A launch
+// takes longer the more salts it tests, and one over every live salt of a long list ran far past the
+// target. So the live salts go in groups of one launch each, sized to the target by
+// salt_sweep_group (), and the first one is the group autotune tuned the launch for, see
+// autotune_sweep_group ().
+//
+// A launch books for each salt of its group what a launch of its own would have booked, so the
+// progress counters, the speed and --progress-only read as they do for a sweep that launches salt by
+// salt. The kernel walks only the salts of its group, listed by position in the sweep buffer, and
+// check_cracked () drops a second crack of a digest that is already cracked.
+
+static int salt_sweep_launch (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u64 launch_cnt, const u64 launch_step, const u64 innerloop_left, const u64 innerloop_cnt, const double salt_share, const u32 *live_salts, const u32 live_cnt)
+{
+  const hashes_t       *hashes       = hashcat_ctx->hashes;
+  status_ctx_t         *status_ctx   = hashcat_ctx->status_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  u32 *sweep_buf_host = device_param->sweep_buf_host;
+
+  const u64 work = launch_cnt * innerloop_left;
+
+  u32 live_pos = 0;
+
+  while (live_pos < live_cnt)
   {
     wait_while_paused (status_ctx);
 
-    salt_t *salt_buf = &hashes->salts_buf[salt_pos];
+    const u32 group_want = salt_sweep_group (device_param, live_cnt - live_pos, work);
 
-    device_param->kernel_param.salt_pos_host       = salt_pos;
-    device_param->kernel_param.digests_cnt         = salt_buf->digests_cnt;
-    device_param->kernel_param.digests_offset_host = salt_buf->digests_offset;
+    // A salt cracked since the list was built, possibly by another device, books the chunk as done
+    // and is not counted as tested. The kernel tests the rest of the group, not the whole list. The
+    // list carries the position of each salt, and the kernel reads the salt through it, so
+    // mark_hash () still names the salt of the list.
 
-    if (user_options->slow_candidates == true)
+    u32 group_cnt = 0;
+
+    hc_thread_mutex_lock (status_ctx->mux_counter);
+
+    while ((live_pos < live_cnt) && (group_cnt < group_want))
     {
-    }
-    else
-    {
-      if ((user_options_extra->attack_kern == ATTACK_KERN_COMBI) && (user_options_extra->base_source == BASE_SOURCE_MASK))
+      const u32 salt_pos = live_salts[live_pos];
+
+      live_pos++;
+
+      if (hashes->salts_shown[salt_pos] == 1)
       {
-        // Back to the first amplifier word for this pass. It says where to start rather than leaving
-        // it to wherever the last chunk stopped, which is the same thing the rewind did and is now
-        // true by statement instead of by arithmetic.
+        status_ctx->words_progress_done[salt_pos] += launch_step;
 
-        if (generic_thread_seek (hashcat_ctx, GENERIC_ROLE_AMP, device_param->device_id, 0) != 0) return -1;
-      }
-    }
-
-    // iteration type
-
-    u64 innerloop_step = 0;
-    u64 innerloop_cnt  = 0;
-
-    if (user_options->slow_candidates == true)
-    {
-      innerloop_step = 1;
-      innerloop_cnt  = 1;
-    }
-    else
-    {
-      // sanity check: do NOT cast to an u32 integer type without checking that it is safe (upper bits must NOT be set)
-
-      if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)
-      {
-        //if ((combinator_ctx->combs_cnt >> 32) != 0) return -1;
-      }
-      else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
-      {
-        //if ((mask_ctx->bfs_cnt >> 32) != 0) return -1;
+        continue;
       }
 
-      if   (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL) innerloop_step = device_param->kernel_loops;
-      else                                                        innerloop_step = slow_amp_step (hashcat_ctx, device_param, pws_cnt);
+      sweep_buf_host[group_cnt] = salt_pos;
 
-      if      (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)  innerloop_cnt = straight_ctx->kernel_rules_cnt;
-      else if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)     innerloop_cnt = combinator_ctx->combs_cnt;
-      else if (user_options_extra->attack_kern == ATTACK_KERN_BF)        innerloop_cnt = mask_ctx->bfs_cnt;
-
-      // The device engine's inner loop is a width the feed chose, and every base word carries its own
-      // cell, so there is no chunking to do: one pass covers it and innerloop_step is irrelevant.
-
-      else if (user_options_extra->attack_kern == ATTACK_KERN_PCFG)
-      {
-        // With the rules applied inside the engine's kernel the inner loop is the rules, exactly as it is
-        // for the straight kernel, and the cell is walked whole inside each of its launches. Without them
-        // the inner loop is the cell itself, at a width the feed chose.
-
-        if (pcfg_dev_rules (user_options) == 1) innerloop_cnt = straight_ctx->kernel_rules_cnt;
-        else                                    innerloop_cnt = hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE].dev_il_cnt;
-      }
-
-      // A rule chunk can be split because rules_buf is re-staged per chunk and il_pos indexes the
-      // chunk. A cell cannot: its digits say where the work item starts and the kernel counts up from
-      // zero, so a second chunk would re-emit the first chunk's candidates. The whole inner loop runs
-      // in one launch.
-
-      if ((user_options_extra->attack_kern == ATTACK_KERN_PCFG) && (pcfg_dev_rules (user_options) == 0)) innerloop_step = innerloop_cnt;
+      group_cnt++;
     }
 
-    // innerloops
+    hc_thread_mutex_unlock (status_ctx->mux_counter);
 
-    for (u64 innerloop_pos = 0; innerloop_pos < innerloop_cnt; innerloop_pos += innerloop_step)
+    if (group_cnt == 0) continue;
+
+    if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, sweep_buf_host, (u64) group_cnt * sizeof (u32)) == -1) return -1;
+
+    // The launch answers for every digest of the list, so the digest fields span all of them, and
+    // mark_hash () has room for a crack of any of them.
+
+    device_param->kernel_param.salts_cnt           = group_cnt;
+    device_param->kernel_param.salt_pos_host       = 0;
+    device_param->kernel_param.digests_cnt         = hashes->digests_cnt;
+    device_param->kernel_param.digests_offset_host = 0;
+
+    if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, device_param->launch_chunk_kind, 0, false) == -1) return -1;
+
+    salt_sweep_measured (hashcat_ctx, device_param, group_cnt, work);
+
+    if (status_ctx->run_thread_level2 == true)
     {
-      wait_while_paused (status_ctx);
+      const double speed_msec = hc_timer_get (device_param->timer_speed);
 
-      u32 fast_iteration = 0;
+      hc_timer_set (&device_param->timer_speed);
 
-      u64 innerloop_left = innerloop_cnt - innerloop_pos;
+      u32 speed_pos = device_param->speed_pos;
 
-      if (innerloop_left > innerloop_step)
+      device_param->speed_cnt[speed_pos] = launch_step * group_cnt;
+
+      device_param->speed_msec[speed_pos] = speed_msec;
+
+      device_param->speed_words[speed_pos] = (((double) pws_cnt * (double) innerloop_left) / (double) innerloop_cnt) * salt_share * (double) group_cnt;
+
+      speed_pos++;
+
+      if (speed_pos == SPEED_CACHE)
       {
-        innerloop_left = innerloop_step;
-
-        fast_iteration = 1;
+        speed_pos = 0;
       }
 
-      hc_thread_mutex_lock (status_ctx->mux_display);
+      device_param->speed_pos = speed_pos;
 
-      device_param->innerloop_pos  = innerloop_pos;
-      device_param->innerloop_left = innerloop_left;
+      hc_thread_mutex_lock (status_ctx->mux_counter);
 
-      device_param->kernel_param.il_cnt = innerloop_left;
+      for (u32 group_pos = 0; group_pos < group_cnt; group_pos++) status_ctx->words_progress_done[sweep_buf_host[group_pos]] += launch_step;
 
-      hc_thread_mutex_unlock (status_ctx->mux_display);
-
-      if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
-      {
-        // does not exist here
-      }
-      else
-      {
-        if (hashes->salts_shown[salt_pos] == 1)
-        {
-          status_ctx->words_progress_done[salt_pos] += progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
-
-          continue;
-        }
-      }
-
-      // initialize and copy amplifiers
-
-      {
-        u64 amp_rejects = 0;
-
-        if (amp_prepare (hashcat_ctx, device_param, innerloop_pos, &innerloop_left, transform, &amp_rejects) == -1) return -1;
-
-        combs_buf_reject (hashcat_ctx, salt_pos, pws_cnt, amp_rejects);
-      }
-
-      // Every amplifier item in the chunk was rejected, so there is nothing to launch. The amplifier
-      // kernel of a slow hash reads item zero without asking how many there are, and would run on
-      // whatever the last chunk left behind.
-
-      if (innerloop_left == 0) continue;
-
-      const u64 launch_cnt = (device_param->amp_base_cnt > 0) ? pws_cnt * innerloop_left : pws_cnt;
-
-      if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, fast_iteration, salt_pos, false) == -1) return -1;
-
-      /**
-       * benchmark was aborted because too long kernel runtime (slow hashes only)
-       */
-
-      if ((user_options->speed_only == true) && (device_param->speed_only_finish == true))
-      {
-        // nothing to do in that case
-      }
-      else
-      {
-        /**
-         * speed
-         */
-
-        if (status_ctx->run_thread_level2 == true)
-        {
-          const u64 perf_sum_all = progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
-
-          // The base words this launch got through, which --progress-only answers in. A launch covers
-          // part of the inner loop for every base word in the chunk, so it is that fraction of the
-          // chunk, and the fractions of one full pass add up to the chunk itself.
-
-          device_param->outerloop_words += (double) pws_cnt * (double) innerloop_left / (double) innerloop_cnt;
-
-          const double speed_msec = hc_timer_get (device_param->timer_speed);
-
-          hc_timer_set (&device_param->timer_speed);
-
-          u32 speed_pos = device_param->speed_pos;
-
-          device_param->speed_cnt[speed_pos] = perf_sum_all;
-
-          device_param->speed_msec[speed_pos] = speed_msec;
-
-          speed_pos++;
-
-          if (speed_pos == SPEED_CACHE)
-          {
-            speed_pos = 0;
-          }
-
-          device_param->speed_pos = speed_pos;
-
-          /**
-           * progress
-           */
-
-          hc_thread_mutex_lock (status_ctx->mux_counter);
-
-          if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
-          {
-            for (u32 association_salt_pos = 0; association_salt_pos < pws_cnt; association_salt_pos++)
-            {
-              status_ctx->words_progress_done[pws_pos + association_salt_pos] += innerloop_left;
-            }
-          }
-          else
-          {
-            status_ctx->words_progress_done[salt_pos] += perf_sum_all;
-          }
-
-          hc_thread_mutex_unlock (status_ctx->mux_counter);
-        }
-      }
-
-      /**
-       * benchmark, part2
-       */
-
-      if (user_options->speed_only == true)
-      {
-        double total_msec = device_param->speed_msec[0];
-
-        for (u32 speed_pos = 1; speed_pos < device_param->speed_pos; speed_pos++)
-        {
-          total_msec += device_param->speed_msec[speed_pos];
-        }
-
-        if (user_options->slow_candidates == true)
-        {
-          if ((total_msec > 4000) || (device_param->speed_pos == SPEED_CACHE - 1))
-          {
-            const u32 speed_pos = device_param->speed_pos;
-
-            if (speed_pos)
-            {
-              device_param->speed_cnt[0]  = device_param->speed_cnt[speed_pos - 1];
-              device_param->speed_msec[0] = device_param->speed_msec[speed_pos - 1];
-            }
-
-            device_param->speed_pos = 0;
-
-            device_param->speed_only_finish = true;
-
-            break;
-          }
-        }
-        else
-        {
-          // it's unclear if 4s is enough to turn on boost mode for all backend device
-
-          if ((total_msec > 4000) || (device_param->speed_pos == SPEED_CACHE - 1))
-          {
-            device_param->speed_only_finish = true;
-
-            break;
-          }
-        }
-      }
-
-      if (device_param->speed_only_finish == true) break;
-
-      /**
-       * result
-       */
-
-      check_cracked (hashcat_ctx, device_param);
-
-      if (status_ctx->run_thread_level2 == false) break;
+      hc_thread_mutex_unlock (status_ctx->mux_counter);
     }
-
-    // --progress-only reports outerloop_left and outerloop_msec as one pair, and the measurement runs
-    // until it has spent enough time, which usually takes more chunks of base words than the one this
-    // call was handed. outerloop_left is reset to the current chunk on every call, so pairing it with
-    // every chunk's time reported a speed a factor of the chunk count too low. An amplifier wide
-    // enough to fill the measurement inside one chunk hid that, which is why a ?a mask read correctly
-    // and a ?d mask did not.
-    //
-    // Both sides cover the same window now. outerloop_words is added up over the same launches
-    // speed_msec is, and in base words, which is the unit --keyspace, --skip and --limit count in.
 
     if (user_options->speed_only == true)
     {
-      double total_msec = device_param->speed_msec[0];
-
-      for (u32 speed_pos = 1; speed_pos < device_param->speed_pos; speed_pos++)
-      {
-        total_msec += device_param->speed_msec[speed_pos];
-      }
-
-      total_msec *= hashes->salts_cnt;
-
-      // A launch that runs past the target on its own is cut short inside choose_kernel, and the loop
-      // above books nothing for it. What that launch managed is in speed_cnt, so the base words come
-      // from the candidates there rather than from the counter.
-
-      double total_words = device_param->outerloop_words;
-
-      if (total_words == 0) total_words = (double) device_param->speed_cnt[0] / (double) innerloop_cnt;
-
-      // The count reported is a whole number of base words and the pair is read as a rate, so the time
-      // is scaled to the count that survives the rounding. A window covering less than one base word
-      // then reports the rate it measured, instead of rounding that rate up to a whole word's worth.
-      //
-      // It goes in a field of its own rather than in outerloop_left. That one is the batch the device
-      // is working on, and the status display turns it into an index into the candidate buffer, so a
-      // measurement spanning several batches wrote an index that buffer never had.
-
-      const u64 outerloop_progress = MAX ((u64) total_words, 1);
-
-      if (total_words > 0) total_msec *= (double) outerloop_progress / total_words;
-
-      device_param->outerloop_progress = outerloop_progress;
-      device_param->outerloop_msec     = total_msec;
-
-      break;
+      if (speed_only_stop (device_param, user_options->slow_candidates) == true) return 0;
     }
 
-    //status screen makes use of this, can't reset here
-    //device_param->innerloop_msec = 0;
-    //device_param->innerloop_pos  = 0;
-    //device_param->innerloop_left = 0;
+    if (check_cracked (hashcat_ctx, device_param) == -1) return -1;
 
     if (status_ctx->run_thread_level2 == false) break;
   }
 
-  //status screen makes use of this, can't reset here
-  //device_param->outerloop_msec = 0;
-  //device_param->outerloop_pos  = 0;
-  //device_param->outerloop_left = 0;
-
   return 0;
 }
 
-// The salt loop inside the amplifier loop, for slow hashes. Every live salt sees amplifier item 0
-// before any salt sees item 1, so a salt that cracks early stops costing anything for the rest of the
-// sweep, and the good candidates reach every hash first.
+// The salt loop inside the amplifier loop, for every attack. The amplifier runs in chunks of as many
+// items as one launch takes, and every live salt sees a chunk before any salt sees the next one. A salt
+// that cracks early then stops costing anything for the rest of the sweep, and the good candidates
+// reach every hash first.
 //
 // This does not reduce the work needed to exhaust a keyspace. Salt s is cracked by the same candidate
-// under either order and consumes the same number of launches getting there. What it changes is where
-// the cracks land in time, which is what matters for every run that is stopped before it exhausts.
+// in any order and consumes the same number of launches getting there. What the order changes is
+// where the cracks land in time, which is what matters for every run that is stopped before it
+// exhausts.
 //
-// The amplifier is prepared once per chunk instead of once per salt, which is a real throughput win
-// for -a 1, -a 6 and -a 7, where the amplifier file was re-read for every salt.
+// The amplifier chunk, and the candidates a slow hash builds from it, are prepared once and shared by
+// every salt the chunk is tested against.
+//
+// -a 9 takes each work item's salt from its position in the batch. One launch therefore covers the
+// salt of every base word in it, and the kernel ignores the salt the host names. Its sweep is that one
+// launch, and no cracked salt may skip it, because the same launch carries the other salts' words.
 
-static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_pos, const u64 pws_cnt, const u32 highest_pw_len, const pw_transform_t *transform)
+static int run_cracker_loop (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_pos, const u64 pws_cnt, const u32 highest_pw_len, const pw_transform_t *transform)
 {
-  combinator_ctx_t      *combinator_ctx     = hashcat_ctx->combinator_ctx;
-  hashes_t              *hashes             = hashcat_ctx->hashes;
-  mask_ctx_t            *mask_ctx           = hashcat_ctx->mask_ctx;
-  status_ctx_t          *status_ctx         = hashcat_ctx->status_ctx;
-  straight_ctx_t        *straight_ctx       = hashcat_ctx->straight_ctx;
-  user_options_extra_t  *user_options_extra = hashcat_ctx->user_options_extra;
+  const hashes_t             *hashes             = hashcat_ctx->hashes;
+  status_ctx_t               *status_ctx         = hashcat_ctx->status_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
-  const u32 salts_cnt = hashes->salts_cnt;
+  const bool association = (user_options->attack_mode == ATTACK_MODE_ASSOCIATION);
+
+  const u32 salts_cnt = salts_in_turn (hashcat_ctx);
 
   // The salts still worth testing, rebuilt once per amplifier chunk. With the salt loop innermost a
   // cracked salt would otherwise cost a loop iteration and a kernel parameter update on every
-  // amplifier step, and a slow hash list can hold thousands of them.
+  // amplifier step, and a hash list can hold millions of them.
 
   u32 *live_salts = (u32 *) hcmalloc (salts_cnt * sizeof (u32));
 
-  // Back to the first amplifier word, once for this batch rather than once per salt. Every salt reads
-  // the same amplifier, so it is read once here and the chunk is shared.
+  if (live_salts == NULL) return -1;
+
+  // Back to the first amplifier word, once for this batch. Every salt reads the same amplifier, so it is
+  // read once and the chunk is shared.
 
   if ((user_options_extra->attack_kern == ATTACK_KERN_COMBI) && (user_options_extra->base_source == BASE_SOURCE_MASK))
   {
@@ -6549,15 +7184,13 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
     }
   }
 
-  // this order only ever runs for a slow hash
+  const u64 innerloop_cnt  = amp_loop_cnt (hashcat_ctx);
+  const u64 innerloop_step = amp_loop_step (hashcat_ctx, device_param, pws_cnt, innerloop_cnt);
 
-  const u64 innerloop_step = slow_amp_step (hashcat_ctx, device_param, pws_cnt);
+  // The share of a base word's work that one launch does: one salt out of all of them, or under -a 9
+  // the only salt the word has.
 
-  u64 innerloop_cnt = 0;
-
-  if      (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)  innerloop_cnt = straight_ctx->kernel_rules_cnt;
-  else if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)     innerloop_cnt = combinator_ctx->combs_cnt;
-  else if (user_options_extra->attack_kern == ATTACK_KERN_BF)        innerloop_cnt = mask_ctx->bfs_cnt;
+  const double salt_share = 1.0 / (double) salts_cnt;
 
   int rc_final = 0;
 
@@ -6565,16 +7198,7 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
   {
     wait_while_paused (status_ctx);
 
-    u32 fast_iteration = 0;
-
-    u64 innerloop_left = innerloop_cnt - innerloop_pos;
-
-    if (innerloop_left > innerloop_step)
-    {
-      innerloop_left = innerloop_step;
-
-      fast_iteration = 1;
-    }
+    u64 innerloop_left = MIN (innerloop_cnt - innerloop_pos, innerloop_step);
 
     hc_thread_mutex_lock (status_ctx->mux_display);
 
@@ -6585,16 +7209,27 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
 
     hc_thread_mutex_unlock (status_ctx->mux_display);
 
-    // A cracked salt is credited for this chunk and dropped from the sweep. The credit is the count
-    // before a short chunk shortens it, which is what the salt major order books for a skipped salt.
+    // A cracked salt is credited for this chunk and dropped from the sweep. The credit is the whole
+    // chunk, before rejects shorten it. A live salt books the rejected items as rejected and the rest as
+    // done, and a cracked salt books all of them as done.
+    //
+    // Every device credits the cracked salts, so the counters are taken under the same lock as the
+    // launches below book theirs. The credit is worked out at the first cracked salt only, because for
+    // the PCFG device engine it is a pass over the cells of the batch.
 
     u32 live_cnt = 0;
 
+    u64 cracked_step = 0;
+
+    hc_thread_mutex_lock (status_ctx->mux_counter);
+
     for (u32 salt_pos = 0; salt_pos < salts_cnt; salt_pos++)
     {
-      if (hashes->salts_shown[salt_pos] == 1)
+      if ((association == false) && (hashes->salts_shown[salt_pos] == 1))
       {
-        status_ctx->words_progress_done[salt_pos] += progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
+        if (cracked_step == 0) cracked_step = progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
+
+        status_ctx->words_progress_done[salt_pos] += cracked_step;
 
         continue;
       }
@@ -6604,11 +7239,14 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
       live_cnt++;
     }
 
-    // every salt is done, so there is nothing to prepare the amplifier for
+    hc_thread_mutex_unlock (status_ctx->mux_counter);
 
-    if (live_cnt == 0) continue;
+    // Every salt is cracked, possibly by another device. A cracked salt never becomes live again, so
+    // nothing in this batch is left to test.
 
-    // the amplifier, once for every salt below rather than once each
+    if (live_cnt == 0) break;
+
+    // Stage the modifier chunk shared by the salt sweep.
 
     u64 amp_rejects = 0;
 
@@ -6619,20 +7257,65 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
       break;
     }
 
-    // An amplifier line that filled no slot is missing from every salt that was going to be tested
-    // against it, which under the salt major order is exactly the salts that would each have read it
-    // and dropped it themselves.
+    // An amplifier line that filled no slot is missing for every salt the chunk is tested against, so
+    // each of them books it as rejected.
 
-    for (u32 live_pos = 0; live_pos < live_cnt; live_pos++)
+    if (amp_rejects > 0)
     {
-      combs_buf_reject (hashcat_ctx, live_salts[live_pos], pws_cnt, amp_rejects);
+      hc_thread_mutex_lock (status_ctx->mux_counter);
+
+      for (u32 live_pos = 0; live_pos < live_cnt; live_pos++) combs_buf_reject (hashcat_ctx, live_salts[live_pos], pws_cnt, amp_rejects);
+
+      hc_thread_mutex_unlock (status_ctx->mux_counter);
     }
 
-    // Every amplifier item in the chunk was rejected, so there is nothing to launch. The amplifier
-    // kernel reads item zero without asking how many there are, and would run on whatever the last
-    // chunk left behind.
+    // Every amplifier item in the chunk was rejected, so there is nothing to launch. A slow hash's
+    // amplifier kernel reads item zero without asking how many there are, and would run on whatever the
+    // last chunk left behind.
 
     if (innerloop_left == 0) continue;
+
+    const u64 launch_cnt = (device_param->amp_base_cnt > 0) ? pws_cnt * innerloop_left : pws_cnt;
+
+    hc_timer_t timer_prepare;
+
+    pipe_mark (&timer_prepare);
+
+    if (prepare_candidates (hashcat_ctx, device_param, launch_cnt) == -1)
+    {
+      rc_final = -1;
+
+      break;
+    }
+
+    pipe_acc (device_param, PIPE_INIT, &timer_prepare);
+
+    // A new chunk for the launch records, see launch_salt_t. A fast launch's loop position keeps the full
+    // and the short chunks apart in the same way.
+
+    device_param->launch_chunk++;
+    device_param->launch_chunk_kind = (innerloop_left == innerloop_step) ? 0 : 1;
+
+    // What one launch of this chunk books, whichever salt it runs for. A PCFG batch sums it over its
+    // cells, so it is counted once here rather than once per salt.
+
+    const u64 launch_step = progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
+
+    if (device_param->salt_sweep == true)
+    {
+      if (salt_sweep_launch (hashcat_ctx, device_param, highest_pw_len, pws_pos, pws_cnt, launch_cnt, launch_step, innerloop_left, innerloop_cnt, salt_share, live_salts, live_cnt) == -1)
+      {
+        rc_final = -1;
+
+        break;
+      }
+
+      if (device_param->speed_only_finish == true) break;
+
+      if (status_ctx->run_thread_level2 == false) break;
+
+      continue;
+    }
 
     for (u32 live_pos = 0; live_pos < live_cnt; live_pos++)
     {
@@ -6641,43 +7324,58 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
       const u32 salt_pos = live_salts[live_pos];
 
       // A salt cracked by an earlier salt in this same chunk is dropped here rather than at the top of
-      // the next one, because with the salt loop innermost the list is only rebuilt once per chunk.
+      // the next one, because the list is only rebuilt once per chunk.
 
-      if (hashes->salts_shown[salt_pos] == 1)
+      if ((association == false) && (hashes->salts_shown[salt_pos] == 1))
       {
-        status_ctx->words_progress_done[salt_pos] += progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
+        hc_thread_mutex_lock (status_ctx->mux_counter);
+
+        status_ctx->words_progress_done[salt_pos] += launch_step;
+
+        hc_thread_mutex_unlock (status_ctx->mux_counter);
 
         continue;
       }
 
-      salt_t *salt_buf = &hashes->salts_buf[salt_pos];
+      const salt_t *salt_buf = &hashes->salts_buf[salt_pos];
 
       device_param->kernel_param.salt_pos_host       = salt_pos;
       device_param->kernel_param.digests_cnt         = salt_buf->digests_cnt;
       device_param->kernel_param.digests_offset_host = salt_buf->digests_offset;
 
-      const u64 launch_cnt = (device_param->amp_base_cnt > 0) ? pws_cnt * innerloop_left : pws_cnt;
-
-      if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, fast_iteration, salt_pos, false) == -1)
+      if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, device_param->launch_chunk_kind, salt_pos, false) == -1)
       {
         rc_final = -1;
 
         break;
       }
 
-      if (status_ctx->run_thread_level2 == true)
-      {
-        const u64 perf_sum_all = progress_step (hashcat_ctx, device_param, pws_cnt, innerloop_left);
+      // A benchmark launch that ran past the target on its own was cut short inside choose_kernel (), which
+      // put its candidates and its time into the speed ring itself. Only its base words are added here.
+      // Nothing but the benchmark sets speed_only_finish.
 
+      if (device_param->speed_only_finish == true)
+      {
+        const u32 cut_pos = device_param->speed_pos - 1;
+
+        device_param->speed_words[cut_pos] = ((double) device_param->speed_cnt[cut_pos] / (double) innerloop_cnt) * salt_share;
+      }
+      else if (status_ctx->run_thread_level2 == true)
+      {
         const double speed_msec = hc_timer_get (device_param->timer_speed);
 
         hc_timer_set (&device_param->timer_speed);
 
         u32 speed_pos = device_param->speed_pos;
 
-        device_param->speed_cnt[speed_pos] = perf_sum_all;
+        device_param->speed_cnt[speed_pos] = launch_step;
 
         device_param->speed_msec[speed_pos] = speed_msec;
+
+        // The base words this launch got through, which --progress-only answers in: its chunk of the
+        // amplifier for every base word in the batch, for the share of the salts it ran for.
+
+        device_param->speed_words[speed_pos] = (((double) pws_cnt * (double) innerloop_left) / (double) innerloop_cnt) * salt_share;
 
         speed_pos++;
 
@@ -6690,63 +7388,48 @@ static int run_cracker_amp_major (hashcat_ctx_t *hashcat_ctx, hc_device_param_t 
 
         hc_thread_mutex_lock (status_ctx->mux_counter);
 
-        status_ctx->words_progress_done[salt_pos] += perf_sum_all;
+        if (association == true)
+        {
+          for (u64 association_pos = 0; association_pos < pws_cnt; association_pos++) status_ctx->words_progress_done[pws_pos + association_pos] += innerloop_left;
+        }
+        else
+        {
+          status_ctx->words_progress_done[salt_pos] += launch_step;
+        }
 
         hc_thread_mutex_unlock (status_ctx->mux_counter);
       }
 
-      check_cracked (hashcat_ctx, device_param);
+      if (user_options->speed_only == true)
+      {
+        if (speed_only_stop (device_param, user_options->slow_candidates) == true) break;
+      }
+
+      if (check_cracked (hashcat_ctx, device_param) == -1)
+      {
+        rc_final = -1;
+
+        break;
+      }
 
       if (status_ctx->run_thread_level2 == false) break;
     }
 
     if (rc_final == -1) break;
 
+    if (device_param->speed_only_finish == true) break;
+
     if (status_ctx->run_thread_level2 == false) break;
   }
+
+  if ((rc_final == 0) && (user_options->speed_only == true)) speed_only_window (device_param);
 
   hcfree (live_salts);
 
   return rc_final;
 }
 
-// Which of the two orders an attack runs. The salt inner order is off unless the environment asks for
-// it, because what it changes is the order hashes land in the pot and that has to be measured on real
-// hardware before it becomes what everyone gets.
-
-static bool salt_inner_enabled (const hashcat_ctx_t *hashcat_ctx)
-{
-  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
-  const user_options_t *user_options = hashcat_ctx->user_options;
-
-  // a fast hash runs its amplifier loop inside the kernel, so there are no two host loops to exchange
-
-  if (hashconfig->attack_exec != ATTACK_EXEC_OUTSIDE_KERNEL) return false;
-
-  // -a 9 forces salts_cnt to 1 because the kernel uses the gid as the salt index, so its salt loop is
-  // degenerate and there is nothing to invert
-
-  if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION) return false;
-
-  // slow candidates builds the whole candidate on the host, so innerloop_cnt is 1 and again there is
-  // no amplifier loop
-
-  if (user_options->slow_candidates == true) return false;
-
-  // the benchmark measures one launch and stops, and it extrapolates from the nesting it knows
-
-  if (user_options->speed_only == true) return false;
-
-  const char *env = getenv ("HASHCAT_SALT_INNER");
-
-  if (env == NULL) return false;
-
-  const bool enabled = (atoi (env) != 0);
-
-  return enabled;
-}
-
-int run_cracker (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_pos_arg, const u64 pws_cnt)
+int run_cracker (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u128 pws_pos_arg, const u64 pws_cnt)
 {
   user_options_t        *user_options       = hashcat_ctx->user_options;
   user_options_extra_t  *user_options_extra = hashcat_ctx->user_options_extra;
@@ -6763,14 +7446,17 @@ int run_cracker (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, co
   //
   // The progress counters -a 9 keeps are indexed by salt as well, so they take the reduced offset for
   // the same reason.
+  //
+  // Every other mode passes kernel_param.pws_pos through unread, so a position past 2^64 keeps only
+  // its low half there. The positions that matter travel in device_param, at full width.
 
-  u64 pws_pos = pws_pos_arg;
+  u64 pws_pos = u128_lo (pws_pos_arg);
 
   if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
   {
     const u32 salts_cnt = hashcat_ctx->hashes->salts_cnt;
 
-    if (salts_cnt > 0) pws_pos = pws_pos_arg % salts_cnt;
+    if (salts_cnt > 0) pws_pos = u128_lo (pws_pos_arg % salts_cnt);
   }
 
   // do the on-the-fly combinator mode encoding
@@ -6819,21 +7505,12 @@ int run_cracker (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, co
   device_param->outerloop_pos  = 0;
   device_param->outerloop_left = pws_cnt;
 
-  int rc_final = 0;
-
-  // choose_kernel () hands the amp kernel the base word count and check_cracked () takes a crack's work
-  // item apart with it, and both run inside the orders below
+  // prepare_candidates () hands the amp kernel the base word count and check_cracked () takes a crack's
+  // work item apart with it, and both run inside the loop below
 
   device_param->amp_base_cnt = (slow_amp_pack (hashcat_ctx) == true) ? pws_cnt : 0;
 
-  if (salt_inner_enabled (hashcat_ctx) == true)
-  {
-    rc_final = run_cracker_amp_major (hashcat_ctx, device_param, pws_pos, pws_cnt, highest_pw_len, &transform);
-  }
-  else
-  {
-    rc_final = run_cracker_salt_major (hashcat_ctx, device_param, pws_pos, pws_cnt, highest_pw_len, &transform);
-  }
+  const int rc_final = run_cracker_loop (hashcat_ctx, device_param, pws_pos, pws_cnt, highest_pw_len, &transform);
 
   device_param->amp_base_cnt = 0;
 
@@ -6901,6 +7578,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   if (user_options->backend_ignore_cuda == false)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_CUDA;
+
     CUDA_PTR *cuda = (CUDA_PTR *) hcmalloc (sizeof (CUDA_PTR));
 
     backend_ctx->cuda = cuda;
@@ -7029,6 +7708,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   if (user_options->backend_ignore_hip == false)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_HIP;
+
     HIP_PTR *hip = (HIP_PTR *) hcmalloc (sizeof (HIP_PTR));
 
     backend_ctx->hip = hip;
@@ -7144,6 +7825,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
   #if defined (__APPLE__)
   if (user_options->backend_ignore_metal == false)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_METAL;
+
     MTL_PTR *mtl = (MTL_PTR *) hcmalloc (sizeof (MTL_PTR));
 
     backend_ctx->mtl = mtl;
@@ -7234,6 +7917,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   if (user_options->backend_ignore_opencl == false)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_OPENCL;
+
     OCL_PTR *ocl = (OCL_PTR *) hcmalloc (sizeof (OCL_PTR));
 
     backend_ctx->ocl = ocl;
@@ -7320,6 +8005,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   if (backend_ctx->cuda)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_CUDA;
+
     if (hc_cuInit (hashcat_ctx, 0) == -1)
     {
       cuda_close (hashcat_ctx);
@@ -7332,6 +8019,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   if (backend_ctx->hip)
   {
+    backend_ctx->init_phase = BACKEND_PHASE_HIP;
+
     if (hc_hipInit (hashcat_ctx, 0) == -1)
     {
       hip_close (hashcat_ctx);
@@ -7363,6 +8052,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
     char          **opencl_platforms_vendor      = (char **)          hccalloc (CL_PLATFORMS_MAX, sizeof (char *));
     cl_uint        *opencl_platforms_vendor_id   = (cl_uint *)        hccalloc (CL_PLATFORMS_MAX, sizeof (cl_uint));
     char          **opencl_platforms_version     = (char **)          hccalloc (CL_PLATFORMS_MAX, sizeof (char *));
+
+    backend_ctx->init_phase = BACKEND_PHASE_OPENCL;
 
     if (hc_clGetPlatformIDs (hashcat_ctx, CL_PLATFORMS_MAX, opencl_platforms, &opencl_platforms_cnt) == -1)
     {
@@ -7432,6 +8123,10 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
         }
 
         opencl_platforms_version[opencl_platforms_idx] = opencl_platform_version;
+
+        hc_string_trim_leading (opencl_platform_version);
+
+        hc_string_trim_trailing (opencl_platform_version);
 
         // find our own platform vendor because pocl and mesa are pushing original vendor_id through opencl
         // this causes trouble with vendor id based macros
@@ -7666,10 +8361,7 @@ void backend_ctx_destroy (hashcat_ctx_t *hashcat_ctx)
   hc_thread_cond_delete  (backend_ctx->cond_kernel_build);
   hc_thread_mutex_delete (backend_ctx->mux_kernel_build);
 
-  for (int i = 0; i < backend_ctx->kernel_builds_cnt; i++)
-  {
-    hcfree (backend_ctx->kernel_builds[i].cached_file);
-  }
+  for (int i = 0; i < backend_ctx->kernel_builds_cnt; i++) hcfree (backend_ctx->kernel_builds[i].cached_file);
 
   hcfree (backend_ctx->kernel_builds);
 
@@ -8120,13 +8812,6 @@ static void backend_ctx_devices_init_cuda (hashcat_ctx_t *hashcat_ctx, int *virt
         backend_ctx->need_nvml = true;
       }
 
-      // CPU burning loop damper
-      // Value is given as number between 0-100
-      // By default 8%
-      // in theory not needed with CUDA
-
-      device_param->spin_damp = (double) user_options->spin_damp / 100;
-
       // common driver check
 
       if (device_param->skipped == false)
@@ -8177,8 +8862,6 @@ static void backend_ctx_devices_init_cuda (hashcat_ctx_t *hashcat_ctx, int *virt
       device_param->has_subc  = (sm >= 12) ? true : false;
       device_param->has_bfe   = (sm >= 20) ? true : false;
       device_param->has_lop3  = (sm >= 50) ? true : false;
-      device_param->has_mov64 = (sm >= 10) ? true : false;
-      device_param->has_prmt  = (sm >= 20) ? true : false;
       device_param->has_shfw  = (sm >= 32) ? true : false;
 
       // A device that has already been ruled out gets no context. Creating one costs as much as
@@ -8703,12 +9386,6 @@ static void backend_ctx_devices_init_hip (hashcat_ctx_t *hashcat_ctx, int *virth
          backend_ctx->need_sysfs_amdgpu = true;
          #endif
       }
-      // CPU burning loop damper
-      // Value is given as number between 0-100
-      // By default 8%
-      // in theory not needed with HIP
-
-      device_param->spin_damp = (double) user_options->spin_damp / 100;
 
       // common driver check
 
@@ -8751,8 +9428,6 @@ static void backend_ctx_devices_init_hip (hashcat_ctx_t *hashcat_ctx, int *virth
       device_param->has_subc  = false;
       device_param->has_bfe   = false;
       device_param->has_lop3  = false;
-      device_param->has_mov64 = false;
-      device_param->has_prmt  = false;
       device_param->has_shfw  = true; // always reports false : prop.arch.hasFunnelShift;
 
       // one-time init hip context
@@ -9205,13 +9880,6 @@ static void backend_ctx_devices_init_metal (hashcat_ctx_t *hashcat_ctx, MAYBE_UN
         backend_ctx->need_iokit = true;
       }
 
-      // CPU burning loop damper
-      // Value is given as number between 0-100
-      // By default 8%
-      // in theory not needed with Metal
-
-      device_param->spin_damp = 0;
-
       // common driver check
       /*
       if (device_param->skipped == false)
@@ -9231,8 +9899,6 @@ static void backend_ctx_devices_init_metal (hashcat_ctx_t *hashcat_ctx, MAYBE_UN
       device_param->has_subc  = false;
       device_param->has_bfe   = false;
       device_param->has_lop3  = false;
-      device_param->has_mov64 = false;
-      device_param->has_prmt  = false;
       device_param->has_shfw  = false;
 
       // check if we need skip device
@@ -10524,12 +11190,6 @@ static void backend_ctx_devices_init_opencl (hashcat_ctx_t *hashcat_ctx, int *vi
 
             device_param->kernel_exec_timeout = kernel_exec_timeout;
 
-            // CPU burning loop damper
-            // Value is given as number between 0-100
-            // By default 8%
-
-            device_param->spin_damp = (double) user_options->spin_damp / 100;
-
             if (user_options->stdout_flag == false)
             {
               // recommend CUDA
@@ -10608,8 +11268,6 @@ static void backend_ctx_devices_init_opencl (hashcat_ctx_t *hashcat_ctx, int *vi
           device_param->has_subc  = (sm >= 12) ? true : false;
           device_param->has_bfe   = (sm >= 20) ? true : false;
           device_param->has_lop3  = (sm >= 50) ? true : false;
-          device_param->has_mov64 = (sm >= 10) ? true : false;
-          device_param->has_prmt  = (sm >= 20) ? true : false;
           device_param->has_shfw  = (sm >= 32) ? true : false;
         }
 
@@ -11072,17 +11730,25 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
 
   // CUDA
 
+  backend_ctx->init_phase = BACKEND_PHASE_CUDA;
+
   backend_ctx_devices_init_cuda (hashcat_ctx, &virthost, &virthost_finder, &backend_devices_idx, &bridge_link_device);
 
   // HIP
+
+  backend_ctx->init_phase = BACKEND_PHASE_HIP;
 
   backend_ctx_devices_init_hip (hashcat_ctx, &virthost, &virthost_finder, &backend_devices_idx, &bridge_link_device);
 
   // Metal
 
+  backend_ctx->init_phase = BACKEND_PHASE_METAL;
+
   backend_ctx_devices_init_metal (hashcat_ctx, &virthost, &virthost_finder, &backend_devices_idx, &bridge_link_device);
 
   // OCL
+
+  backend_ctx->init_phase = BACKEND_PHASE_OPENCL;
 
   backend_ctx_devices_init_opencl (hashcat_ctx, &virthost, &virthost_finder, &backend_devices_idx, &bridge_link_device);
 
@@ -11222,8 +11888,6 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
       device_param->has_subc  = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned int r; asm volatile (\"subc.cc.u32 %0, 0, 0;\" : \"=r\"(r)); }");                                                             \
       device_param->has_bfe   = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned int r; asm volatile (\"bfe.u32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                                              \
       device_param->has_lop3  = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned int r; asm volatile (\"lop3.b32 %0, 0, 0, 0, 0;\" : \"=r\"(r)); }");                                                          \
-      device_param->has_mov64 = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned long long r; unsigned int a; unsigned int b; asm volatile (\"mov.b64 %0, {%1, %2};\" : \"=l\"(r) : \"r\"(a), \"r\"(b)); }");  \
-      device_param->has_prmt  = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned int r; asm volatile (\"prmt.b32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                                             \
       device_param->has_shfw  = cuda_test_instruction (hashcat_ctx, sm_major, sm_minor, "__global__ void test () { unsigned int r; asm volatile (\"shf.l.wrap.b32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                                       \
 
     if (backend_devices_idx > 0)
@@ -11238,8 +11902,6 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
         device_param->has_subc  = device_param_prev->has_subc;
         device_param->has_bfe   = device_param_prev->has_bfe;
         device_param->has_lop3  = device_param_prev->has_lop3;
-        device_param->has_mov64 = device_param_prev->has_mov64;
-        device_param->has_prmt  = device_param_prev->has_prmt;
         device_param->has_shfw  = device_param_prev->has_shfw;
       }
       else
@@ -11565,8 +12227,6 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
           device_param->has_subc  = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { uint r; asm volatile (\"subc.cc.u32 %0, 0, 0;\" : \"=r\"(r)); }");                                       \
           device_param->has_bfe   = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { uint r; asm volatile (\"bfe.u32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                        \
           device_param->has_lop3  = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { uint r; asm volatile (\"lop3.b32 %0, 0, 0, 0, 0;\" : \"=r\"(r)); }");                                    \
-          device_param->has_mov64 = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { ulong r; uint a; uint b; asm volatile (\"mov.b64 %0, {%1, %2};\" : \"=l\"(r) : \"r\"(a), \"r\"(b)); }"); \
-          device_param->has_prmt  = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { uint r; asm volatile (\"prmt.b32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                       \
           device_param->has_shfw  = opencl_test_instruction (hashcat_ctx, context, device_param->opencl_device, "__kernel void test () { uint r; asm volatile (\"shf.l.wrap.b32 %0, 0, 0, 0;\" : \"=r\"(r)); }");                                 \
 
         if (backend_devices_idx > 0)
@@ -11581,8 +12241,6 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
             device_param->has_subc  = device_param_prev->has_subc;
             device_param->has_bfe   = device_param_prev->has_bfe;
             device_param->has_lop3  = device_param_prev->has_lop3;
-            device_param->has_mov64 = device_param_prev->has_mov64;
-            device_param->has_prmt  = device_param_prev->has_prmt;
             device_param->has_shfw  = device_param_prev->has_shfw;
           }
           else
@@ -11758,6 +12416,27 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
         }
       }
 
+      // Still nothing? On Linux the xe kernel driver answers for an Intel card itself, counting
+      // what other processes hold. The walk below is no substitute there: xe never refuses an
+      // allocation, it moves other processes' buffers to system memory to make room. The walk then
+      // reports the whole card as free, and the buffers it displaced stay in system memory until
+      // their owner runs again.
+
+      #if defined (__linux__)
+      if ((updated_device_available_mem == false) && (device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) && (device_param->device_host_unified_memory == 0))
+      {
+        u64 vram_free = 0;
+
+        if (xe_vram_free (device_param, &vram_free) == true)
+        {
+          device_param->device_available_mem        = MIN (vram_free, device_param->device_global_mem);
+          device_param->device_available_mem_source = MEM_SOURCE_DRM;
+
+          updated_device_available_mem = true;
+        }
+      }
+      #endif
+
       // if not found ... use old strategy
 
       if (updated_device_available_mem == false)
@@ -11773,9 +12452,9 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
 
           device_param->device_available_mem = device_param->device_global_mem - MAX_ALLOC_CHECKS_SIZE;
 
-          // Reached only when neither a CUDA/HIP twin nor the AMD extension could answer, so the
-          // runtime genuinely does not report free memory. Walking allocations until one fails is a
-          // measurement; the physical size minus a percentage is not.
+          // Reached only when neither a CUDA/HIP twin, the AMD extension nor the xe driver could
+          // answer, so the runtime genuinely does not report free memory. Walking allocations until
+          // one fails is a measurement; the physical size minus a percentage is not.
 
           if ((device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) && (device_param->device_host_unified_memory == 0))
           {
@@ -11942,7 +12621,14 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
 
   hc_asprintf (&kernel_dir, "%s/OpenCL", folder_config->shared_dir);
 
-  backend_ctx->kernel_shared_chksum = kernel_shared_chksum (kernel_dir);
+  if (kernel_shared_chksum (kernel_dir, &backend_ctx->kernel_shared_chksum) == false)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", kernel_dir, strerror (errno));
+
+    hcfree (kernel_dir);
+
+    return -1;
+  }
 
   hcfree (kernel_dir);
 
@@ -12139,10 +12825,37 @@ int backend_ctx_device_group_size (const hashcat_ctx_t *hashcat_ctx, const int b
   return cnt;
 }
 
+// Whether a device lists the way to run named by module_tune at this many candidates or more, see
+// module_tune_variants (). Its buffers were sized for its own list, so that is where another device's
+// pick can go.
+
+static bool backend_tune_variant_fits (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u32 module_tune, const u32 kernel_accel)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const hashes_t             *hashes             = hashcat_ctx->hashes;
+  const module_ctx_t         *module_ctx         = hashcat_ctx->module_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  tune_variant_t variants[TUNE_VARIANTS_MAX];
+
+  const u32 variants_cnt = module_ctx->module_tune_variants (hashconfig, user_options, user_options_extra, hashes, device_param, variants, TUNE_VARIANTS_MAX);
+
+  for (u32 i = 0; i < variants_cnt; i++)
+  {
+    if (variants[i].module_tune != module_tune) continue;
+
+    if (variants[i].kernel_accel >= kernel_accel) return true;
+  }
+
+  return false;
+}
+
 void backend_ctx_devices_sync_tuning (hashcat_ctx_t *hashcat_ctx)
 {
   backend_ctx_t   *backend_ctx  = hashcat_ctx->backend_ctx;
   hashconfig_t    *hashconfig   = hashcat_ctx->hashconfig;
+  module_ctx_t    *module_ctx   = hashcat_ctx->module_ctx;
 
   if (backend_ctx->enabled == false) return;
 
@@ -12180,6 +12893,9 @@ void backend_ctx_devices_sync_tuning (hashcat_ctx_t *hashcat_ctx)
     device_param->kernel_accel   = MIN (leader_param->kernel_accel, device_param->kernel_accel_max);
     device_param->kernel_loops   = leader_param->kernel_loops;
     device_param->kernel_threads = MIN (leader_param->kernel_threads, device_param->kernel_threads_max);
+
+    device_param->sweep_group_tuned = leader_param->sweep_group_tuned;
+    device_param->sweep_group_cnt   = leader_param->sweep_group_cnt;
 
     device_param->hardware_power = bridge_active (hashcat_ctx, device_param->bridge_link_device) ? bridge_workitem_multiple (hashcat_ctx, device_param->bridge_link_device)
                                  : ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE)     ? 1 : device_param->device_processors)
@@ -12234,9 +12950,58 @@ void backend_ctx_devices_sync_tuning (hashcat_ctx_t *hashcat_ctx)
       // comes out of the same sizing and is clamped for the same reason. kernel_loops is not, because
       // nothing in the sizing lowers kernel_loops_max.
 
-      device_param_dst->kernel_accel   = MIN (device_param_src->kernel_accel, device_param_dst->kernel_accel_max);
+      // A module that runs its kernels in one of several ways picks one per device, and kernel_accel
+      // only holds together with the way it was picked for. So the way travels with the count, and
+      // only to a device that lists it at that count or more. Anywhere else the device keeps its own
+      // pick, because the count alone could ask for more memory than its buffers hold.
+
+      if (module_ctx->module_tune_variants != MODULE_DEFAULT)
+      {
+        if (backend_tune_variant_fits (hashcat_ctx, device_param_dst, device_param_src->kernel_param.module_tune, device_param_src->kernel_accel) == false) continue;
+
+        device_param_dst->kernel_param.module_tune = device_param_src->kernel_param.module_tune;
+
+        device_param_dst->kernel_loop_phases = device_param_src->kernel_loop_phases;
+        device_param_dst->kernel_loop_lanes  = device_param_src->kernel_loop_lanes;
+      }
+
+      // The group size is aligned first, because the accel ceiling below depends on it.
+
+      const u32 kernel_threads_aligned = MIN (device_param_src->kernel_threads, device_param_dst->kernel_threads_max);
+
+      // kernel_accel_max is not a ceiling on its own. The memory sizing above arrived at it together
+      // with kernel_threads_max, and what it sized the buffers for is the product: a launch holds
+      // device_processors * kernel_threads_max * kernel_accel_max work items. Autotune then settles
+      // on its own group size, and the accel that fits those same buffers moves inversely with it.
+      //
+      // Clamping against the bare kernel_accel_max therefore cut any device whose autotune chose
+      // fewer threads than the sizing had assumed. Two identical RTX 4090s came out of MD4 running
+      // Accel:2968 Thr:64 and Accel:212 Thr:64, a factor of 14 apart in batch size, which is the
+      // same factor by which 64 threads is below the 896 the sizing used. The leader was right: at
+      // 64 threads its buffers really do hold 2968. The follower was clamped to a number that only
+      // ever applied at 896.
+      //
+      // Two shapes keep accel out of that product, and for them the ceiling is kernel_accel_max as
+      // it stands: a mode with OPTS_TYPE_THREAD_MULTI_DISABLE is sized with one thread rather than
+      // kernel_threads_max, and a bridged device is sized against its own unit width instead.
+
+      u32 kernel_accel_ceiling = device_param_dst->kernel_accel_max;
+
+      const bool threads_size_the_buffers = ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) == 0) && (bridge_active (hashcat_ctx, device_param_dst->bridge_link_device) == false);
+
+      if ((threads_size_the_buffers == true) && (kernel_threads_aligned > 0) && (device_param_dst->kernel_threads_max > 0))
+      {
+        const u64 workitems_sized = (u64) device_param_dst->kernel_accel_max * (u64) device_param_dst->kernel_threads_max;
+
+        kernel_accel_ceiling = (u32) (workitems_sized / kernel_threads_aligned);
+      }
+
+      device_param_dst->kernel_accel   = MIN (device_param_src->kernel_accel, kernel_accel_ceiling);
       device_param_dst->kernel_loops   = device_param_src->kernel_loops;
-      device_param_dst->kernel_threads = MIN (device_param_src->kernel_threads, device_param_dst->kernel_threads_max);
+      device_param_dst->kernel_threads = kernel_threads_aligned;
+
+      device_param_dst->sweep_group_tuned = device_param_src->sweep_group_tuned;
+      device_param_dst->sweep_group_cnt   = device_param_src->sweep_group_cnt;
 
       const u32 hardware_power = bridge_active (hashcat_ctx, device_param_dst->bridge_link_device) ? bridge_workitem_multiple (hashcat_ctx, device_param_dst->bridge_link_device)
                                : ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE)     ? 1 : device_param_dst->device_processors)
@@ -12401,7 +13166,7 @@ void backend_ctx_devices_update_power (hashcat_ctx_t *hashcat_ctx)
 
         event_log_advice (hashcat_ctx, "The wordlist or mask that you are using is too small.");
         event_log_advice (hashcat_ctx, "This means that hashcat cannot use the full parallel power of your device(s).");
-        event_log_advice (hashcat_ctx, "Hashcat is expecting at least %" PRIu64 " base words but only got %.1f%% of that.", backend_ctx->kernel_power_all, (100.f * status_ctx->words_base) / backend_ctx->kernel_power_all);
+        event_log_advice (hashcat_ctx, "Hashcat is expecting at least %" PRIu64 " base words but only got %.1f%% of that.", backend_ctx->kernel_power_all, (100.f * (float) status_ctx->words_base) / backend_ctx->kernel_power_all);
         event_log_advice (hashcat_ctx, "Unless you supply more work, your cracking speed will drop.");
         event_log_advice (hashcat_ctx, "For tips on supplying more work, see: https://hashcat.net/faq/morework");
         event_log_advice (hashcat_ctx, NULL);
@@ -12513,6 +13278,28 @@ static int get_hip_kernel_local_mem_size (hashcat_ctx_t *hashcat_ctx, hipFunctio
   *result = (u64) shared_size_bytes;
 
   return 0;
+}
+
+// The work groups of the given size that all SMs hold at once, one wave of a launch, from CUDA's
+// occupancy calculator, with the dynamic shared memory the launch passes. 0 on other backends.
+// HIP has a calculator as well, but on a Radeon Pro W7800 it gave a wave of 175 work groups where
+// the launch times step at 350, also with the physical compute unit count, so HIP is left out.
+
+static u32 backend_kernel_wave (hashcat_ctx_t *hashcat_ctx, const hashconfig_t *hashconfig, const hc_device_param_t *device_param, const hc_dev_kern_t slot, const u32 threads)
+{
+  if (device_param->is_cuda == false) return 0;
+
+  const size_t dynamic_shared_mem = ((hashconfig->opts_type & OPTS_TYPE_DYNAMIC_SHARED) != 0) ? device_param->kernel_dynamic_local_mem_size[slot] : 0;
+
+  int groups = 0;
+
+  if (hc_cuOccupancyMaxActiveBlocksPerMultiprocessor (hashcat_ctx, &groups, device_param->cuda_function[slot], (int) threads, dynamic_shared_mem) == -1) return 0;
+
+  if (groups <= 0) return 0;
+
+  const u32 wave = (u32) groups * device_param->device_processors;
+
+  return wave;
 }
 
 #if defined (__APPLE__)
@@ -12726,6 +13513,8 @@ static bool kernel_build_claim (hashcat_ctx_t *hashcat_ctx, const char *cached_f
 
     if (cached_file_copy == NULL)
     {
+      // same as a full table, the build goes ahead without sharing.
+
       hc_thread_mutex_unlock (backend_ctx->mux_kernel_build);
 
       return true;
@@ -12790,7 +13579,12 @@ static int nvrtc_load_headers (hashcat_ctx_t *hashcat_ctx, const char *kernel_di
 {
   char **files = scan_directory (kernel_dir);
 
-  if (files == NULL) return 0;
+  if (files == NULL)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", kernel_dir, strerror (errno));
+
+    return -1;
+  }
 
   int num_files = 0;
 
@@ -12846,6 +13640,42 @@ static void nvrtc_free_headers (char **headers, char **names, const int num_head
 
 #endif
 
+// The separate clCompileProgram and clLinkProgram flow fails on Apple Silicon GPUs, so they build in
+// one step instead. The device name is the only thing that identifies such a device, and it does not
+// always begin with the GPU's name: clvk on a virtio-gpu device reports the GPU as
+// "Virtio-GPU Venus (Apple M3 Pro)" (#4959).
+
+static bool is_apple_silicon_device_name (const char *device_name)
+{
+  if (strncmp (device_name, "Apple M", 7) == 0) return true;
+
+  if (strstr (device_name, "(Apple M") != NULL) return true;
+
+  return false;
+}
+
+// NVRTC builds a main kernel as a cubin for the device's sm, rather than as PTX for the driver to
+// compile, where the module asks for it with -D HC_NVRTC_NATIVE_CUBIN and NVRTC can build one, see
+// scrypt_module_jit_build_options (). The register limit is applied when the driver compiles PTX,
+// which a cubin skips, so a mode with one stays on PTX. The cache key and the build both ask here.
+
+static bool nvrtc_native_cubin (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const char *build_options_buf)
+{
+  const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
+
+  if (device_param->is_cuda == false) return false;
+
+  if (strstr (build_options_buf, "-D HC_NVRTC_NATIVE_CUBIN") == NULL) return false;
+
+  if ((hashconfig->opti_type & OPTI_TYPE_REGISTER_LIMIT) != 0) return false;
+
+  const int cuda_arch = (device_param->sm_major * 10) + device_param->sm_minor;
+
+  const bool supported = hc_nvrtc_supports_cubin (hashcat_ctx, cuda_arch);
+
+  return supported;
+}
+
 // Build one program, or load the build a previous run left in the cache. Which of the four runtimes
 // is compiling is the only thing that changes: the cache lookup, the source read and the binary
 // write are the same work whichever it is.
@@ -12853,14 +13683,14 @@ static void nvrtc_free_headers (char **headers, char **names, const int num_head
 // The program the result lands in is named by its slot rather than by four out pointers, so a caller
 // names the program to build and no more.
 
-static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const char *kernel_name, char *source_file, char *cached_file, const char *build_options_buf, const bool cache_disable, const hc_dev_program_t program, size_t *kernel_lengths, char **kernel_sources)
+static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const char *kernel_name, char *source_file, char *cached_file, const char *build_options_buf, const bool cache_disable, const bool cache_refused, const hc_dev_program_t program, size_t *kernel_lengths, char **kernel_sources)
 {
   const backend_ctx_t   *backend_ctx   = hashcat_ctx->backend_ctx;
   const hashconfig_t    *hashconfig    = hashcat_ctx->hashconfig;
   const user_options_t  *user_options  = hashcat_ctx->user_options;
   const folder_config_t *folder_config = hashcat_ctx->folder_config;
 
-  const bool cached = kernel_is_cached (cached_file, cache_disable);
+  const bool cached = (cache_refused == true) ? false : kernel_is_cached (cached_file, cache_disable);
 
   /**
    * kernel compile or load
@@ -12884,6 +13714,8 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
     if (device_param->is_cuda == true)
     {
+      const bool native_cubin = nvrtc_native_cubin (hashcat_ctx, device_param, build_options_buf);
+
       nvrtcProgram nvrtc_program;
 
       // DEBUG builds hand nvrtc the real .cl source filename instead of the generic per-category
@@ -12911,6 +13743,8 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
       const int nvrtc_num_headers = nvrtc_load_headers (hashcat_ctx, nvrtc_kernel_dir, &nvrtc_headers, &nvrtc_header_names);
 
       hcfree (nvrtc_kernel_dir);
+
+      if (nvrtc_num_headers == -1) return false;
 
       const int rc_nvrtcCreateProgram = hc_nvrtcCreateProgram (hashcat_ctx, &nvrtc_program, kernel_sources[0], nvrtc_program_name, nvrtc_num_headers, (const char * const *) nvrtc_headers, (const char * const *) nvrtc_header_names);
 
@@ -12941,7 +13775,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
       //nvrtc_options[nvrtc_options_idx++] = hcstrdup ("--restrict");
       nvrtc_options[nvrtc_options_idx++] = hcstrdup ("--gpu-architecture");
 
-      hc_asprintf (&nvrtc_options[nvrtc_options_idx++], "compute_%d", (device_param->sm_major * 10) + device_param->sm_minor);
+      hc_asprintf (&nvrtc_options[nvrtc_options_idx++], "%s_%d", (native_cubin == true) ? "sm" : "compute", (device_param->sm_major * 10) + device_param->sm_minor);
 
       if (backend_ctx->nvrtc_driver_version >= 12010)
       {
@@ -13021,11 +13855,15 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
       size_t binary_size = 0;
 
-      if (hc_nvrtcGetPTXSize (hashcat_ctx, nvrtc_program, &binary_size) == -1) return false;
+      const int rc_binary_size = (native_cubin == true) ? hc_nvrtcGetCUBINSize (hashcat_ctx, nvrtc_program, &binary_size) : hc_nvrtcGetPTXSize (hashcat_ctx, nvrtc_program, &binary_size);
+
+      if (rc_binary_size == -1) return false;
 
       char *binary = (char *) hcmalloc (binary_size);
 
-      if (hc_nvrtcGetPTX (hashcat_ctx, nvrtc_program, binary) == -1) return false;
+      const int rc_binary = (native_cubin == true) ? hc_nvrtcGetCUBIN (hashcat_ctx, nvrtc_program, binary) : hc_nvrtcGetPTX (hashcat_ctx, nvrtc_program, binary);
+
+      if (rc_binary == -1) return false;
 
       if (hc_nvrtcDestroyProgram (hashcat_ctx, &nvrtc_program) == -1) return false;
 
@@ -13101,44 +13939,47 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         jit_cnt++;
       }
 
-      CUlinkState state;
+      CUlinkState state = NULL;
 
-      if (hc_cuLinkCreate (hashcat_ctx, jit_cnt, jit_opts, jit_vals, &state) == -1)
+      void *cubin = binary;
+
+      size_t cubin_size = binary_size;
+
+      if (native_cubin == false)
       {
-        event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
-        event_log_error (hashcat_ctx, "%s", jit_error_log);
-        event_log_error (hashcat_ctx, NULL);
+        if (hc_cuLinkCreate (hashcat_ctx, jit_cnt, jit_opts, jit_vals, &state) == -1)
+        {
+          event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
+          event_log_error (hashcat_ctx, "%s", jit_error_log);
+          event_log_error (hashcat_ctx, NULL);
 
-        return false;
+          return false;
+        }
+
+        if (hc_cuLinkAddData (hashcat_ctx, state, CU_JIT_INPUT_PTX, binary, binary_size, kernel_name, 0, NULL, NULL) == -1)
+        {
+          event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
+          event_log_error (hashcat_ctx, "%s", jit_error_log);
+          event_log_error (hashcat_ctx, NULL);
+
+          return false;
+        }
+
+        if (hc_cuLinkComplete (hashcat_ctx, state, &cubin, &cubin_size) == -1)
+        {
+          event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
+          event_log_error (hashcat_ctx, "%s", jit_error_log);
+          event_log_error (hashcat_ctx, NULL);
+
+          return false;
+        }
+
+        #if defined (DEBUG)
+        event_log_info (hashcat_ctx, "* Device #%u: Kernel %s link successful. Info Log:", device_param->device_id + 1, source_file);
+        event_log_info (hashcat_ctx, "%s", jit_info_log);
+        event_log_info (hashcat_ctx, NULL);
+        #endif
       }
-
-      if (hc_cuLinkAddData (hashcat_ctx, state, CU_JIT_INPUT_PTX, binary, binary_size, kernel_name, 0, NULL, NULL) == -1)
-      {
-        event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
-        event_log_error (hashcat_ctx, "%s", jit_error_log);
-        event_log_error (hashcat_ctx, NULL);
-
-        return false;
-      }
-
-      void *cubin = NULL;
-
-      size_t cubin_size = 0;
-
-      if (hc_cuLinkComplete (hashcat_ctx, state, &cubin, &cubin_size) == -1)
-      {
-        event_log_error (hashcat_ctx, "* Device #%u: Kernel %s link failed. Error Log:", device_param->device_id + 1, source_file);
-        event_log_error (hashcat_ctx, "%s", jit_error_log);
-        event_log_error (hashcat_ctx, NULL);
-
-        return false;
-      }
-
-      #if defined (DEBUG)
-      event_log_info (hashcat_ctx, "* Device #%u: Kernel %s link successful. Info Log:", device_param->device_id + 1, source_file);
-      event_log_info (hashcat_ctx, "%s", jit_info_log);
-      event_log_info (hashcat_ctx, NULL);
-      #endif
 
       if (hc_cuModuleLoadDataEx (hashcat_ctx, &device_param->cuda_module[program], cubin, mod_cnt, mod_opts, mod_vals) == -1)
       {
@@ -13160,7 +14001,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         if (write_kernel_binary (hashcat_ctx, cached_file, cubin, cubin_size) == false) return false;
       }
 
-      if (hc_cuLinkDestroy (hashcat_ctx, state) == -1) return false;
+      if ((state != NULL) && (hc_cuLinkDestroy (hashcat_ctx, state) == -1)) return false;
 
       hcfree (jit_info_log);
       hcfree (jit_error_log);
@@ -13369,9 +14210,27 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
     {
       mtl_library metal_lib = NULL;
 
-      if (hc_mtlCreateLibraryWithSource (hashcat_ctx, device_param, device_param->metal_device, kernel_sources[0], build_options_buf, folder_config->cpath_real, &metal_lib) == -1) return false;
+      // A program is built at the size level when its module asks for it with -D METAL_OPT_SIZE,
+      // for kernels that run faster there. The source and the options stay with the program for
+      // the kernels the default level cannot build, see hc_mtlCreateKernel.
+
+      const bool opt_size = (build_options_buf != NULL) && (strstr (build_options_buf, "-D METAL_OPT_SIZE") != NULL);
+
+      if (hc_mtlCreateLibraryWithSource (hashcat_ctx, device_param, device_param->metal_device, kernel_sources[0], build_options_buf, folder_config->cpath_real, &metal_lib, opt_size) == -1) return false;
 
       device_param->metal_library[program] = metal_lib;
+
+      device_param->metal_program_opt_size[program] = opt_size;
+
+      hc_mtlReleaseLibrary (hashcat_ctx, &device_param->metal_library_size[program]);
+
+      hcfree (device_param->metal_program_source[program]);
+      hcfree (device_param->metal_program_options[program]);
+      hcfree (device_param->metal_program_size_kernels[program]);
+
+      device_param->metal_program_source[program]       = hcstrdup (kernel_sources[0]);
+      device_param->metal_program_options[program]      = (build_options_buf != NULL) ? hcstrdup (build_options_buf) : NULL;
+      device_param->metal_program_size_kernels[program] = hc_mtlOptSizeKernels (cached_file, cache_disable);
 
       if (hc_mtlArchiveOpen (hashcat_ctx, device_param, program, cached_file, cache_disable) == -1) return false;
 
@@ -13390,9 +14249,9 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
       cl_program p1 = NULL;
 
-      // workaround opencl issue with Apple Silicon
+      // Apple's OpenCL drivers abort in a split compile and link, so its devices build in one step
 
-      if (strncmp (device_param->device_name, "Apple M", 7) == 0)
+      if ((is_apple_silicon_device_name (device_param->device_name) == true) || (device_param->opencl_platform_vendor_id == VENDOR_ID_APPLE))
       {
         if (hc_clCreateProgramWithSource (hashcat_ctx, device_param->opencl_context, 1, (const char **) kernel_sources, NULL, &device_param->opencl_program[program]) == -1) return false;
 
@@ -13419,7 +14278,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
         int rc_clGetProgramBuildInfo;
 
-        if (strncmp (device_param->device_name, "Apple M", 7) == 0)
+        if ((is_apple_silicon_device_name (device_param->device_name) == true) || (device_param->opencl_platform_vendor_id == VENDOR_ID_APPLE))
         {
           rc_clGetProgramBuildInfo = hc_clGetProgramBuildInfo (hashcat_ctx, device_param->opencl_program[program], device_param->opencl_device, CL_PROGRAM_BUILD_LOG, build_log_size, build_log, NULL);
         }
@@ -13451,9 +14310,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         return false;
       }
 
-      // workaround opencl issue with Apple Silicon
-
-      if (strncmp (device_param->device_name, "Apple M", 7) != 0)
+      if ((is_apple_silicon_device_name (device_param->device_name) == false) && (device_param->opencl_platform_vendor_id != VENDOR_ID_APPLE))
       {
         cl_program t2[1];
 
@@ -13542,6 +14399,9 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         event_log_error (hashcat_ctx, "%s", mod_error_log);
         event_log_error (hashcat_ctx, NULL);
 
+        hcfree (mod_info_log);
+        hcfree (mod_error_log);
+
         return false;
       }
 
@@ -13591,6 +14451,9 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         event_log_error (hashcat_ctx, "%s", mod_error_log);
         event_log_error (hashcat_ctx, NULL);
 
+        hcfree (mod_info_log);
+        hcfree (mod_error_log);
+
         return false;
       }
 
@@ -13628,7 +14491,28 @@ static bool load_kernel_build (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *de
 
   char **kernel_sources = &kernel_sources_buf;
 
-  const bool rc = load_kernel_program (hashcat_ctx, device_param, kernel_name, source_file, cached_file, build_options_buf, cache_disable, program, kernel_lengths, kernel_sources);
+  // A cache key can match a binary the runtime no longer accepts, when an update changed the compiler
+  // but nothing the key is made of. Giving up there would fail the device on every start until the
+  // cache is deleted by hand, so the program is built from the source and the build overwrites the
+  // file. Metal is left out: its cache holds pipelines, and its build already starts from the source.
+
+  const bool from_cache = (device_param->is_metal == false) && (kernel_is_cached (cached_file, cache_disable) == true);
+
+  bool rc = load_kernel_program (hashcat_ctx, device_param, kernel_name, source_file, cached_file, build_options_buf, cache_disable, false, program, kernel_lengths, kernel_sources);
+
+  if ((rc == false) && (from_cache == true))
+  {
+    event_log_warning (hashcat_ctx, "* Device #%u: The runtime refused the cached kernel %s. Building it again.", device_param->device_id + 1, cached_file);
+    event_log_warning (hashcat_ctx, NULL);
+
+    if (device_param->is_opencl == true) hc_clReleaseProgramPtr (hashcat_ctx, &device_param->opencl_program[program]);
+
+    hcfree (kernel_sources[0]);
+
+    kernel_sources[0] = NULL;
+
+    rc = load_kernel_program (hashcat_ctx, device_param, kernel_name, source_file, cached_file, build_options_buf, cache_disable, true, program, kernel_lengths, kernel_sources);
+  }
 
   hcfree (kernel_sources[0]);
 
@@ -13859,6 +14743,32 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
       SETUP_KERNEL (HC_DEV_KERN_4, HC_DEV_PROGRAM_MAIN, kernel_name);
     }
 
+    // the run kernels beside the single-hash ones, which run_kernel_slot () picks per mask
+
+    if (run_kernels_wanted (hashcat_ctx) == true)
+    {
+      if (hashconfig->kern_bits & KERN_BIT_04)
+      {
+        snprintf (kernel_name, sizeof (kernel_name), "m%05u_r%02d", kern_type, 4);
+
+        SETUP_KERNEL (HC_DEV_KERN_1R, HC_DEV_PROGRAM_MAIN, kernel_name);
+      }
+
+      if (hashconfig->kern_bits & KERN_BIT_08)
+      {
+        snprintf (kernel_name, sizeof (kernel_name), "m%05u_r%02d", kern_type, 8);
+
+        SETUP_KERNEL (HC_DEV_KERN_2R, HC_DEV_PROGRAM_MAIN, kernel_name);
+      }
+
+      if (hashconfig->kern_bits & KERN_BIT_16)
+      {
+        snprintf (kernel_name, sizeof (kernel_name), "m%05u_r%02d", kern_type, 16);
+
+        SETUP_KERNEL (HC_DEV_KERN_3R, HC_DEV_PROGRAM_MAIN, kernel_name);
+      }
+    }
+
     if (hashconfig->kern_bits & KERN_BIT_TM)
     {
       snprintf (kernel_name, sizeof (kernel_name), "m%05u_tm", kern_type);
@@ -13947,6 +14857,33 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
       snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop2", kern_type);
 
       SETUP_KERNEL (HC_DEV_KERN_LOOP2, HC_DEV_PROGRAM_MAIN, kernel_name);
+    }
+
+    // init3
+
+    if (hashconfig->kern_bits & KERN_BIT_INIT3)
+    {
+      snprintf (kernel_name, sizeof (kernel_name), "m%05u_init3", kern_type);
+
+      SETUP_KERNEL (HC_DEV_KERN_INIT3, HC_DEV_PROGRAM_MAIN, kernel_name);
+    }
+
+    // loop3 prepare
+
+    if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
+    {
+      snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop3_prepare", kern_type);
+
+      SETUP_KERNEL (HC_DEV_KERN_LOOP3P, HC_DEV_PROGRAM_MAIN, kernel_name);
+    }
+
+    // loop3
+
+    if (hashconfig->kern_bits & KERN_BIT_LOOP3)
+    {
+      snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop3", kern_type);
+
+      SETUP_KERNEL (HC_DEV_KERN_LOOP3, HC_DEV_PROGRAM_MAIN, kernel_name);
     }
 
     // the auxiliary kernels this mode names, m<type>_aux1 upwards
@@ -14499,6 +15436,39 @@ static u64 memory_used_settled (hashcat_ctx_t *hashcat_ctx, const hc_device_para
   return used;
 }
 
+// kernel_accel_max bounds the work items of a launch rather than -n on its own, the same way it does
+// in the alias pass further down and in autotune3 (). The buffers hold
+// device_processors * kernel_threads_max * kernel_accel_max of them, so the accel that fits them
+// moves inversely with the group size, and autotune raises its own accel ceiling by that ratio
+// whenever it settles below kernel_threads_max. A -T below kernel_threads_max is a user asking for
+// the same trade.
+//
+// Without -T the group size autotune starts from is kernel_threads_max, so the flat ceiling comes
+// back. A mode with OPTS_TYPE_THREAD_MULTI_DISABLE is sized with one thread rather than with
+// kernel_threads_max, which keeps its accel out of the product.
+
+static u32 accel_product_ceiling (const hashconfig_t *hashconfig, const user_options_t *user_options, const hc_device_param_t *device_param, const u32 flat)
+{
+  if (user_options->kernel_threads_chgd == false) return flat;
+
+  if ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) != 0) return flat;
+
+  if (device_param->kernel_threads_max == 0) return flat;
+
+  const u32 threads = user_options->kernel_threads;
+
+  if (threads == 0) return flat;
+  if (threads >= device_param->kernel_threads_max) return flat;
+
+  const u64 workitems = (u64) device_param->kernel_accel_max * (u64) device_param->kernel_threads_max;
+
+  const u64 ceiling = MIN (workitems / threads, (u64) KERNEL_ACCEL_MAX_CANDIDATES);
+
+  const u32 widened = (u32) MAX ((u64) flat, ceiling);
+
+  return widened;
+}
+
 int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 {
   const bitmap_ctx_t         *bitmap_ctx          = hashcat_ctx->bitmap_ctx;
@@ -14564,6 +15534,13 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->device_available_mem_source = device_param->device_available_mem_source_init;
 
     device_param->memory_hit_shared = false;
+  }
+
+  // the comb table of the secp256k1 raw-key modes is identical for every device, build it once
+
+  if (hashconfig->opts_type & OPTS_TYPE_SECP256K1_GTABLE)
+  {
+    backend_ctx->secp256k1_gtable_host = secp256k1_comb_table_build ();
   }
 
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
@@ -14671,6 +15648,33 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       }
     }
 
+    // What the fixed buffers will come to, for a module that sizes its launch in the tuning-db block
+    // below. See the comment on size_fixed_pre in include/types.h for why this is summed twice and
+    // where the two can differ.
+
+    {
+      const u32 aligned_rules_pre = MAX (MAX (straight_ctx->kernel_rules_cnt, hashconfig->kernel_loops_min), KERNEL_RULES);
+
+      const bool css_in_use_pre = (user_options_extra->attack_kern != ATTACK_KERN_STRAIGHT) ? true : false;
+
+      const u32 markov_css_cnt_pre = (mask_ctx->enabled == true) ? mask_ctx->sp_pw_max_used * CHARSIZ : 0;
+
+      device_param->size_fixed_pre
+        = (bitmap_ctx->bitmap_size * 8)
+        + ((u64) hashes->digests_cnt * sizeof (plain_t))
+        + ((u64) hashes->digests_cnt * (u64) hashconfig->dgst_size)
+        + ((u64) hashes->digests_cnt * sizeof (u32))
+        + ((u64) hashes->salts_cnt   * sizeof (salt_t))
+        + ((u64) hashes->digests_cnt * hashconfig->esalt_size)
+        + sizeof (u32)
+        + ((u64) aligned_rules_pre * sizeof (kernel_rule_t))
+        + ((u64) KERNEL_RULES      * sizeof (kernel_rule_t))
+        + ((css_in_use_pre == true) ? SP_PW_MAX * sizeof (cs_t) : 4)
+        + (((css_in_use_pre == true) && (markov_css_cnt_pre > 0)) ? markov_css_cnt_pre * sizeof (cs_t) : 4)
+        + (32 * sizeof (bs_word_t))
+        + sizeof (kernel_param_t);
+    }
+
     /**
      * tuning db
      */
@@ -14760,6 +15764,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         tuning_db_entry_t *tuningdb_entry = tuning_db_search (hashcat_ctx, device_param->device_name, device_param->device_id, device_param->opencl_device_type, tuningdb_vendor_id, user_options_extra->attack_kern, hashconfig->hash_mode);
 
         if (tuningdb_entry != NULL) _kernel_accel = tuningdb_entry->kernel_accel;
+
+        // 'N' is stored as -1, which the hook would take as an accel of 4294967295
+
+        if (_kernel_accel == (u32) -1) _kernel_accel = device_param->device_processors;
       }
 
       // The module builds the block on the heap for this device and hands it over, so it is parsed in
@@ -14787,7 +15795,18 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
         hc_asprintf (&search_name, "MODULE_%02d_%s", device_param->device_id, next);
 
-        tuning_db_process_line (hashcat_ctx, search_name, line_num);
+        if (tuning_db_reserve (hashcat_ctx) == false)
+        {
+          event_log_error (hashcat_ctx, "module_extra_tuningdb_block: Cannot allocate memory for line %d.", line_num);
+
+          hcfree (search_name);
+
+          hcfree (lines_buf);
+
+          return -1;
+        }
+
+        tuning_db_process_line (hashcat_ctx, search_name, "module_extra_tuningdb_block", line_num);
 
         hcfree (search_name);
 
@@ -14999,16 +16018,34 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       // every mode, where a value applies to the modes that allow it and the speed line shows what
       // each one ran with. The tighter ceiling of a non-bridge mode still holds there, because a
       // bridge counts candidates where every other mode multiplies a multiprocessor load, and the
-      // bridge block further down clamps it into what the device has allocated for.
+      // bridge block further down clamps it into what the device has allocated for. A mode that counts
+      // candidates in kernel_accel, as the scrypt modes do, raises its own ceiling above that one.
 
-      if ((hashconfig->bridge_type == 0) && (_kernel_accel > KERNEL_ACCEL_MAX))
+      // The ceiling rises with a -T below kernel_threads_max, because what the buffers hold is the
+      // product of the two. accel_product_ceiling () above says why.
+
+      const u32 kernel_accel_flat = MAX (KERNEL_ACCEL_MAX, hashconfig->kernel_accel_max);
+
+      const u32 kernel_accel_ceiling = accel_product_ceiling (hashconfig, user_options, device_param, kernel_accel_flat);
+
+      if ((hashconfig->bridge_type == 0) && (_kernel_accel > kernel_accel_ceiling))
       {
-        event_log_error (hashcat_ctx, "Invalid --kernel-accel value specified - must be <= %d for this hash-mode.", KERNEL_ACCEL_MAX);
+        event_log_error (hashcat_ctx, "Invalid --kernel-accel value specified - must be <= %u for this hash-mode.", kernel_accel_ceiling);
 
         return -1;
       }
 
-      if ((_kernel_accel >= device_param->kernel_accel_min) && (_kernel_accel <= device_param->kernel_accel_max))
+      // Pinned against the same ceiling rather than against kernel_accel_max. The two were the same
+      // number before the ceiling could rise, and holding the pin at kernel_accel_max would have let
+      // a -n that passed the check above fall through here and be discarded without a word.
+      //
+      // Pinning it is also what sizes the buffers for it: every device buffer is sized from
+      // kernel_accel_max further down, and the memory pass reduces it again where the card is too
+      // small for what was asked.
+
+      const u32 kernel_accel_pin_max = MAX (device_param->kernel_accel_max, kernel_accel_ceiling);
+
+      if ((_kernel_accel >= device_param->kernel_accel_min) && (_kernel_accel <= kernel_accel_pin_max))
       {
         device_param->kernel_accel_min = _kernel_accel;
         device_param->kernel_accel_max = _kernel_accel;
@@ -15414,6 +16451,29 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->size_st_salts   = size_st_salts;
     device_param->size_st_esalts  = size_st_esalts;
 
+    // A module that fits its own buffer to the device memory has to know what is already spoken for,
+    // or both sizings claim the same memory and the fixed total below goes past the card. size_sweep
+    // is left out rather than moved up, because it is a few bytes per salt and it is sized where the
+    // hashlist buffers are.
+
+    device_param->size_fixed
+      = (bitmap_ctx->bitmap_size * 8)
+      + size_plains
+      + size_digests
+      + size_shown
+      + size_salts
+      + size_results
+      + size_st_digests
+      + size_st_salts
+      + size_st_esalts
+      + size_esalts
+      + size_markov_css
+      + size_root_css
+      + size_rules
+      + size_rules_c
+      + size_tm
+      + size_kernel_params;
+
     // extra buffer
 
     u64 size_extra_buffer1 = 4096;
@@ -15705,9 +16765,9 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     // we don't have sm_* on vendors not NV but it doesn't matter
 
     #if defined (DEBUG)
-    build_options_len += snprintf (build_options_buf + build_options_len, build_options_sz - build_options_len, "-D LOCAL_MEM_TYPE=%d -D VENDOR_ID=%u -D DEVICE_VENDOR_ID=%u -D CUDA_ARCH=%u -D HAS_ADD=%u -D HAS_ADDC=%u -D HAS_SUB=%u -D HAS_SUBC=%u -D HAS_VADD=%u -D HAS_VADDC=%u -D HAS_VADD_CO=%u -D HAS_VADDC_CO=%u -D HAS_VSUB=%u -D HAS_VSUBB=%u -D HAS_VSUB_CO=%u -D HAS_VSUBB_CO=%u -D HAS_VPERM=%u -D HAS_VADD3=%u -D HAS_VBFE=%u -D HAS_BFE=%u -D HAS_LOP3=%u -D HAS_MOV64=%u -D HAS_PRMT=%u -D HAS_SHFW=%u -D VECT_SIZE=%d -D DEVICE_TYPE=%u -D DGST_R0=%u -D DGST_R1=%u -D DGST_R2=%u -D DGST_R3=%u -D DGST_ELEM=%u -D KERN_TYPE=%u -D ATTACK_EXEC=%u -D ATTACK_KERN=%u -D ATTACK_MODE=%u -D COMBS_MIDDLE=%u ", device_param->device_local_mem_type, device_param->opencl_platform_vendor_id, device_param->opencl_device_vendor_id, (device_param->sm_major * 100) + (device_param->sm_minor * 10), device_param->has_add, device_param->has_addc, device_param->has_sub, device_param->has_subc, device_param->has_vadd, device_param->has_vaddc, device_param->has_vadd_co, device_param->has_vaddc_co, device_param->has_vsub, device_param->has_vsubb, device_param->has_vsub_co, device_param->has_vsubb_co, device_param->has_vperm, device_param->has_vadd3, device_param->has_vbfe, device_param->has_bfe, device_param->has_lop3, device_param->has_mov64, device_param->has_prmt, device_param->has_shfw, device_param->vector_width, (u32) device_param->opencl_device_type, hashconfig->dgst_pos0, hashconfig->dgst_pos1, hashconfig->dgst_pos2, hashconfig->dgst_pos3, hashconfig->dgst_size / 4, kern_type, hashconfig->attack_exec, user_options_extra->attack_kern, user_options->attack_mode, (hashcat_ctx->mask_ctx->needs_middle == true) ? 1 : 0);
+    build_options_len += snprintf (build_options_buf + build_options_len, build_options_sz - build_options_len, "-D LOCAL_MEM_TYPE=%d -D VENDOR_ID=%u -D DEVICE_VENDOR_ID=%u -D CUDA_ARCH=%u -D HAS_ADD=%u -D HAS_ADDC=%u -D HAS_SUB=%u -D HAS_SUBC=%u -D HAS_VADD=%u -D HAS_VADDC=%u -D HAS_VADD_CO=%u -D HAS_VADDC_CO=%u -D HAS_VSUB=%u -D HAS_VSUBB=%u -D HAS_VSUB_CO=%u -D HAS_VSUBB_CO=%u -D HAS_VPERM=%u -D HAS_VADD3=%u -D HAS_VBFE=%u -D HAS_BFE=%u -D HAS_LOP3=%u -D HAS_SHFW=%u -D VECT_SIZE=%d -D DEVICE_TYPE=%u -D DGST_R0=%u -D DGST_R1=%u -D DGST_R2=%u -D DGST_R3=%u -D DGST_ELEM=%u -D KERN_TYPE=%u -D ATTACK_EXEC=%u -D ATTACK_KERN=%u -D ATTACK_MODE=%u -D COMBS_MIDDLE=%u ", device_param->device_local_mem_type, device_param->opencl_platform_vendor_id, device_param->opencl_device_vendor_id, (device_param->sm_major * 100) + (device_param->sm_minor * 10), device_param->has_add, device_param->has_addc, device_param->has_sub, device_param->has_subc, device_param->has_vadd, device_param->has_vaddc, device_param->has_vadd_co, device_param->has_vaddc_co, device_param->has_vsub, device_param->has_vsubb, device_param->has_vsub_co, device_param->has_vsubb_co, device_param->has_vperm, device_param->has_vadd3, device_param->has_vbfe, device_param->has_bfe, device_param->has_lop3, device_param->has_shfw, device_param->vector_width, (u32) device_param->opencl_device_type, hashconfig->dgst_pos0, hashconfig->dgst_pos1, hashconfig->dgst_pos2, hashconfig->dgst_pos3, hashconfig->dgst_size / 4, kern_type, hashconfig->attack_exec, user_options_extra->attack_kern, user_options->attack_mode, (hashcat_ctx->mask_ctx->needs_middle == true) ? 1 : 0);
     #else
-    build_options_len += snprintf (build_options_buf + build_options_len, build_options_sz - build_options_len, "-D LOCAL_MEM_TYPE=%d -D VENDOR_ID=%u -D DEVICE_VENDOR_ID=%u -D CUDA_ARCH=%u -D HAS_ADD=%u -D HAS_ADDC=%u -D HAS_SUB=%u -D HAS_SUBC=%u -D HAS_VADD=%u -D HAS_VADDC=%u -D HAS_VADD_CO=%u -D HAS_VADDC_CO=%u -D HAS_VSUB=%u -D HAS_VSUBB=%u -D HAS_VSUB_CO=%u -D HAS_VSUBB_CO=%u -D HAS_VPERM=%u -D HAS_VADD3=%u -D HAS_VBFE=%u -D HAS_BFE=%u -D HAS_LOP3=%u -D HAS_MOV64=%u -D HAS_PRMT=%u -D HAS_SHFW=%u -D VECT_SIZE=%d -D DEVICE_TYPE=%u -D DGST_R0=%u -D DGST_R1=%u -D DGST_R2=%u -D DGST_R3=%u -D DGST_ELEM=%u -D KERN_TYPE=%u -D ATTACK_EXEC=%u -D ATTACK_KERN=%u -D ATTACK_MODE=%u -D COMBS_MIDDLE=%u -w ", device_param->device_local_mem_type, device_param->opencl_platform_vendor_id, device_param->opencl_device_vendor_id, (device_param->sm_major * 100) + (device_param->sm_minor * 10), device_param->has_add, device_param->has_addc, device_param->has_sub, device_param->has_subc, device_param->has_vadd, device_param->has_vaddc, device_param->has_vadd_co, device_param->has_vaddc_co, device_param->has_vsub, device_param->has_vsubb, device_param->has_vsub_co, device_param->has_vsubb_co, device_param->has_vperm, device_param->has_vadd3, device_param->has_vbfe, device_param->has_bfe, device_param->has_lop3, device_param->has_mov64, device_param->has_prmt, device_param->has_shfw, device_param->vector_width, (u32) device_param->opencl_device_type, hashconfig->dgst_pos0, hashconfig->dgst_pos1, hashconfig->dgst_pos2, hashconfig->dgst_pos3, hashconfig->dgst_size / 4, kern_type, hashconfig->attack_exec, user_options_extra->attack_kern, user_options->attack_mode, (hashcat_ctx->mask_ctx->needs_middle == true) ? 1 : 0);
+    build_options_len += snprintf (build_options_buf + build_options_len, build_options_sz - build_options_len, "-D LOCAL_MEM_TYPE=%d -D VENDOR_ID=%u -D DEVICE_VENDOR_ID=%u -D CUDA_ARCH=%u -D HAS_ADD=%u -D HAS_ADDC=%u -D HAS_SUB=%u -D HAS_SUBC=%u -D HAS_VADD=%u -D HAS_VADDC=%u -D HAS_VADD_CO=%u -D HAS_VADDC_CO=%u -D HAS_VSUB=%u -D HAS_VSUBB=%u -D HAS_VSUB_CO=%u -D HAS_VSUBB_CO=%u -D HAS_VPERM=%u -D HAS_VADD3=%u -D HAS_VBFE=%u -D HAS_BFE=%u -D HAS_LOP3=%u -D HAS_SHFW=%u -D VECT_SIZE=%d -D DEVICE_TYPE=%u -D DGST_R0=%u -D DGST_R1=%u -D DGST_R2=%u -D DGST_R3=%u -D DGST_ELEM=%u -D KERN_TYPE=%u -D ATTACK_EXEC=%u -D ATTACK_KERN=%u -D ATTACK_MODE=%u -D COMBS_MIDDLE=%u -w ", device_param->device_local_mem_type, device_param->opencl_platform_vendor_id, device_param->opencl_device_vendor_id, (device_param->sm_major * 100) + (device_param->sm_minor * 10), device_param->has_add, device_param->has_addc, device_param->has_sub, device_param->has_subc, device_param->has_vadd, device_param->has_vaddc, device_param->has_vadd_co, device_param->has_vaddc_co, device_param->has_vsub, device_param->has_vsubb, device_param->has_vsub_co, device_param->has_vsubb_co, device_param->has_vperm, device_param->has_vadd3, device_param->has_vbfe, device_param->has_bfe, device_param->has_lop3, device_param->has_shfw, device_param->vector_width, (u32) device_param->opencl_device_type, hashconfig->dgst_pos0, hashconfig->dgst_pos1, hashconfig->dgst_pos2, hashconfig->dgst_pos3, hashconfig->dgst_size / 4, kern_type, hashconfig->attack_exec, user_options_extra->attack_kern, user_options->attack_mode, (hashcat_ctx->mask_ctx->needs_middle == true) ? 1 : 0);
     #endif
 
     build_options_buf[build_options_len] = 0;
@@ -15823,9 +16883,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
        * kernel shared source filename
        */
 
-      char source_file[HCBUFSIZ_SMALL] = { 0 };
+      char source_file[KERNEL_PATH_SZ] = { 0 };
 
       generate_source_kernel_shared_filename (folder_config->shared_dir, source_file);
+
+      if (kernel_path_fits (hashcat_ctx, source_file) == false) return -1;
 
       if (hc_path_read (source_file) == false)
       {
@@ -15838,9 +16900,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
        * kernel shared cached filename
        */
 
-      char cached_file[HCBUFSIZ_SMALL] = { 0 };
+      char cached_file[KERNEL_PATH_SZ] = { 0 };
 
       generate_cached_kernel_shared_filename (folder_config->cache_dir, device_name_chksum_amp_mp, cached_file, device_param->is_metal);
+
+      if (kernel_path_fits (hashcat_ctx, cached_file) == false) return -1;
 
       device_param->opencl_program[HC_DEV_PROGRAM_SHARED] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_SHARED);
 
@@ -15864,6 +16928,28 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       if (rc == -1) return -1;
 
+    }
+
+    /**
+     * salt sweep
+     */
+
+    // Whether this device tests many salts of the list in one launch. It is settled before the build
+    // options are asked for, and module_jit_build_options () reads it from here, so the kernel a module
+    // builds and the loop that launches it follow the same answer.
+
+    device_param->salt_sweep = salt_sweep_wanted (hashcat_ctx, device_param);
+
+    // A device that runs the sweep gets the list of its live salts, one position per salt. With
+    // the sweep off the buffer stays a dummy.
+
+    u64 size_sweep = 4096;
+
+    if (device_param->salt_sweep == true)
+    {
+      size_sweep = MAX (size_sweep, (u64) hashes->salts_cnt * sizeof (u32));
+
+      device_param->sweep_buf_host = (u32 *) hcmalloc (size_sweep);
     }
 
     /**
@@ -16016,9 +17102,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       // The source is named before the key is built, because the key has to carry a digest of it.
 
-      char source_file[HCBUFSIZ_SMALL] = { 0 };
+      char source_file[KERNEL_PATH_SZ] = { 0 };
 
       generate_source_kernel_filename (user_options->slow_candidates, hashconfig->attack_exec, user_options_extra->attack_kern, kern_type, hashconfig->opti_type, folder_config->shared_dir, source_file);
+
+      if (kernel_path_fits (hashcat_ctx, source_file) == false) return -1;
 
       if (hc_path_read (source_file) == false)
       {
@@ -16034,8 +17122,13 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       // truncated the remaining text, so 2 recipes differing only in that text shared a
       // cached kernel. The paw64 () call also read past the buffer because it used the full
       // length reported by snprintf ().
+      //
+      // A module that asks for a cubin still gets PTX where NVRTC cannot build one for the device. The
+      // seed keeps the two builds apart, so a change of NVRTC never loads one in place of the other.
 
-      const u64 options_chksum = paw64 (build_options_module_buf, (size_t) build_options_module_len, 0);
+      const bool native_cubin = nvrtc_native_cubin (hashcat_ctx, device_param, build_options_module_buf);
+
+      const u64 options_chksum = paw64 (build_options_module_buf, (size_t) build_options_module_len, (native_cubin == true) ? 1 : 0);
 
       const size_t dnclen = snprintf (device_name_chksum, HCBUFSIZ_TINY, "%d-%016" PRIx64 "-%016" PRIx64 "-%d-%d-%s-%u-%u-%s-%d-%d-%d-%d-%u-%s-%s-%s-%d-%u-%u-%u-%u-%016" PRIx64
         // the same DEBUG marker as the shared key above, so a DEBUG main kernel never loads a release one
@@ -16077,9 +17170,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
        * kernel cached filename
        */
 
-      char cached_file[HCBUFSIZ_SMALL] = { 0 };
+      char cached_file[KERNEL_PATH_SZ] = { 0 };
 
       generate_cached_kernel_filename (user_options->slow_candidates, hashconfig->attack_exec, user_options_extra->attack_kern, kern_type, hashconfig->opti_type, folder_config->cache_dir, device_name_chksum, cached_file, device_param->is_metal);
+
+      if (kernel_path_fits (hashcat_ctx, cached_file) == false) return -1;
 
       /**
        * load kernel
@@ -16115,9 +17210,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
          * kernel mp source filename
          */
 
-        char source_file[HCBUFSIZ_SMALL] = { 0 };
+        char source_file[KERNEL_PATH_SZ] = { 0 };
 
         generate_source_kernel_mp_filename (hashconfig->opti_type, hashconfig->opts_type, folder_config->shared_dir, source_file);
+
+        if (kernel_path_fits (hashcat_ctx, source_file) == false) return -1;
 
         if (hc_path_read (source_file) == false)
         {
@@ -16130,9 +17227,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
          * kernel mp cached filename
          */
 
-        char cached_file[HCBUFSIZ_SMALL] = { 0 };
+        char cached_file[KERNEL_PATH_SZ] = { 0 };
 
         generate_cached_kernel_mp_filename (hashconfig->opti_type, hashconfig->opts_type, folder_config->cache_dir, device_name_chksum_amp_mp, cached_file, device_param->is_metal);
+
+        if (kernel_path_fits (hashcat_ctx, cached_file) == false) return -1;
 
         device_param->opencl_program[HC_DEV_PROGRAM_MP] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_MP);
 
@@ -16166,9 +17265,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
          * kernel amp source filename
          */
 
-        char source_file[HCBUFSIZ_SMALL] = { 0 };
+        char source_file[KERNEL_PATH_SZ] = { 0 };
 
         generate_source_kernel_amp_filename (user_options_extra->attack_kern, folder_config->shared_dir, source_file);
+
+        if (kernel_path_fits (hashcat_ctx, source_file) == false) return -1;
 
         if (hc_path_read (source_file) == false)
         {
@@ -16181,9 +17282,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
          * kernel amp cached filename
          */
 
-        char cached_file[HCBUFSIZ_SMALL] = { 0 };
+        char cached_file[KERNEL_PATH_SZ] = { 0 };
 
         generate_cached_kernel_amp_filename (user_options_extra->attack_kern, folder_config->cache_dir, device_name_chksum_amp_mp, cached_file, device_param->is_metal);
+
+        if (kernel_path_fits (hashcat_ctx, cached_file) == false) return -1;
 
         device_param->opencl_program[HC_DEV_PROGRAM_AMP] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_AMP);
 
@@ -16228,33 +17331,12 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
      */
 
     const u64 size_total_fixed
-      = bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + size_plains
-      + size_digests
-      + size_shown
-      + size_salts
-      + size_results
+      = device_param->size_fixed
+      + size_sweep
       + size_extra_buffer1
       + size_extra_buffer2
       + size_extra_buffer3
-      + size_extra_buffer4
-      + size_st_digests
-      + size_st_salts
-      + size_st_esalts
-      + size_esalts
-      + size_markov_css
-      + size_root_css
-      + size_rules
-      + size_rules_c
-      + size_tm
-      + size_kernel_params;
+      + size_extra_buffer4;
 
     if (size_total_fixed > device_param->device_available_mem)
     {
@@ -16277,6 +17359,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     size_hashlist_max = MAX (size_hashlist_max, size_esalts);
     size_hashlist_max = MAX (size_hashlist_max, size_shown);
     size_hashlist_max = MAX (size_hashlist_max, size_salts);
+    size_hashlist_max = MAX (size_hashlist_max, size_sweep);
 
     const bool maxmem_alloc_halved = ((device_param->is_opencl == true) || (device_param->is_metal == true)) && (device_param->device_host_unified_memory == 1);
 
@@ -16310,6 +17393,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_DIGESTS_BUF],    HC_DEV_BUF_DIGESTS_BUF,    size_digests,            NULL) == -1) return -1;
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_DIGESTS_SHOWN],  HC_DEV_BUF_DIGESTS_SHOWN,  size_shown,              NULL) == -1) return -1;
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_SALT_BUFS],      HC_DEV_BUF_SALT_BUFS,      size_salts,              NULL) == -1) return -1;
+    if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_SWEEP_BUF],      HC_DEV_BUF_SWEEP_BUF,      size_sweep,              NULL) == -1) return -1;
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_RESULT],         HC_DEV_BUF_RESULT,         size_results,            NULL) == -1) return -1;
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_EXTRA0_BUF],     HC_DEV_BUF_EXTRA0_BUF,     size_extra_buffer1,      NULL) == -1) return -1;
     if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_EXTRA1_BUF],     HC_DEV_BUF_EXTRA1_BUF,     size_extra_buffer2,      NULL) == -1) return -1;
@@ -16329,6 +17413,45 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_BITMAP_S2_D], 0, bitmap_ctx->bitmap_s2_d, bitmap_ctx->bitmap_size) == -1) return -1;
     if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_DIGESTS_BUF], 0, hashes->digests_buf,     size_digests) == -1) return -1;
     if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SALT_BUFS],   0, hashes->salts_buf,       size_salts) == -1) return -1;
+
+    // autotune launches the sweep kernels before the first sweep launch, so it has to time the
+    // launch the attack runs: the live salts only, packed exactly as salt_sweep_launch () packs them
+
+    device_param->sweep_live_cnt = hashes->salts_cnt;
+
+    if (device_param->salt_sweep == true)
+    {
+      u32 live_cnt = 0;
+
+      for (u32 salt_pos = 0; salt_pos < hashes->salts_cnt; salt_pos++)
+      {
+        if (hashes->salts_shown[salt_pos] == 1) continue;
+
+        device_param->sweep_buf_host[live_cnt] = salt_pos;
+
+        live_cnt++;
+      }
+
+      device_param->sweep_live_cnt = live_cnt;
+
+      if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, device_param->sweep_buf_host, (u64) live_cnt * sizeof (u32)) == -1) return -1;
+    }
+
+    // modes multiplying the fixed secp256k1 base point get the comb table, built on the host
+    // with the emulated device arithmetic, uploaded once per device
+
+    if (hashconfig->opts_type & OPTS_TYPE_SECP256K1_GTABLE)
+    {
+      if (hc_dev_mem_alloc (hashcat_ctx, device_param, &device_param->d_buf[HC_DEV_BUF_GTABLE], HC_DEV_BUF_GTABLE, SECP256K1_COMB_TABLE_U32 * sizeof (u32), NULL) == -1) return -1;
+
+      if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_GTABLE], 0, backend_ctx->secp256k1_gtable_host, SECP256K1_COMB_TABLE_U32 * sizeof (u32)) == -1) return -1;
+    }
+
+    // autotune grows this group of live salts, see autotune_sweep_group ()
+
+    device_param->sweep_group_tuned = MIN (device_param->sweep_live_cnt, SWEEP_GROUP_FIRST);
+    device_param->sweep_group_cnt   = device_param->sweep_group_tuned;
+    device_param->sweep_group_work  = 0;
 
     /**
      * special buffers
@@ -16449,6 +17572,31 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->kernel_param.salt_repeat         = 0;
     device_param->kernel_param.pws_pos             = 0;
     device_param->kernel_param.gid_max             = 0;
+    device_param->kernel_param.module_tune         = 0;
+    device_param->kernel_param.salts_cnt           = device_param->sweep_live_cnt;
+
+    device_param->kernel_loop_phases = 0;
+    device_param->kernel_loop_lanes  = 0;
+
+    // A module that runs its kernels in more than one way starts in the first one it lists. The
+    // self-test runs a single candidate in it, and a run that keeps the minimum values after autotune
+    // failed uses it at kernel_accel_min. autotune then times every way. The buffers hold the most
+    // candidates any way takes, so the first need not be the one that takes the most.
+
+    if (module_ctx->module_tune_variants != MODULE_DEFAULT)
+    {
+      tune_variant_t variants[TUNE_VARIANTS_MAX];
+
+      const u32 variants_cnt = module_ctx->module_tune_variants (hashconfig, user_options, user_options_extra, hashes, device_param, variants, TUNE_VARIANTS_MAX);
+
+      if (variants_cnt > 0)
+      {
+        device_param->kernel_param.module_tune = variants[0].module_tune;
+
+        device_param->kernel_loop_phases = variants[0].loop_phases;
+        device_param->kernel_loop_lanes  = variants[0].loop_lanes;
+      }
+    }
 
     device_param->kernel_params[ 0] = NULL; // hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_BUF);
     device_param->kernel_params[ 1] = hc_dev_kern_arg (device_param, HC_DEV_BUF_RULES_C);
@@ -16470,7 +17618,30 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->kernel_params[17] = hc_dev_kern_arg (device_param, HC_DEV_BUF_SALT_BUFS);
     device_param->kernel_params[18] = hc_dev_kern_arg (device_param, HC_DEV_BUF_ESALT_BUFS);
     device_param->kernel_params[19] = hc_dev_kern_arg (device_param, HC_DEV_BUF_RESULT);
-    device_param->kernel_params[20] = hc_dev_kern_arg (device_param, HC_DEV_BUF_EXTRA0_BUF);
+    // the extra0 slot has one owner: a mode that takes the comb table cannot run the salt sweep
+
+    if ((hashconfig->opts_type & OPTS_TYPE_SECP256K1_GTABLE) && (device_param->salt_sweep == true))
+    {
+      event_log_error (hashcat_ctx, "The secp256k1 comb table and the salt sweep both want the extra0 kernel buffer slot.");
+
+      return -1;
+    }
+
+    // a device running the sweep reads the packed live salts through the extra0 slot; the sweep
+    // modes so far have no extra buffer of their own
+
+    if (hashconfig->opts_type & OPTS_TYPE_SECP256K1_GTABLE)
+    {
+      device_param->kernel_params[20] = hc_dev_kern_arg (device_param, HC_DEV_BUF_GTABLE);
+    }
+    else if (device_param->salt_sweep == true)
+    {
+      device_param->kernel_params[20] = hc_dev_kern_arg (device_param, HC_DEV_BUF_SWEEP_BUF);
+    }
+    else
+    {
+      device_param->kernel_params[20] = hc_dev_kern_arg (device_param, HC_DEV_BUF_EXTRA0_BUF);
+    }
     device_param->kernel_params[21] = hc_dev_kern_arg (device_param, HC_DEV_BUF_EXTRA1_BUF);
     device_param->kernel_params[22] = hc_dev_kern_arg (device_param, HC_DEV_BUF_EXTRA2_BUF);
     device_param->kernel_params[23] = hc_dev_kern_arg (device_param, HC_DEV_BUF_EXTRA3_BUF);
@@ -16491,6 +17662,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       device_param->kernel_params_mp_buf32[6] = 0;
       device_param->kernel_params_mp_buf32[7] = 0;
       device_param->kernel_params_mp_buf64[8] = 0;
+      device_param->kernel_params_mp_buf64[9] = 0;
 
       if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
       {
@@ -16519,29 +17691,32 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       device_param->kernel_params_mp[6] = &device_param->kernel_params_mp_buf32[6];
       device_param->kernel_params_mp[7] = &device_param->kernel_params_mp_buf32[7];
       device_param->kernel_params_mp[8] = &device_param->kernel_params_mp_buf64[8];
+      device_param->kernel_params_mp[9] = &device_param->kernel_params_mp_buf64[9];
 
-      device_param->kernel_params_mp_l_buf64[3] = 0;
-      device_param->kernel_params_mp_l_buf32[4] = 0;
-      device_param->kernel_params_mp_l_buf32[5] = 0;
-      device_param->kernel_params_mp_l_buf32[6] = 0;
-      device_param->kernel_params_mp_l_buf32[7] = 0;
-      device_param->kernel_params_mp_l_buf32[8] = 0;
-      device_param->kernel_params_mp_l_buf64[9] = 0;
+      device_param->kernel_params_mp_l_buf64[ 3] = 0;
+      device_param->kernel_params_mp_l_buf32[ 4] = 0;
+      device_param->kernel_params_mp_l_buf32[ 5] = 0;
+      device_param->kernel_params_mp_l_buf32[ 6] = 0;
+      device_param->kernel_params_mp_l_buf32[ 7] = 0;
+      device_param->kernel_params_mp_l_buf32[ 8] = 0;
+      device_param->kernel_params_mp_l_buf64[ 9] = 0;
+      device_param->kernel_params_mp_l_buf64[10] = 0;
 
-      device_param->kernel_params_mp_l[0] = NULL; // (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
-                                                  // ? hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_BUF)
-                                                  // : hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_AMP_BUF);
+      device_param->kernel_params_mp_l[ 0] = NULL; // (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
+                                                   // ? hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_BUF)
+                                                   // : hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_AMP_BUF);
 
-      device_param->kernel_params_mp_l[1] = hc_dev_kern_arg (device_param, HC_DEV_BUF_ROOT_CSS_BUF);
-      device_param->kernel_params_mp_l[2] = hc_dev_kern_arg (device_param, HC_DEV_BUF_MARKOV_CSS_BUF);
+      device_param->kernel_params_mp_l[ 1] = hc_dev_kern_arg (device_param, HC_DEV_BUF_ROOT_CSS_BUF);
+      device_param->kernel_params_mp_l[ 2] = hc_dev_kern_arg (device_param, HC_DEV_BUF_MARKOV_CSS_BUF);
 
-      device_param->kernel_params_mp_l[3] = &device_param->kernel_params_mp_l_buf64[3];
-      device_param->kernel_params_mp_l[4] = &device_param->kernel_params_mp_l_buf32[4];
-      device_param->kernel_params_mp_l[5] = &device_param->kernel_params_mp_l_buf32[5];
-      device_param->kernel_params_mp_l[6] = &device_param->kernel_params_mp_l_buf32[6];
-      device_param->kernel_params_mp_l[7] = &device_param->kernel_params_mp_l_buf32[7];
-      device_param->kernel_params_mp_l[8] = &device_param->kernel_params_mp_l_buf32[8];
-      device_param->kernel_params_mp_l[9] = &device_param->kernel_params_mp_l_buf64[9];
+      device_param->kernel_params_mp_l[ 3] = &device_param->kernel_params_mp_l_buf64[ 3];
+      device_param->kernel_params_mp_l[ 4] = &device_param->kernel_params_mp_l_buf32[ 4];
+      device_param->kernel_params_mp_l[ 5] = &device_param->kernel_params_mp_l_buf32[ 5];
+      device_param->kernel_params_mp_l[ 6] = &device_param->kernel_params_mp_l_buf32[ 6];
+      device_param->kernel_params_mp_l[ 7] = &device_param->kernel_params_mp_l_buf32[ 7];
+      device_param->kernel_params_mp_l[ 8] = &device_param->kernel_params_mp_l_buf32[ 8];
+      device_param->kernel_params_mp_l[ 9] = &device_param->kernel_params_mp_l_buf64[ 9];
+      device_param->kernel_params_mp_l[10] = &device_param->kernel_params_mp_l_buf64[10];
 
       device_param->kernel_params_mp_r_buf64[3] = 0;
       device_param->kernel_params_mp_r_buf32[4] = 0;
@@ -16889,8 +18064,17 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     // GPUs only. A CPU runtime reports private memory on a different scale entirely - Intel's answers
     // 4864 bytes for MD5 and 10112 for argon2 where a GPU says 288 - so the threshold below means
     // nothing there, and a CPU device is running one work item per core regardless.
+    //
+    // Not on Intel's GPU runtime either. It answers CL_KERNEL_PRIVATE_MEM_SIZE for a whole hardware
+    // thread, which runs as many work items as the kernel's SIMD width, and its native count is
+    // CL_DEVICE_NUM_THREADS_PER_EU_INTEL, which is not a group width. A narrow group does not win
+    // there even for a kernel that is spill-heavy per work item. On an Arc A770, MD6 (256) at 16,392
+    // bytes per work item runs the same from 8 to 128 threads, and NetNTLMv1, read as 8448 bytes
+    // where a work item holds 528, runs 2.2x faster at 64 than at 8.
 
-    const bool spill_guard_applies = (device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) != 0;
+    const bool intel_runtime = (device_param->is_opencl == true) && (device_param->opencl_platform_vendor_id == VENDOR_ID_INTEL_SDK);
+
+    const bool spill_guard_applies = ((device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) != 0) && (intel_runtime == false);
 
     if ((local_size_bytes >= SPILL_HEAVY_PRIVATE_BYTES)
      && (spill_guard_applies == true)
@@ -16966,6 +18150,29 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
     u32 kernel_threads_min = device_param->kernel_threads_min;
     u32 kernel_threads_max = device_param->kernel_threads_max;
+
+    // A mode that sets OPTS_TYPE_ACCEL_WHOLE_WAVES runs one candidate per work group at an accel
+    // its tuning fixed from the memory. A launch runs its work groups in waves of as many as all
+    // the processors hold, and a last wave that is only part filled costs most of a full one. On
+    // an RTX A400, yescrypt at r=32 ran 213 H/s at 42 work groups, one full wave there, and
+    // 156 H/s at 48. So once the accel reaches a full wave and its last wave is less than two
+    // thirds full, that wave is dropped. A fuller last wave costs about what it brings: on a
+    // Radeon Pro W7800, 1024 work groups, 2.93 waves, ran 5 percent faster than 700. Below one
+    // wave the memory sets the accel, and it stays. A count from -n is taken as given.
+
+    if (((hashconfig->opts_type & OPTS_TYPE_ACCEL_WHOLE_WAVES) != 0) && (user_options->kernel_accel_chgd == false))
+    {
+      const u32 wave = backend_kernel_wave (hashcat_ctx, hashconfig, device_param, HC_DEV_KERN_2, kernel_threads_max);
+
+      if ((wave > 0) && (device_param->kernel_accel_max >= wave))
+      {
+        const u32 part = device_param->kernel_accel_max % wave;
+
+        if ((wave * 2) > (part * 3)) device_param->kernel_accel_max -= part;
+
+        device_param->kernel_accel_min = MIN (device_param->kernel_accel_min, device_param->kernel_accel_max);
+      }
+    }
 
     u32 kernel_accel_min = device_param->kernel_accel_min;
     u32 kernel_accel_max = device_param->kernel_accel_max;
@@ -17105,11 +18312,34 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
     const bool pws_staging_in_use = (user_options->slow_candidates == true) || (user_options_extra->base_source != BASE_SOURCE_MASK);
 
+    // pws_amp holds the base words the amp kernel expands into pws_buf, so a slow hash has one only
+    // because that kernel does. Under --slow-candidates there is no amp kernel: the host builds the
+    // finished candidate, and the decompress kernel can write pws_buf directly. Staging it here first
+    // made this a second buffer the size of pws_buf, which comes off the accel the device has room for,
+    // and one copy of the whole launch per launch.
+
+    const bool pws_amp_in_use = (hashconfig->attack_exec != ATTACK_EXEC_INSIDE_KERNEL) && (user_options->slow_candidates == false);
+
     // pws_base is the third staging buffer, and the only one nothing in a normal run reads. It keeps
     // the base word each slow candidate came from so --debug-mode can report it, and it is charged to
     // the host budget twice, once per pipeline slot, which is budget kernel_accel is sized against.
 
     const bool pws_base_in_use = (user_options->slow_candidates == true) && (debugfile_wants_base (hashcat_ctx) == true);
+
+    // pws_pre is the staging buffer the slow candidate producer fills before it hands a batch over. It
+    // is there so the brain can reject candidates once the whole batch has been hashed, which is not
+    // known while the batch is being built. Without the brain the drain that follows is an
+    // unconditional copy, so fill_slow () adds the candidate to the batch itself and this is one
+    // pw_pre_t per work item of host budget, and one copy per candidate, that nothing needs. The two
+    // brain link buffers answer the same question: that block of fill_slow () writes one hash per
+    // candidate into the out buffer and brain_client_lookup () receives one byte per candidate into the
+    // in buffer, so all three are in use together.
+
+    #ifdef WITH_BRAIN
+    const bool pws_pre_in_use = (user_options->slow_candidates == true) && (user_options->brain_client == true);
+    #else
+    const bool pws_pre_in_use = false;
+    #endif
 
     while ((kernel_accel_max >= kernel_accel_min) || (kernel_threads_max >= kernel_threads_min))
     {
@@ -17192,7 +18422,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       size_pws = kernel_power_max * sizeof (pw_t);
 
-      size_pws_amp = (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL) ? 1 : size_pws;
+      size_pws_amp = (pws_amp_in_use == true) ? size_pws : 1;
 
       // size_pcfg_cells, size_pcfg_pool
       //
@@ -17254,16 +18484,16 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       #ifdef WITH_BRAIN
       // size_brains
 
-      size_brain_link_in  = kernel_power_max * 1;
-      size_brain_link_out = kernel_power_max * 8;
+      if (pws_pre_in_use == true)
+      {
+        size_brain_link_in  = kernel_power_max * 1;
+        size_brain_link_out = kernel_power_max * 8;
+      }
       #endif
 
-      if (user_options->slow_candidates == true)
-      {
-        // size_pws_pre
+      // size_pws_pre
 
-        size_pws_pre = kernel_power_max * sizeof (pw_pre_t);
-      }
+      if (pws_pre_in_use == true) size_pws_pre = kernel_power_max * sizeof (pw_pre_t);
 
       // size_pws_base
 
@@ -17347,6 +18577,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         if (size_extra_buffer3 > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_extra_buffer3 exceeds maxmem_alloc"; }
         if (size_extra_buffer4 > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_extra_buffer4 exceeds maxmem_alloc"; }
         if (size_shown > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_shown exceeds maxmem_alloc"; }
+        if (size_sweep > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_sweep exceeds maxmem_alloc"; }
         if (size_tm > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_tm exceeds maxmem_alloc"; }
         if (size_tmps > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_tmps exceeds maxmem_alloc"; }
         if (size_st_digests > undocumented_single_allocation_apple) { memory_limit_hit = 1; memory_limit_reason = "size_st_digests exceeds maxmem_alloc"; }
@@ -17386,6 +18617,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         + size_salts
         + size_device_extra
         + size_shown
+        + size_sweep
         + size_tm
         + size_tmps
         + size_st_digests
@@ -17394,7 +18626,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         + size_kernel_params
         + size_spilling;
 
-      const u64 size_host_extra = (512 * 1024 * 1024) / backend_ctx->backend_devices_active;
+      const u64 size_host_extra = BACKEND_HOST_MEM_RESERVE / backend_ctx->backend_devices_active;
 
       // the staging buffers are allocated once per pipeline slot, because the next batch is built
       // while the current one runs
@@ -17489,7 +18721,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, "* Device #%u: memory budget, %u device(s) share this physical device", device_id + 1, device_sharers);
         event_log_info (hashcat_ctx, "  accel %u, threads %u, kernel_power %" PRIu64, kernel_accel_max, (u32) kernel_threads, kernel_power_max);
-        const char *mem_source_name[] = { "unknown/guessed", "runtime", "alias", "amd-extension", "hwmon", "probe" };
+        const char *mem_source_name[] = { "unknown/guessed", "runtime", "alias", "amd-extension", "hwmon", "probe", "drm-query" };
 
         event_log_info (hashcat_ctx, "  device_available_mem %" PRIu64 " MiB, share %" PRIu64 " MiB, source %s", device_param->device_available_mem / MiB, device_available_mem_share / MiB, mem_source_name[device_param->device_available_mem_source]);
         event_log_info (hashcat_ctx, "  size_total           %" PRIu64 " MiB", size_total / MiB);
@@ -17737,6 +18969,13 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       slot->pcfg_cells_pinned = false;
       slot->pcfg_cells_clmem  = NULL;
       slot->pcfg_cells_size   = size_pcfg_cells;
+
+      // Which brain connection this slot talks over, so the batch being prepared and the batch being
+      // launched do not share a socket. calc () is what opens and closes them.
+
+      #ifdef WITH_BRAIN
+      slot->brain_link = &device_param->brain_link[slot_pos];
+      #endif
     }
 
     device_param->pws_comp     = device_param->pws_slot[0].pws_comp;
@@ -17762,6 +19001,16 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     char *scratch_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
 
     device_param->scratch_buf = scratch_buf;
+
+    // Launch records for each salt, see launch_salt_t. Only salts that take turns share a loop position,
+    // and only a launch that is waited on reads a prediction. A device that tests many salts in one
+    // launch has no turns.
+
+    const bool launch_salt_wanted = (salts_in_turn (hashcat_ctx) > 1) && (device_param->salt_sweep == false) && (device_param->launch_param_host != NULL) && (device_param->launch_result_host != NULL);
+
+    device_param->launch_salt = (launch_salt_wanted == true) ? (launch_salt_t *) hccalloc (hashes->salts_cnt * LAUNCH_SALT_KINDS, sizeof (launch_salt_t)) : NULL;
+
+    device_param->launch_salt_cnt = hashes->salts_cnt;
 
     #ifdef WITH_BRAIN
     u8 *brain_link_in_buf = (u8 *) hcmalloc (size_brain_link_in);
@@ -17880,9 +19129,9 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
     device_param->kernel_params_decompress[0] = hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_IDX);
     device_param->kernel_params_decompress[1] = hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_COMP_BUF);
-    device_param->kernel_params_decompress[2] = (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
-                                              ? hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_BUF)
-                                              : hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_AMP_BUF);
+    device_param->kernel_params_decompress[2] = (pws_amp_in_use == true)
+                                              ? hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_AMP_BUF)
+                                              : hc_dev_kern_arg (device_param, HC_DEV_BUF_PWS_BUF);
 
     if (device_param->is_opencl == true)
     {
@@ -18056,6 +19305,7 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       hcfree (slot->pws_idx);
       hcfree (slot->pws_base);
       hcfree (slot->pcfg_wmap);
+      hcfree (slot->runs.buf);
 
       // A page locked one goes back further down, where its context is current.
 
@@ -18068,10 +19318,21 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
     hcfree (device_param->combs_buf);
     hcfree (device_param->hooks_buf);
     hcfree (device_param->scratch_buf);
+    hcfree (device_param->launch_salt);
+
+    hcfree (device_param->sweep_buf_host);
+
+    device_param->sweep_buf_host = NULL;
+
     #ifdef WITH_BRAIN
     hcfree (device_param->brain_link_in_buf);
     hcfree (device_param->brain_link_out_buf);
     #endif
+
+    // at once, because a failed context push below skips the resets at the end, and the next destroy
+    // would free it again
+
+    device_param->launch_salt = NULL;
 
     // CUDA's frees are driver calls against this device, and this is the main thread, which carries
     // no context of its own now that enumeration balances its own stack. Without the push they free
@@ -18188,6 +19449,17 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
         hc_mtlArchiveRelease (hashcat_ctx, device_param, i);
 
         hc_mtlReleaseLibrary (hashcat_ctx, &device_param->metal_library[i]);
+        hc_mtlReleaseLibrary (hashcat_ctx, &device_param->metal_library_size[i]);
+
+        hcfree (device_param->metal_program_source[i]);
+        hcfree (device_param->metal_program_options[i]);
+        hcfree (device_param->metal_program_size_kernels[i]);
+
+        device_param->metal_program_source[i]       = NULL;
+        device_param->metal_program_options[i]      = NULL;
+        device_param->metal_program_size_kernels[i] = NULL;
+
+        device_param->metal_program_opt_size[i] = false;
       }
     }
     #endif // __APPLE__
@@ -18234,6 +19506,9 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       slot->pcfg_cells_clmem  = NULL;
       slot->pcfg_cells_size   = 0;
       slot->pcfg_wmap         = NULL;
+      slot->runs.buf          = NULL;
+      slot->runs.cnt          = 0;
+      slot->runs.max          = 0;
     }
 
     device_param->h_tmps              = NULL;
@@ -18241,6 +19516,8 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
     device_param->pws_idx             = NULL;
     device_param->pws_pre_buf         = NULL;
     device_param->pws_base_buf        = NULL;
+    device_param->runs_launch_buf     = NULL;
+    device_param->runs_launch_cnt     = 0;
     device_param->pws_sort_idx        = NULL;
     device_param->pws_sort_map        = NULL;
     device_param->pws_sort_cnt        = 0;
@@ -18253,6 +19530,10 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
     device_param->brain_link_out_buf  = NULL;
     #endif
   }
+
+  hcfree (backend_ctx->secp256k1_gtable_host);
+
+  backend_ctx->secp256k1_gtable_host = NULL;
 }
 
 void backend_session_reset (hashcat_ctx_t *hashcat_ctx)
@@ -18269,19 +19550,25 @@ void backend_session_reset (hashcat_ctx_t *hashcat_ctx)
 
     device_param->speed_pos = 0;
 
-    memset (device_param->speed_cnt,  0, SPEED_CACHE * sizeof (u64));
-    memset (device_param->speed_msec, 0, SPEED_CACHE * sizeof (double));
+    memset (device_param->speed_cnt,   0, SPEED_CACHE * sizeof (u64));
+    memset (device_param->speed_msec,  0, SPEED_CACHE * sizeof (double));
+    memset (device_param->speed_words, 0, SPEED_CACHE * sizeof (double));
 
     device_param->speed_only_finish = false;
 
     device_param->exec_pos = 0;
 
     memset (device_param->exec_msec, 0, EXEC_CACHE * sizeof (double));
+    memset (device_param->exec_us_prev_shape, 0, sizeof (device_param->exec_us_prev_shape));
+
+    // a new round tunes its launches again, so the launch records start over as the positions do
+
+    memset (device_param->launch_salt_num, 0, sizeof (device_param->launch_salt_num));
+    memset (device_param->launch_salt_il,  0, sizeof (device_param->launch_salt_il));
 
     device_param->outerloop_msec  = 0;
     device_param->outerloop_pos   = 0;
     device_param->outerloop_left     = 0;
-    device_param->outerloop_words    = 0;
     device_param->outerloop_progress = 0;
     device_param->innerloop_pos   = 0;
     device_param->innerloop_left  = 0;
@@ -18297,6 +19584,7 @@ void backend_session_reset (hashcat_ctx_t *hashcat_ctx)
 
     device_param->words_off        = 0;
     device_param->words_off_launch = 0;
+    device_param->runs_launch_cnt  = 0;
     device_param->words_done       = 0;
 
     #if defined (_WIN)
@@ -18395,6 +19683,7 @@ int backend_session_update_mp (hashcat_ctx_t *hashcat_ctx)
     if (device_param->skipped_warning == true) continue;
 
     device_param->kernel_params_mp_buf64[3] = 0;
+    device_param->kernel_params_mp_buf64[9] = 0;
     device_param->kernel_params_mp_buf32[4] = mask_ctx->css_cnt;
 
     const u64 copy_markov_css = markov_css_copy_size (device_param, mask_ctx->css_cnt);
@@ -18443,9 +19732,10 @@ int backend_session_update_mp_rl (hashcat_ctx_t *hashcat_ctx, const u32 css_cnt_
     if (device_param->skipped == true) continue;
     if (device_param->skipped_warning == true) continue;
 
-    device_param->kernel_params_mp_l_buf64[3] = 0;
-    device_param->kernel_params_mp_l_buf32[4] = css_cnt_l;
-    device_param->kernel_params_mp_l_buf32[5] = css_cnt_r;
+    device_param->kernel_params_mp_l_buf64[ 3] = 0;
+    device_param->kernel_params_mp_l_buf64[10] = 0;
+    device_param->kernel_params_mp_l_buf32[ 4] = css_cnt_l;
+    device_param->kernel_params_mp_l_buf32[ 5] = css_cnt_r;
 
     device_param->kernel_params_mp_r_buf64[3] = 0;
     device_param->kernel_params_mp_r_buf32[4] = css_cnt_r;
@@ -18499,12 +19789,13 @@ HC_THREAD_FUNC hook12_thread (void *p)
   {
     wait_while_paused (status_ctx);
 
-    if (status_ctx->devices_status == STATUS_RUNNING)
-    {
-      const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+    // as in hook23_thread (): only a stop passes a candidate over, never a pause
 
-      module_ctx->module_hook12 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
-    }
+    if (status_ctx->run_thread_level2 == false) continue;
+
+    const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+
+    module_ctx->module_hook12 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
   }
 
   return 0;
@@ -18525,13 +19816,86 @@ HC_THREAD_FUNC hook23_thread (void *p)
   {
     wait_while_paused (status_ctx);
 
-    if (status_ctx->devices_status == STATUS_RUNNING)
-    {
-      const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+    // Every stop clears run_thread_level2, and a launch it cleared is not counted as progress. A pause
+    // does not clear it, so a pause that lands after the wait above still gets the hook run.
 
-      module_ctx->module_hook23 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
+    if (status_ctx->run_thread_level2 == false)
+    {
+      hook_thread_param->skipped++;
+
+      continue;
     }
+
+    const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+
+    module_ctx->module_hook23 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
   }
 
   return 0;
+}
+
+// runs the host part of hook23 for one batch of candidates, fanned out over the
+// configured hook threads. It returns 1 when a stop made it pass over candidates, which then keep
+// whatever their hook entries held before.
+
+static int run_hook23_host (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 salt_pos, const u64 pws_cnt)
+{
+  module_ctx_t   *module_ctx   = hashcat_ctx->module_ctx;
+  status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
+  hashes_t       *hashes       = hashcat_ctx->hashes;
+  user_options_t *user_options = hashcat_ctx->user_options;
+
+  const int hook_threads = (int) user_options->hook_threads;
+
+  hook_thread_param_t *hook_threads_param = (hook_thread_param_t *) hcmalloc (hook_threads * sizeof (hook_thread_param_t));
+  hc_thread_t         *c_threads          = (hc_thread_t *)         hcmalloc (hook_threads * sizeof (hc_thread_t));
+
+  int hook_threads_live = 0;
+
+  for (int i = 0; i < hook_threads; i++)
+  {
+    hook_thread_param_t *hook_thread_param = hook_threads_param + i;
+
+    hook_thread_param->tid = i;
+    hook_thread_param->tsz = hook_threads;
+
+    hook_thread_param->module_ctx = module_ctx;
+    hook_thread_param->status_ctx = status_ctx;
+
+    hook_thread_param->device_param = device_param;
+
+    hook_thread_param->hook_extra_param = module_ctx->hook_extra_params[i];
+    hook_thread_param->hook_salts_buf   = hashes->hook_salts_buf;
+
+    hook_thread_param->salt_pos = salt_pos;
+
+    hook_thread_param->salt_per_pw = (user_options->attack_mode == ATTACK_MODE_ASSOCIATION);
+    hook_thread_param->pws_pos     = device_param->kernel_param.pws_pos;
+
+    hook_thread_param->pws_cnt = pws_cnt;
+
+    // a failed create must not leave an unset handle for hc_thread_wait () to join
+
+    if ((hook_threads > 1) && (hc_thread_create_ok (c_threads[hook_threads_live], hook23_thread, hook_thread_param) == true))
+    {
+      hook_threads_live++;
+    }
+    else
+    {
+      hook23_thread (hook_thread_param);
+    }
+  }
+
+  hc_thread_wait (hook_threads_live, c_threads);
+
+  u64 skipped = 0;
+
+  for (int i = 0; i < hook_threads; i++) skipped += hook_threads_param[i].skipped;
+
+  hcfree (c_threads);
+  hcfree (hook_threads_param);
+
+  const int rc = (skipped > 0) ? 1 : 0;
+
+  return rc;
 }

@@ -21,6 +21,7 @@
 #include "thread.h"
 #include "outfile.h"
 #include "json.h"
+#include "feed_ctx.h"
 
 #include <stdarg.h>
 
@@ -119,18 +120,18 @@ u32 outfile_format_parse (const char *format_string)
   return outfile_format;
 }
 
-// The status display asks for candidates from its own thread while the batch runs, and a read of the
-// device copy waits for the running kernel to finish. It reads the host copy wherever that is what the
-// device holds. Under a pure kernel with the mask as base words the mask processor writes them on the
-// device, so only the device has them.
+// The host copy of the batch is what was uploaded, and it stays in place until the launch and its
+// cracks are done. Reading it costs nothing, where a read of the device copy costs 2 copies and 2
+// waits, and every cracked hash and every status update asks for one. Under a pure kernel with the
+// mask as base words the mask processor writes them on the device, so only the device has them.
 
-static int plain_pw (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 gidvid, pw_t *pw, const bool from_host)
+static int plain_pw (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 gidvid, pw_t *pw)
 {
   const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
   const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
-  bool host = from_host;
+  bool host = true;
 
   if ((user_options->slow_candidates == false) && (user_options_extra->attack_kern == ATTACK_KERN_COMBI) && ((hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) == 0) && (user_options_extra->base_source == BASE_SOURCE_MASK)) host = false;
 
@@ -146,7 +147,35 @@ static int plain_pw (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
   return rc;
 }
 
-int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, plain_t *plain, u32 *plain_buf, int *out_len, const bool from_host)
+// The longest plain build_plain () reports in this run. --encrypt-with-pubkey checks its key against
+// it, so the two cannot drift apart.
+//
+// A combinator candidate is a base word plus an amplifier, and pw_max bounds the base word alone. The
+// amplifier is held to PW_MAX, so an optimized kernel's candidate is at most the sum, and a cap at
+// pw_max itself, 55 there, reported a truncated password that does not hash to the digest beside it.
+// A pure kernel's plain stops at twice pw_max. PW_MAX * 2 is what the callers are sized for. With
+// --slow-candidates the host joins the two words into a pw_t, which holds PW_MAX.
+
+u32 build_plain_max (const hashcat_ctx_t *hashcat_ctx)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  const u32 pw_max = hashconfig->pw_max;
+
+  if (user_options_extra->attack_kern != ATTACK_KERN_COMBI) return pw_max;
+
+  const u32 combi_max = (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) ? (pw_max + PW_MAX) : (pw_max * 2);
+
+  const u32 room_max = (user_options->slow_candidates == true) ? PW_MAX : PW_MAX * 2;
+
+  const u32 plain_max = MIN (combi_max, room_max);
+
+  return plain_max;
+}
+
+int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, plain_t *plain, u32 *plain_buf, int *out_len)
 {
   const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
   const hashes_t             *hashes             = hashcat_ctx->hashes;
@@ -172,7 +201,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
   {
     pw_t pw;
 
-    const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw, from_host);
+    const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw);
 
     if (rc == -1) return -1;
 
@@ -186,7 +215,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
     {
       pw_t pw;
 
-      const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw, from_host);
+      const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw);
 
       if (rc == -1) return -1;
 
@@ -250,6 +279,19 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
 
           plain_len = pw.pw_len;
         }
+        else if (hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL)
+        {
+          // A slow hash applies the rule in amp_a0.cl, which is apply_rules () whichever kernel hashes the
+          // candidate, and its module may admit a word longer than the 31 bytes apply_rules_optimized ()
+          // is written for (-m 400 -O takes 39). Rebuild it with the engine that built it on the device.
+
+          for (int i = 0; i < 64; i++)
+          {
+            plain_buf[i] = pw.i[i];
+          }
+
+          plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, pw.pw_len);
+        }
         else
         {
           for (int i = 0; i < 8; i++)
@@ -308,8 +350,8 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
     }
     else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
     {
-      u64 l_off = device_param->kernel_params_mp_l_buf64[3] + gidvid;
-      u64 r_off = device_param->kernel_params_mp_r_buf64[3] + il_pos;
+      const u128 l_off = u128_join (device_param->kernel_params_mp_l_buf64[10], device_param->kernel_params_mp_l_buf64[3]) + gidvid;
+      const u64  r_off = device_param->kernel_params_mp_r_buf64[3] + il_pos;
 
       u32 l_start = device_param->kernel_params_mp_l_buf32[5];
       u32 r_start = device_param->kernel_params_mp_r_buf32[5];
@@ -317,8 +359,8 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
       u32 l_stop = device_param->kernel_params_mp_l_buf32[4];
       u32 r_stop = device_param->kernel_params_mp_r_buf32[4];
 
-      sp_exec (l_off, (char *) plain_ptr + l_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, l_start, l_start + l_stop);
-      sp_exec (r_off, (char *) plain_ptr + r_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, r_start, r_start + r_stop);
+      sp_exec_u128 (l_off, (char *) plain_ptr + l_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, l_start, l_start + l_stop);
+      sp_exec_r (r_off, (char *) plain_ptr + r_start, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, r_start, r_start + r_stop);
 
       plain_len = (int) mask_ctx->css_cnt;
     }
@@ -328,12 +370,12 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
       // the way -a 7 puts it together under a pure kernel: the mask from the outer loop position, then
       // the amplifier word behind it.
 
-      const u64 off = device_param->kernel_params_mp_buf64[3] + gidvid;
+      const u128 off = u128_join (device_param->kernel_params_mp_buf64[9], device_param->kernel_params_mp_buf64[3]) + gidvid;
 
       const u32 start = 0;
       const u32 stop  = device_param->kernel_params_mp_buf32[4];
 
-      sp_exec (off, (char *) plain_ptr, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
+      sp_exec_u128 (off, (char *) plain_ptr, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
 
       plain_len = (int) stop;
 
@@ -348,7 +390,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
     {
       pw_t pw;
 
-      const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw, from_host);
+      const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw);
 
       if (rc == -1) return -1;
 
@@ -359,7 +401,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
 
       if (device_param->combs_on_host == true)
       {
-        plain_len = (int) hybrid_amp_rebuild (hashcat_ctx, device_param, il_pos, plain_ptr, (const u8 *) pw.i, pw.pw_len);
+        plain_len = (int) hybrid_amp_rebuild (hashcat_ctx, device_param, il_pos, plain_ptr, PW_MAX * 2, (const u8 *) pw.i, pw.pw_len);
       }
       else
       {
@@ -369,7 +411,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
 
         hybrid_amp_mask (hashcat_ctx, off, mask_buf);
 
-        plain_len = (int) hybrid_assemble (hashcat_ctx, plain_ptr, mask_buf, (const u8 *) pw.i, pw.pw_len, NULL, 0);
+        plain_len = (int) hybrid_assemble_max (hashcat_ctx, plain_ptr, PW_MAX * 2, mask_buf, (const u8 *) pw.i, pw.pw_len, NULL, 0);
       }
     }
     if (user_options->attack_mode == ATTACK_MODE_BF)
@@ -406,28 +448,9 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
     }
   }
 
-  int pw_max = (const int) hashconfig->pw_max;
+  const int plain_max = (int) build_plain_max (hashcat_ctx);
 
-  // A combinator candidate is a base word plus an amplifier, and pw_max bounds the base word alone.
-  // The cap at 55 reported a truncated password, which does not hash to the digest beside it.
-  // PW_MAX * 2 is what the callers are sized for.
-
-  if (plain_len > pw_max)
-  {
-    if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)
-    {
-      if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
-      {
-        pw_max = PW_MAX * 2;
-      }
-      else
-      {
-        pw_max = MIN ((pw_max * 2), PW_MAX * 2);
-      }
-    }
-  }
-
-  if (plain_len > pw_max) plain_len = MIN (plain_len, pw_max);
+  plain_len = MIN (plain_len, plain_max);
 
   plain_ptr[plain_len] = 0;
 
@@ -436,7 +459,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
   return 0;
 }
 
-int build_crackpos (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, plain_t *plain, u64 *out_pos)
+int build_crackpos (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, plain_t *plain, u128 *out_pos)
 {
   const combinator_ctx_t      *combinator_ctx     = hashcat_ctx->combinator_ctx;
   const mask_ctx_t            *mask_ctx           = hashcat_ctx->mask_ctx;
@@ -445,41 +468,52 @@ int build_crackpos (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
   const user_options_extra_t  *user_options_extra = hashcat_ctx->user_options_extra;
 
   // A length sort renumbers the work items of a launch, and a crack position counts words in the feed,
-  // so this is the position the work item's word came in at.
+  // so this is the position the work item's word came in at, in the batch being launched and not the
+  // one the producer has moved on to filling.
 
-  const u64 feed_pos = gidvid_to_feed_pos (device_param, plain->gidvid);
-  const u32 il_pos = plain->il_pos;
+  const u128 word_pos = gidvid_to_word_pos (device_param, plain->gidvid);
+  const u32  il_pos   = plain->il_pos;
 
-  // The batch being launched, and not the one the producer has moved on to filling.
-
-  u64 crackpos = device_param->words_off_launch;
+  u128 crackpos = 0;
 
   if (user_options->slow_candidates == true)
   {
-    // The host already applied the amplifier, so the work item is a candidate and nothing multiplies
-    // it. It still needs the launch's own offset, which is what every other branch here adds.
+    // The host already applied the amplifier, so nothing multiplies the candidate.
 
-    crackpos += feed_pos;
+    crackpos += word_pos;
   }
   else
   {
     if (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)
     {
-      crackpos += feed_pos;
+      crackpos += word_pos;
       crackpos *= straight_ctx->kernel_rules_cnt;
       crackpos += device_param->innerloop_pos + il_pos;
     }
     else if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)
     {
-      crackpos += feed_pos;
+      crackpos += word_pos;
       crackpos *= combinator_ctx->combs_cnt;
       crackpos += device_param->innerloop_pos + il_pos;
     }
     else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
     {
-      crackpos += feed_pos;
+      crackpos += word_pos;
       crackpos *= mask_ctx->bfs_cnt;
       crackpos += device_param->innerloop_pos + il_pos;
+    }
+    else
+    {
+      // The three above amplify inside the launch, so a position there is the base word's times the
+      // width of that amplifier. A feed on its device engine has no width to multiply by, and counts
+      // its keyspace in base words, so the work item's own position is the position. The feed's host
+      // engine does not arrive here: it keeps ATTACK_KERN_STRAIGHT and the straight branch above
+      // already gives it the right position, with the rule count as the width.
+      //
+      // This is the last branch rather than a fourth test so that a kern with no amplifier reports
+      // its position rather than 0.
+
+      crackpos += word_pos;
     }
   }
 
@@ -502,7 +536,6 @@ static int debug_rule_from_feed (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
   if (generic_ctx->explain_enable == false) return 0;
-  if (generic_ctx->global_explain == NULL) return 0;
 
   const bool amp = (user_options_extra->attack_kern == ATTACK_KERN_PCFG);
 
@@ -514,15 +547,34 @@ static int debug_rule_from_feed (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
   const u32 *pool = (amp == true) ? generic_ctx->dev_pool : NULL;
 
-  // Where this candidate's base word sat in the feed's own keyspace. The batch being launched, plus
-  // the work item inside it, which is the same arithmetic build_crackpos () makes before it multiplies
-  // by whatever amplifies.
+  // Where this candidate's base word sat in the feed's own keyspace, which is the same position
+  // build_crackpos () starts from before it multiplies by whatever amplifies. Only a feed reaches
+  // here.
 
-  const u64 pos = device_param->words_off_launch + gidvid_to_feed_pos (device_param, gidvid);
+  const u128 pos = gidvid_to_word_pos (device_param, gidvid);
 
-  const int len = generic_ctx->global_explain (&((generic_ctx_t *) generic_ctx)->global_ctx, cell, pool, base, base_len, (amp == true) ? il_pos : 0, pos, (char *) debug_rule_buf, RP_PASSWORD_SIZE - 1);
+  const int len = generic_global_explain (hashcat_ctx, GENERIC_ROLE_BASE, cell, pool, base, base_len, (amp == true) ? il_pos : 0, pos, (char *) debug_rule_buf, RP_PASSWORD_SIZE - 1);
 
   if (len <= 0) return 0;
+
+  debug_rule_buf[len] = 0;
+
+  return len;
+}
+
+// A rule line of only spaces, or an AN"STR" with an empty string, compiles to no command, and
+// kernel_rule_to_cpu_rule () returns -1 for it. The word is left as it is, which is what ':' says.
+
+static int debug_rule_to_cpu_rule (u8 *debug_rule_buf, kernel_rule_t *kernel_rule)
+{
+  int len = kernel_rule_to_cpu_rule ((char *) debug_rule_buf, kernel_rule);
+
+  if (len < 0)
+  {
+    debug_rule_buf[0] = RULE_OP_MANGLE_NOOP;
+
+    len = 1;
+  }
 
   debug_rule_buf[len] = 0;
 
@@ -555,11 +607,7 @@ int build_debugdata (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
     // save rule
     if ((debug_mode == 1) || (debug_mode == 3) || (debug_mode == 4) || (debug_mode == 5))
     {
-      const int len = kernel_rule_to_cpu_rule ((char *) debug_rule_buf, &straight_ctx->kernel_rules_buf[pw_base->rule_idx]);
-
-      debug_rule_buf[len] = 0;
-
-      *debug_rule_len = len;
+      *debug_rule_len = debug_rule_to_cpu_rule (debug_rule_buf, &straight_ctx->kernel_rules_buf[pw_base->rule_idx]);
     }
 
     // save plain
@@ -576,7 +624,7 @@ int build_debugdata (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
   {
     pw_t pw;
 
-    const int rc = gidd_to_pw_t (hashcat_ctx, device_param, gidvid, &pw);
+    const int rc = plain_pw (hashcat_ctx, device_param, gidvid, &pw);
 
     if (rc == -1) return -1;
 
@@ -609,11 +657,7 @@ int build_debugdata (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
       }
       else
       {
-        const int len = kernel_rule_to_cpu_rule ((char *) debug_rule_buf, &straight_ctx->kernel_rules_buf[off]);
-
-        debug_rule_buf[len] = 0;
-
-        *debug_rule_len = len;
+        *debug_rule_len = debug_rule_to_cpu_rule (debug_rule_buf, &straight_ctx->kernel_rules_buf[off]);
       }
     }
 
@@ -669,6 +713,7 @@ int outfile_init (hashcat_ctx_t *hashcat_ctx)
   outfile_ctx->outfile_autohex = user_options->outfile_autohex;
   outfile_ctx->outfile_json    = user_options->outfile_json;
   outfile_ctx->is_fifo         = false;
+  outfile_ctx->write_failed    = false;
 
   // without -o the results go to stdout and there is no path to look at
 
@@ -713,15 +758,19 @@ void outfile_batch_begin (hashcat_ctx_t *hashcat_ctx)
   outfile_ctx->batch_depth++;
 }
 
-void outfile_batch_end (hashcat_ctx_t *hashcat_ctx)
+int outfile_batch_end (hashcat_ctx_t *hashcat_ctx)
 {
   outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
 
-  if (outfile_ctx->batch_depth == 0) return;
+  if (outfile_ctx->batch_depth == 0) return 0;
 
   outfile_ctx->batch_depth--;
 
-  if (outfile_ctx->batch_depth == 0) outfile_write_close (hashcat_ctx);
+  if (outfile_ctx->batch_depth > 0) return 0;
+
+  const int rc = outfile_write_close (hashcat_ctx);
+
+  return rc;
 }
 
 int outfile_write_open (hashcat_ctx_t *hashcat_ctx)
@@ -756,30 +805,58 @@ int outfile_write_open (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
-void outfile_write_close (hashcat_ctx_t *hashcat_ctx)
+// A line that cannot be written is lost, because a cracked hash goes to the terminal only when there
+// is no outfile, so a failed write ends the run with an error rather than letting it report success.
+// The file is named once, however many writes fail after the first.
+
+static int outfile_write_failed (hashcat_ctx_t *hashcat_ctx, const int err)
 {
   outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
 
-  if (outfile_ctx->fp.pfp == NULL) return;
+  if (outfile_ctx->write_failed == false)
+  {
+    const char *reason = (err == 0) ? "Write error" : strerror (err);
+
+    event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, reason);
+  }
+
+  outfile_ctx->write_failed = true;
+
+  return -1;
+}
+
+int outfile_write_close (hashcat_ctx_t *hashcat_ctx)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+
+  if (outfile_ctx->fp.pfp == NULL) return 0;
 
   // a batch closes it, not the write inside one
 
-  if (outfile_ctx->batch_depth > 0)
-  {
-    hc_fflush (&outfile_ctx->fp);
+  if (outfile_ctx->batch_depth > 0) return 0;
 
-    return;
-  }
+  // the lines since the last flush were only buffered, so a full disk shows here, and the error stays
+  // set on the handle when an earlier write failed
 
-  if (outfile_ctx->is_fifo == true)
-  {
-    hc_fflush (&outfile_ctx->fp);
-    return;
-  }
+  errno = 0;
+
+  hc_fflush (&outfile_ctx->fp);
+
+  const int err = errno;
+
+  int rc = 0;
+
+  if (hc_ferror (&outfile_ctx->fp) != 0) rc = outfile_write_failed (hashcat_ctx, err);
+
+  if (outfile_ctx->is_fifo == true) return rc;
 
   hc_unlockfile_warn (hashcat_ctx, &outfile_ctx->fp, outfile_ctx->filename, &outfile_ctx->lock_warned);
 
-  hc_fclose (&outfile_ctx->fp);
+  errno = 0;
+
+  if (hc_fclose (&outfile_ctx->fp) == -1) rc = outfile_write_failed (hashcat_ctx, errno);
+
+  return rc;
 }
 
 // The bounded appenders these used to define now live in src/shared.c, because potfile.c builds the
@@ -804,7 +881,7 @@ static int outfile_append_fmt (char *buf, const int len, const char *fmt, ...)
   return len + n;
 }
 
-int outfile_write (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int out_len, const unsigned char *plain_ptr, const u32 plain_len, const u64 crackpos, const unsigned char *username, const u32 user_len, const bool print_eol, char *tmp_buf)
+int outfile_write (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int out_len, const unsigned char *plain_ptr, const u32 plain_len, const u128 crackpos, const unsigned char *username, const u32 user_len, const bool print_eol, char *tmp_buf)
 {
   const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
   const hashes_t       *hashes       = hashcat_ctx->hashes;
@@ -966,7 +1043,9 @@ int outfile_write (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int ou
 
     if (outfile_format & OUTFILE_FMT_CRACKPOS)
     {
-      tmp_len = outfile_append_fmt (tmp_buf, tmp_len, "%" PRIu64, crackpos);
+      char crackpos_buf[U128_DEC_SIZE];
+
+      tmp_len = outfile_append_fmt (tmp_buf, tmp_len, "%s", u128_to_dec (crackpos_buf, crackpos));
     }
   }
 

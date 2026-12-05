@@ -28,7 +28,8 @@ bool  mask_starts_with_marker (const char *mask, const char marker);
 bool  mask_arg_ends_with_marker (const char *arg, const char marker);
 
 u32   hybrid_amp_mask (hashcat_ctx_t *hashcat_ctx, const u64 off, char *mask_buf);
-u32   hybrid_amp_rebuild (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u32 il_pos, u8 *out_buf, const u8 *base_buf, const u32 base_len);
+u32   hybrid_amp_rebuild (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u32 il_pos, u8 *out_buf, const u32 out_max, const u8 *base_buf, const u32 base_len);
+u32   hybrid_assemble_max (hashcat_ctx_t *hashcat_ctx, u8 *out_buf, const u32 out_max, const char *mask_buf, const u8 *base_buf, const u32 base_len, const u8 *word_buf, const u32 word_len);
 // Put one candidate together out of a mask and the words its markers name. Exported because
 // src/feeds/mask.c assembles the same candidate for a feed, and one implementation is what keeps a
 // feed and the attack it replaces from disagreeing about what a candidate looks like.
@@ -37,11 +38,22 @@ HC_PLUGIN_API u32 hybrid_assemble (hashcat_ctx_t *hashcat_ctx, u8 *out_buf, cons
 
 u32   mp_get_length (const char *mask, const u32 opts_type);
 
-// The one call that turns a position into a candidate, and the only part of the mask processor a
-// plugin may reach. src/feeds/feed_mask.c is the mask processor offered as a feed, so that -a 3 can
-// take rules without a second mask parser existing to disagree with this one.
+// The call that turns a position below 2^64 into a candidate, which a plugin may reach as well.
+// src/feeds/feed_mask.c is the mask processor offered as a feed, so that -a 3 can take rules without
+// a second mask parser existing to disagree with this one.
 
 HC_PLUGIN_API void sp_exec (u64 ctx, char *pw_buf, cs_t *root_css_buf, cs_t *markov_css_buf, u32 start, u32 stop);
+
+// sp_exec () for a position that can pass 2^64. The two share one walk. The mask feed reaches it,
+// because -a 3 given rules walks a mask past 2^64 as -a 3 without them does. The hybrid feed counts
+// its mask piece in a u64.
+
+HC_PLUGIN_API void sp_exec_u128 (const u128 ctx, char *pw_buf, const cs_t *root_css_buf, const cs_t *markov_css_buf, const u32 start, const u32 stop);
+
+// The right side of a split mask in the order the device walks it, for the core's own rebuild of a
+// candidate from its two offsets. Not for plugins, which see the mask whole.
+
+void sp_exec_r (u64 ctx, char *pw_buf, cs_t *root_css_buf, cs_t *markov_css_buf, u32 start, u32 stop);
 
 // The charsets a mask allows, one entry per position, for a feed that selects candidates by a mask
 // rather than producing them from one. css_buf has to hold 256 entries, which is the longest mask the
@@ -63,6 +75,7 @@ void  mask_ctx_lookup_report  (hashcat_ctx_t *hashcat_ctx);
 void  combi_ctx_lookup_report (hashcat_ctx_t *hashcat_ctx);
 
 int   mask_ctx_update_loop    (hashcat_ctx_t *hashcat_ctx);
+int   mask_ctx_check_arg      (hashcat_ctx_t *hashcat_ctx);
 int   mask_ctx_init           (hashcat_ctx_t *hashcat_ctx);
 void  mask_ctx_destroy        (hashcat_ctx_t *hashcat_ctx);
 int   mask_ctx_parse_maskfile (hashcat_ctx_t *hashcat_ctx);

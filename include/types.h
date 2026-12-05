@@ -105,6 +105,7 @@ typedef enum event_identifier
   EVENT_BACKEND_RUNTIMES_INIT_PRE  = 0x00000131,
   EVENT_BACKEND_DEVICES_INIT_POST  = 0x00000132,
   EVENT_BACKEND_DEVICES_INIT_PRE   = 0x00000133,
+  EVENT_BACKEND_RUNTIME_SLOW       = 0x00000134,
   EVENT_BITMAP_INIT_POST           = 0x00000010,
   EVENT_BITMAP_INIT_PRE            = 0x00000011,
   EVENT_BITMAP_FINAL_OVERFLOW      = 0x00000012,
@@ -164,6 +165,7 @@ typedef enum event_identifier
   EVENT_BACKEND_DEVICE_INIT_PRE    = 0x000000a4,
   EVENT_OUTCHECK_PREFLIGHT_POST    = 0x00000150,
   EVENT_OUTCHECK_PREFLIGHT_PRE     = 0x00000151,
+  EVENT_OUTCHECK_CRACKED           = 0x00000152,
   EVENT_OUTERLOOP_FINISHED         = 0x000000b0,
   EVENT_OUTERLOOP_MAINSCREEN       = 0x000000b1,
   EVENT_OUTERLOOP_STARTING         = 0x000000b2,
@@ -239,6 +241,7 @@ typedef enum mem_source
   MEM_SOURCE_EXTENSION = 3,   // CL_DEVICE_GLOBAL_FREE_MEMORY_AMD
   MEM_SOURCE_HWMON     = 4,   // the hardware monitor's used-memory reading
   MEM_SOURCE_PROBE     = 5,   // measured by allocating until it fails
+  MEM_SOURCE_DRM       = 6,   // DRM_XE_DEVICE_QUERY_MEM_REGIONS, the xe kernel driver's own VRAM accounting
 
 } mem_source_t;
 
@@ -424,7 +427,9 @@ typedef enum attack_mode
   ATTACK_MODE_HYBRID2     = 7,
   ATTACK_MODE_GENERIC     = 8,
   ATTACK_MODE_ASSOCIATION = 9,
+  ATTACK_MODE_PRINCE      = 10,
   ATTACK_MODE_HYBRID      = 12,
+  ATTACK_MODE_TOKENMASK   = 13,
   ATTACK_MODE_NONE        = 100
 
 } attack_mode_t;
@@ -452,12 +457,16 @@ typedef enum kern_run
   KERN_RUN_INIT2  = 5000,
   KERN_RUN_LOOP2P = 5999,
   KERN_RUN_LOOP2  = 6000,
+  KERN_RUN_INIT3  = 6001,
+  KERN_RUN_LOOP3P = 6999,
+  KERN_RUN_LOOP3  = 7000,
   KERN_RUN_AUX1   = 7001,
   KERN_RUN_AUX2   = 7002,
   KERN_RUN_AUX3   = 7003,
   KERN_RUN_AUX4   = 7004,
   KERN_RUN_AUX5   = 7005,
   KERN_RUN_AUX6   = 7006,
+  KERN_RUN_AUX7   = 7007,
 
 } kern_run_t;
 
@@ -473,9 +482,11 @@ typedef enum kern_run_mp
 // measured per kernel are arrays over this, so code that walks the kernels names a slot and the
 // backend in use decides which handle type that slot is read out of.
 //
-// The order is the order the kernels are created in. KERN_RUN_* above is what a module and the
-// cracking loop speak, and it keeps its own values, so kern_run_to_slot () is the one place the
-// two are tied together.
+// The order is the order the kernels are created in, except for the run siblings of the first
+// three slots, which sit at the end so that no bit above them moves. KERN_RUN_* above is what a
+// module and the cracking loop speak, and it keeps its own values, so kern_run_to_slot () is the
+// one place the two are tied together, with run_kernel_slot () choosing between a slot and its
+// run sibling.
 
 typedef enum hc_dev_kern
 {
@@ -490,6 +501,9 @@ typedef enum hc_dev_kern
   HC_DEV_KERN_INIT2,
   HC_DEV_KERN_LOOP2P,
   HC_DEV_KERN_LOOP2,
+  HC_DEV_KERN_INIT3,
+  HC_DEV_KERN_LOOP3P,
+  HC_DEV_KERN_LOOP3,
   HC_DEV_KERN_MP,
   HC_DEV_KERN_MP_L,
   HC_DEV_KERN_MP_R,
@@ -506,6 +520,10 @@ typedef enum hc_dev_kern
   HC_DEV_KERN_AUX4,
   HC_DEV_KERN_AUX5,
   HC_DEV_KERN_AUX6,
+  HC_DEV_KERN_AUX7,
+  HC_DEV_KERN_1R,
+  HC_DEV_KERN_2R,
+  HC_DEV_KERN_3R,
   HC_DEV_KERN_CNT,
 
 } hc_dev_kern_t;
@@ -538,6 +556,9 @@ typedef enum hc_dev_kern
 #define KERN_BIT_INIT2          (1ULL << HC_DEV_KERN_INIT2)
 #define KERN_BIT_LOOP2_PREPARE  (1ULL << HC_DEV_KERN_LOOP2P)
 #define KERN_BIT_LOOP2          (1ULL << HC_DEV_KERN_LOOP2)
+#define KERN_BIT_INIT3          (1ULL << HC_DEV_KERN_INIT3)
+#define KERN_BIT_LOOP3_PREPARE  (1ULL << HC_DEV_KERN_LOOP3P)
+#define KERN_BIT_LOOP3          (1ULL << HC_DEV_KERN_LOOP3)
 #define KERN_BIT_TM             (1ULL << HC_DEV_KERN_TM)
 #define KERN_BIT_AUX1           (1ULL << HC_DEV_KERN_AUX1)
 #define KERN_BIT_AUX2           (1ULL << HC_DEV_KERN_AUX2)
@@ -545,12 +566,13 @@ typedef enum hc_dev_kern
 #define KERN_BIT_AUX4           (1ULL << HC_DEV_KERN_AUX4)
 #define KERN_BIT_AUX5           (1ULL << HC_DEV_KERN_AUX5)
 #define KERN_BIT_AUX6           (1ULL << HC_DEV_KERN_AUX6)
+#define KERN_BIT_AUX7           (1ULL << HC_DEV_KERN_AUX7)
 
 // How many auxiliary slots exist, so the setup and the run walk them instead of naming each one.
-// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, a line in the
-// aux_kern_run tables in backend.c and selftest.c, and this count.
+// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, this count,
+// and the four lines in backend.c and selftest.c that the comment above aux_kern_run names.
 
-#define AUX_KERNEL_CNT 6
+#define AUX_KERNEL_CNT 7
 
 // The programs a device builds. The hashing kernels come out of the main one, the utility kernels
 // out of the shared one, and the mask processor and the amplifier each have their own. A program is
@@ -618,6 +640,8 @@ typedef enum hc_dev_buf
   HC_DEV_BUF_PCFG_CELLS,
   HC_DEV_BUF_PCFG_POOL,
   HC_DEV_BUF_PCFG_WMAP,
+  HC_DEV_BUF_SWEEP_BUF,
+  HC_DEV_BUF_GTABLE,
   HC_DEV_BUF_CNT,
 
 } hc_dev_buf_t;
@@ -647,6 +671,11 @@ typedef enum rule_functions
   RULE_OP_MANGLE_EXTRACT           = 'x',
   RULE_OP_MANGLE_OMIT              = 'O',
   RULE_OP_MANGLE_INSERT            = 'i',
+
+  // JtR's AN"STR", string STR at position N or at the end for N = z. Only the host reads it: the
+  // device gets it as one append, prepend or insert per byte.
+
+  RULE_OP_MANGLE_INSERT_STRING     = 'A',
   RULE_OP_MANGLE_OVERSTRIKE        = 'o',
   RULE_OP_MANGLE_TRUNCATE_AT       = '\'',
   RULE_OP_MANGLE_REPLACE           = 's',
@@ -690,6 +719,7 @@ typedef enum rule_functions
   RULE_OP_MANGLE_TO_HEX_LOWER      = 'h',
   RULE_OP_MANGLE_TO_HEX_UPPER      = 'H',
   RULE_OP_MANGLE_INSERT_EVERY      = 'v',
+  RULE_OP_MANGLE_REPLACE_NTH       = 'N',
 
 
   /* using character classes */
@@ -753,8 +783,8 @@ typedef enum opts_type
   OPTS_TYPE_PT_UPPER                 = (1ULL <<  2),
   OPTS_TYPE_PT_LOWER                 = (1ULL <<  3),
   OPTS_TYPE_PT_ADD01                 = (1ULL <<  4),
-  // Bit 5 held OPTS_TYPE_PT_ADD02, which no module ever set and nothing ever read, and then
-  // OPTS_TYPE_AUX5. Both are gone and the bit is free.
+  // Both salt iteration fields are plain loop counts that support a test-only cap.
+  OPTS_TYPE_ITERATION_OVERRIDE       = (1ULL <<  5),
   OPTS_TYPE_PT_ADD80                 = (1ULL <<  6),
   OPTS_TYPE_PT_ADDBITS14             = (1ULL <<  7),
   OPTS_TYPE_PT_ADDBITS15             = (1ULL <<  8),
@@ -780,16 +810,43 @@ typedef enum opts_type
   OPTS_TYPE_MT_HEX                   = (1ULL << 28), // mask is always in hex
   OPTS_TYPE_HASH_COPY                = (1ULL << 29),
   OPTS_TYPE_HASH_SPLIT               = (1ULL << 30),
+
+  // Optional binary input uses callbacks for files and the decoder for inline hashes.
+  OPTS_TYPE_BINARY_HASHFILE_DIRECT   = (1ULL << 31),
+
+  // One candidate per work group at an accel the module's tuning fixed. Under CUDA, whose runtime
+  // says how many work groups an SM holds, the backend drops a mostly empty last wave from it.
+  OPTS_TYPE_ACCEL_WHOLE_WAVES        = (1ULL << 32),
+
+  // The module supports the separate test-only scrypt N override.
+  OPTS_TYPE_SCRYPT_OVERRIDE          = (1ULL << 34),
+
+  // Use a lower hash list size threshold for decoders that do substantial work per record.
+  OPTS_TYPE_HASH_DECODE_EXPENSIVE    = (1ULL << 35),
+
+  // The mode multiplies the fixed secp256k1 base point G and wants the precomputed comb table
+  // (see secp256k1_comb.h) bound to the extra0 kernel buffer slot, uploaded once at device init.
+  // The slot is exclusive with the salt sweep, see the check in backend_session_begin ().
+  OPTS_TYPE_SECP256K1_GTABLE         = (1ULL << 36),
+
                                                      // like a hook12 kernel but without extra buffers.
                                                      // but unlike a hook kernel this kernel is called for every _loop iteration offset
   OPTS_TYPE_BINARY_HASHFILE          = (1ULL << 45),
   OPTS_TYPE_BINARY_HASHFILE_OPTIONAL = (1ULL << 46), // this allows us to not enforce the use of a binary file. requires OPTS_TYPE_BINARY_HASHFILE set to be effective.
   OPTS_TYPE_PT_ADD06                 = (1ULL << 47),
   OPTS_TYPE_KEYBOARD_MAPPING         = (1ULL << 48),
+  OPTS_TYPE_HOOK_SALT_PER_DIGEST     = (1ULL << 44), // hook_salt slots stay one per digest after salt grouping (default: one per salt)
   OPTS_TYPE_DEEP_COMP_KERNEL         = (1ULL << 49), // if we have to iterate through each hash inside the comp kernel, for example if each hash has to be decrypted separately
-  OPTS_TYPE_SUGGEST_KG               = (1ULL << 51), // suggest keep guessing for modules the user maybe wants to use --keep-guessing
 
-  // Bits 31 to 44 and bit 50 are free. They held the 16 flags that said which kernels a session
+  // The single-hash brute-force kernels have a sibling, m<type>_r04 to _r16, for a mask whose right
+  // side holds the low bytes of w0 fixed over a run of words. The backend picks it per mask. For
+  // little-endian modes, whose first position is the low byte of w0.
+  OPTS_TYPE_RUN_KERNEL               = (1ULL << 50),
+
+  OPTS_TYPE_SUGGEST_KG               = (1ULL << 51), // suggest keep guessing for modules the user maybe wants to use --keep-guessing
+  OPTS_TYPE_COMBI_PURE_SWAP          = (1ULL << 33), // the _a1-pure.cl kernel assembles the candidate honoring combs_mode (handles BASE_RIGHT), so -a 1 may pick the larger wordlist as the base word source
+
+  // Bits 36 to 43 are free. They held flags that said which kernels a session
   // runs, and those are a mask over hc_dev_kern_t now, read through hashconfig_t.kern_bits. A module
   // names the ones it provides in module_kern_bits (), and hashcat turns on _init, _loop and _comp
   // itself for a slow hash, which is what the removed INIT, LOOP and COMP flags did.
@@ -954,6 +1011,16 @@ typedef enum parser_rc
   PARSER_CRYPTOAPI_KERNELTYPE = -46,
   PARSER_CRYPTOAPI_KEYSIZE    = -47,
   PARSER_ZSTD_UNAVAILABLE     = -48,
+
+  PARSER_PKZIP_MEMBER_EMPTY       = -49,
+  PARSER_PKZIP_MEMBER_UNSUPPORTED = -50,
+  PARSER_PKZIP_MEMBER_INDEX       = -51,
+  PARSER_PKZIP_MEMBER_TOO_SHORT   = -52,
+  PARSER_ZLIB_UNAVAILABLE         = -53,
+
+  PARSER_SEVEN_ZIP_METHOD_UNSUPPORTED = -54,
+  PARSER_SEVEN_ZIP_TRUNCATED          = -55,
+
   PARSER_HAVE_ERRNO           = -100,
   PARSER_UNKNOWN_ERROR        = -255
 
@@ -1102,7 +1169,6 @@ typedef enum user_options_defaults
   SKIP                     = 0,
   SLOW_CANDIDATES          = false,
   SPEED_ONLY               = false,
-  SPIN_DAMP                = 0,
   STATUS                   = false,
   STATUS_JSON              = false,
   PIPELINE_STATS           = false,
@@ -1110,6 +1176,7 @@ typedef enum user_options_defaults
   STATUS_TIMER             = 10,
   STDIN_COUNT              = 0,
   STDIN_TIMEOUT_ABORT      = 120,
+  STDIN_TIMEOUT_FLUSH      = 0,
   STDOUT_FLAG              = false,
   USAGE                    = 0,
   USERNAME                 = false,
@@ -1148,11 +1215,13 @@ typedef enum user_options_map
   IDX_BRAIN_PORT                = 0xff0c,
   IDX_BRAIN_SERVER              = 0xff0d,
   IDX_BRAIN_SERVER_TIMER        = 0xff0e,
+  IDX_BRAIN_SERVER_DUMP_DIR     = 0xff92,
   IDX_BRAIN_SESSION             = 0xff0f,
   IDX_BRAIN_SESSION_WHITELIST   = 0xff10,
   #endif
   IDX_BYPASS_THRESHOLD          = 0xff84,
   IDX_BYPASS_DELAY              = 0xff85,
+  IDX_BYPASS_ETA                = 0xff91,
   IDX_COLOR_CRACKED             = 0xff59,
   IDX_BRIDGE_PARAMETER1         = 0xff80,
   IDX_BRIDGE_PARAMETER2         = 0xff81,
@@ -1224,6 +1293,7 @@ typedef enum user_options_map
   IDX_OUTFILE                   = 'o',
   IDX_POTFILE_DISABLE           = 0xff36,
   IDX_POTFILE_PATH              = 0xff37,
+  IDX_PROFILE_DIR               = 0xff94,
   IDX_PROGRESS_ONLY             = 0xff38,
   IDX_QUIET                     = 0xff39,
   IDX_REMOVE                    = 0xff3a,
@@ -1243,6 +1313,7 @@ typedef enum user_options_map
   IDX_RULE_BUF_R                = 'k',
   IDX_RUNTIME                   = 0xff43,
   IDX_CACHE_PATH                = 0xff88,
+  IDX_PLUGINS_DIR               = 0xff1b,
   IDX_SELF_TEST_DISABLE         = 0xff45,
   IDX_SEPARATOR                 = 'p',
   IDX_SESSION                   = 0xff46,
@@ -1250,13 +1321,13 @@ typedef enum user_options_map
   IDX_SKIP                      = 's',
   IDX_SLOW_CANDIDATES           = 'S',
   IDX_SPEED_ONLY                = 0xff48,
-  IDX_SPIN_DAMP                 = 0xff49,
   IDX_STATUS                    = 0xff4a,
   IDX_STATUS_JSON               = 0xff4b,
   IDX_STATUS_TIMER              = 0xff4c,
   IDX_STDOUT_FLAG               = 0xff4d,
   IDX_STDIN_COUNT               = 0xff8f,
   IDX_STDIN_TIMEOUT_ABORT       = 0xff4e,
+  IDX_STDIN_TIMEOUT_FLUSH       = 0xff93,
   IDX_TOTAL_CANDIDATES          = 0xff58,
   IDX_USERNAME                  = 0xff50,
   IDX_VERSION                   = 'V',
@@ -1309,6 +1380,20 @@ typedef enum brain_link_status
   BRAIN_LINK_STATUS_SENDING     = 1 << 2,
 
 } brain_link_status_t;
+
+// One connection to the brain server, held by one pipeline slot. The talking about the next batch
+// happens while the current one is still being launched, and the two cannot share a socket: the
+// protocol is a bare sequence of requests and replies with nothing to tell two of them apart.
+//
+// A commit is also client wide on the server. It promotes everything that connection has reserved
+// and looked up, so two slots on one connection would have the batch that has not run yet recorded
+// as tried by the batch that has.
+
+typedef struct brain_link
+{
+  int client_fd;
+
+} brain_link_t;
 #endif
 
 #ifdef _WIN
@@ -1468,6 +1553,16 @@ typedef struct hashes
   bool         radix_deduped;
   bool         radix_digests_reordered;
 
+  // the salts still to crack and what hashconfig->combined_len_max leaves for the password beside
+  // them, filled when the module sets that limit
+
+  u32          combined_salts_cnt;
+  u32          combined_salts_short;
+  u32          combined_salt_len_min;
+  u32          combined_salt_len_max;
+  u32          combined_pw_len_min;
+  u32          combined_pw_len_max;
+
 } hashes_t;
 
 typedef struct hashconfig
@@ -1509,6 +1604,10 @@ typedef struct hashconfig
 
   u32   salt_min;
   u32   salt_max;
+
+  // what password and salt may take together, where a kernel keeps both in one buffer, or 0
+
+  u32   combined_len_max;
 
   // hash count limit
 
@@ -1580,11 +1679,44 @@ typedef struct pw_pre
 
 #define PW_PIPE_SLOTS 2
 
+// Where a batch goes on from another position than the one it reached. A refill usually picks up
+// where the batch left off, but the brain skips the part of a chunk another client has already
+// covered, and with several devices the positions in between may have gone to another device. A
+// rejected word keeps its position but adds no candidate, so the candidate after it starts a run as
+// well. A crack is named by the position its candidate came from, so the batch keeps each such place.
+
+typedef struct pw_run
+{
+  u64  pws_idx;   // the first candidate that came from here
+  u128 words_off; // and its position in the keyspace
+
+} pw_run_t;
+
+// A batch can need a run for every candidate that follows a rejected word, so the table grows with the
+// batch instead of having a fixed size. It is allocated with the first run, so an attack without
+// rejects or gaps never holds one.
+
+typedef struct pw_runs
+{
+  pw_run_t *buf;
+  u32       cnt;
+  u32       max;
+
+} pw_runs_t;
+
 typedef struct pw_batch
 {
   pw_idx_t *pws_idx;
   u32      *pws_comp;
   u64       pws_cnt;
+
+  // The brain connection this slot talks over, see brain_link_t. The lookup buffers did not follow
+  // it in: there is one producer thread, so only one lookup is ever in flight and the one set the
+  // device holds is enough. A second producer would need them per slot as well.
+
+  #ifdef WITH_BRAIN
+  brain_link_t *brain_link;
+  #endif
 
   // The device engine's cells, one per candidate in this batch. They belong to the batch for the same
   // reason the candidates do: the next batch is built while this one runs.
@@ -1614,9 +1746,11 @@ typedef struct pw_batch
   // where this batch sits in the keyspace. The restore point may only advance past a batch that has
   // actually been launched, so the figures travel with the batch instead of with the device.
 
-  u64 words_off;
-  u64 words_fin;
-  u64 words_extra;
+  u128 words_off;
+  u128 words_fin;
+  u64  words_extra;
+
+  pw_runs_t runs;
 
   // A rejected word of a feed that amplifies cost a whole cell rather than one candidate, and this
   // holds what those cells came to, in candidates. The cell itself does not survive the rejection,
@@ -1633,6 +1767,29 @@ typedef struct cpt
   time_t    timestamp;
 
 } cpt_t;
+
+// One point on the curve of what is left against what has been spent. Both coordinates are read off
+// counters hashcat already keeps exactly, so a point is observed rather than estimated.
+
+typedef struct curve_point
+{
+  u128      progress;
+  u32       remaining;
+
+  // When the point was taken, which is what turns a window of seconds into a span of candidates.
+  // It is the running time of the attack in milliseconds, see status_get_msec_real (), which leaves
+  // out the time spent paused. The curve itself is in candidates and knows nothing about the clock.
+
+  double    msec_real;
+
+  // Whether this point lies on the curve this attack is walking. A run restarted on a list an
+  // earlier run already cracked re-walks those candidates with the answers sitting in the potfile,
+  // so until it cracks one of its own the remainder it reports was reached by candidates this run
+  // never spent. Such a point has the right x and somebody else's y, and fitting it tilts the line.
+
+  bool      on_curve;
+
+} curve_point_t;
 
 #define LINK_SPEED_COUNT 10000
 
@@ -1764,6 +1921,31 @@ typedef enum pipe_slot
 
 } pipe_slot_t;
 
+typedef struct kernel_exec_shape
+{
+  u64 num;
+  u64 threads;
+  u64 dimy;
+  u64 vector_width;
+  u64 items_per_candidate;
+  u64 shared_mem;
+
+} kernel_exec_shape_t;
+
+// The first init, loop and comp launch of one salt in a chunk, which for a fast hash is its one launch,
+// and the loop count of the loop launch. A salt keeps one for a chunk of the full step and one for a
+// shorter chunk.
+
+#define LAUNCH_SALT_KERNS 3
+#define LAUNCH_SALT_KINDS 2
+
+typedef struct launch_salt
+{
+  float us[LAUNCH_SALT_KERNS];
+  u32   loops;
+
+} launch_salt_t;
+
 typedef struct hc_device_param
 {
   // Per device, because a device thread books only its own launches. These used to be one set of
@@ -1859,6 +2041,8 @@ typedef struct hc_device_param
 
   int     at_rc;                // autotune rc
 
+  bool    at_warm;              // the kernel autotune times has just run, so a timing skips its warm-up launch
+
   int     vector_width;
 
   u32     kernel_wgs[HC_DEV_KERN_CNT];
@@ -1947,13 +2131,37 @@ typedef struct hc_device_param
   u64  size_tm;
   u64  size_kernel_params;
 
+  // What backend.c has sized for itself by the time it calls module_extra_buffer_size (), so a
+  // module fitting its own buffer to the device can see what is already spoken for. The ruleset is
+  // the term that dwarfs the rest, since a rule on the device is 128 bytes. The salt sweep buffer is
+  // not in it, because backend.c sizes that one further down.
+
+  u64  size_fixed;
+
+  // The same buffers as size_fixed, summed before the tuning-db block rather than before the extra
+  // buffer hook, for a module that sizes its launch in that block. size_fixed is not set yet there:
+  // backend.c fills it hundreds of lines later, and a module that read it would budget against zero
+  // and then be handed a launch the memory cannot serve.
+  //
+  // It is a second field rather than the same one moved, because the rules term can only be
+  // approximate this early. aligned_rules_cnt takes the larger of the rule count and
+  // kernel_loops_min, and the tuning db has not been read yet, so this uses the module's own
+  // kernel_loops_min. The two differ only where a tuning-db row raises that above the rule count,
+  // which is a ruleset small enough not to bind.
+
+  u64  size_fixed_pre;
+
   u64  extra_buffer_size;
 
   #ifdef WITH_BRAIN
   u64  size_brain_link_in;
   u64  size_brain_link_out;
 
-  int           brain_link_client_fd;
+  // One per pipeline slot, each pointed to by that slot. What follows stays per device: the status
+  // screen reports a device and not a slot, and one brain outage is one message however many links
+  // it took down.
+
+  brain_link_t  brain_link[PW_PIPE_SLOTS];
   bool          brain_link_reported;    // a failed link is retried per batch, so report an outage once
   link_speed_t  brain_link_recv_speed;
   link_speed_t  brain_link_send_speed;
@@ -2020,16 +2228,21 @@ typedef struct hc_device_param
 
   void    *h_tmps; // we need this only for bridges
 
-  u64     words_off;
+  u128    words_off;
 
   // Where the batch being launched starts. words_off above belongs to the producer, which is filling
   // the next batch while this one runs, so by the time a crack is reported it has already moved on.
   // A crack is booked at a position in the keyspace, so that position has to come from the batch and
   // not from wherever the producer happens to have got to.
 
-  u64     words_off_launch;
+  u128    words_off_launch;
 
-  u64     words_done;
+  // and where inside that batch it goes on from somewhere else, read from the batch while it runs
+
+  const pw_run_t *runs_launch_buf;
+  u32             runs_launch_cnt;
+
+  u128    words_done;
 
   u64     outerloop_pos;
 
@@ -2045,10 +2258,6 @@ typedef struct hc_device_param
   double  outerloop_msec;
   u64     outerloop_progress;
 
-  // The running total the pair above is made from.
-
-  double  outerloop_words;
-
   u64     innerloop_pos;
   u64     innerloop_left;
 
@@ -2063,13 +2272,69 @@ typedef struct hc_device_param
 
   // workaround cpu spinning
 
-  double  exec_us_prev[HC_DEV_KERN_CNT][EXPECTED_ITERATIONS];
+  // A float holds a launch time in microseconds closely enough, so the time and the loop count of a
+  // launch take eight bytes together. hc_device_param_t is allocated DEVICES_MAX times, and
+  // brain_feed () keeps one on its stack.
 
-  // this is "current" speed
+  float   exec_us_prev[HC_DEV_KERN_CNT][EXPECTED_ITERATIONS];
+  u32     exec_loops_prev[HC_DEV_KERN_CNT][EXPECTED_ITERATIONS];
+  kernel_exec_shape_t exec_us_prev_shape[HC_DEV_KERN_CNT];
+
+  // the last launch of each kernel in the current shape
+
+  float   exec_us_last[HC_DEV_KERN_CNT];
+  u32     exec_loops_last[HC_DEV_KERN_CNT];
+
+  // the kernels test many salts of the list in one launch, see module_salt_sweep ()
+
+  bool    salt_sweep;
+
+  // the live salts of the current sweep launch by position, staged on the host and uploaded by
+  // salt_sweep_launch ()
+
+  u32    *sweep_buf_host;
+
+  // how many salts were live when the session began, so autotune and the self-test cleanup see the
+  // count the attack runs with
+
+  u32     sweep_live_cnt;
+
+  // how many live salts one sweep launch tests: the group autotune tuned the launch for, the group the
+  // launches so far have room for, and the work of the launch that count was sized on, see
+  // salt_sweep_group ()
+
+  u32     sweep_group_tuned;
+  u32     sweep_group_cnt;
+  u64     sweep_group_work;
+
+  // a launch predicted from its salt, see launch_salt_t, and the launch size the records of each kind of
+  // chunk were taken at, in work items and in amplifier items per work item
+
+  launch_salt_t *launch_salt;
+
+  u32     launch_salt_cnt;
+  u64     launch_salt_num[LAUNCH_SALT_KINDS];
+  u32     launch_salt_il[LAUNCH_SALT_KINDS];
+
+  u32     launch_chunk;
+  u32     launch_chunk_kind;
+  float   launch_factor[LAUNCH_SALT_KERNS];
+  u32     launch_factor_chunk[LAUNCH_SALT_KERNS];
+
+  // the last launch of each kernel, for the next launch of the same salt in the same chunk
+
+  u32     launch_last_salt[LAUNCH_SALT_KERNS];
+  u32     launch_last_chunk[LAUNCH_SALT_KERNS];
+  u32     launch_last_loops[LAUNCH_SALT_KERNS];
+  float   launch_last_us[LAUNCH_SALT_KERNS];
+
+  // this is "current" speed. speed_words holds the base words of each launch in the ring, which
+  // --progress-only reports beside its time.
 
   u32     speed_pos;
   u64     speed_cnt[SPEED_CACHE];
   double  speed_msec[SPEED_CACHE];
+  double  speed_words[SPEED_CACHE];
   bool    speed_only_finish;
 
   hc_timer_t timer_speed;
@@ -2100,11 +2365,7 @@ typedef struct hc_device_param
   bool    has_subc;
   bool    has_bfe;
   bool    has_lop3;
-  bool    has_mov64;
-  bool    has_prmt;
   bool    has_shfw;
-
-  double  spin_damp;
 
   // How early the launch wait wakes up before a launch is expected to end, and the pinned host
   // memory a cracking launch uploads its parameters from and copies the crack count back into.
@@ -2155,6 +2416,11 @@ typedef struct hc_device_param
   u64     kernel_params_decompress_buf64[PARAMCNT];
 
   kernel_param_t kernel_param;
+
+  // the loop_phases and loop_lanes of the tune_variant_t that kernel_param.module_tune came from
+
+  u32     kernel_loop_phases;
+  u32     kernel_loop_lanes;
 
   // Indexed by hc_dev_buf_t. The pool parts are their own array because there are several of them
   // per run; the slot HC_DEV_BUF_PCFG_POOL is what carries their per-backend allocation metadata.
@@ -2256,6 +2522,16 @@ typedef struct hc_device_param
   dispatch_semaphore_t  metal_sema;
 
   mtl_library       metal_library[HC_DEV_PROGRAM_CNT];
+
+  // A program is built at the default optimization level, or at the size level when its module asks
+  // for it. A kernel the default level cannot build comes from a second library at the size level,
+  // built from the source and options kept here. See hc_mtlCreateKernel.
+
+  mtl_library       metal_library_size[HC_DEV_PROGRAM_CNT];
+  char             *metal_program_source[HC_DEV_PROGRAM_CNT];
+  char             *metal_program_options[HC_DEV_PROGRAM_CNT];
+  char             *metal_program_size_kernels[HC_DEV_PROGRAM_CNT];
+  bool              metal_program_opt_size[HC_DEV_PROGRAM_CNT];
 
   // The archive the compiled pipelines of a program are cached in, see hc_mtlArchiveOpen.
 
@@ -2363,6 +2639,25 @@ typedef struct kernel_build
 
 } kernel_build_t;
 
+// The runtime that backend setup is waiting on, for the watchdog in hashcat_session_init ().
+
+typedef enum backend_phase
+{
+  BACKEND_PHASE_NONE   = 0,
+  BACKEND_PHASE_CUDA   = 1,
+  BACKEND_PHASE_HIP    = 2,
+  BACKEND_PHASE_METAL  = 3,
+  BACKEND_PHASE_OPENCL = 4,
+
+} backend_phase_t;
+
+typedef struct backend_slow
+{
+  backend_phase_t phase;
+  u32             seconds;
+
+} backend_slow_t;
+
 typedef struct backend_ctx
 {
   kernel_build_t     *kernel_builds;
@@ -2372,6 +2667,9 @@ typedef struct backend_ctx
   hc_thread_cond_t    cond_kernel_build;
 
   bool                enabled;
+
+  backend_phase_t     init_phase;
+  bool                init_done;
 
   // global rc
 
@@ -2494,6 +2792,11 @@ typedef struct backend_ctx
 
   cl_device_type      opencl_device_types_filter;
 
+  // The fixed-base comb table of the secp256k1 raw-key modes, built once per session and
+  // uploaded to every device, see secp256k1_comb.h
+
+  u32                *secp256k1_gtable_host;
+
 } backend_ctx_t;
 
 // KERNEL_ACCEL_MAX bounds a per-multiprocessor multiplier, which is what kernel_accel means for a
@@ -2503,16 +2806,21 @@ typedef struct backend_ctx
 // launch, so the same number is a much smaller thing. A bridge whose unit is itself wide computes in
 // waves of its own width and wants many whole waves per launch, which can put its useful range in the
 // thousands, and 1024 would then express only the bottom few percent of it.
+//
+// A mode that sets OPTS_TYPE_MP_MULTI_DISABLE and OPTS_TYPE_THREAD_MULTI_DISABLE counts candidates in
+// kernel_accel as well. A memory-hard one can need tens of thousands of small candidates to fill a
+// large card, as scrypt does at r=1, and KERNEL_ACCEL_MAX_CANDIDATES is the ceiling for those.
 
 typedef enum kernel_workload
 {
-  KERNEL_ACCEL_MIN        = 1,
-  KERNEL_ACCEL_MAX        = 1024,
-  KERNEL_ACCEL_MAX_BRIDGE = 16384,
-  KERNEL_LOOPS_MIN        = 1,
-  KERNEL_LOOPS_MAX        = 1024,
-  KERNEL_THREADS_MIN      = 1,
-  KERNEL_THREADS_MAX      = 1024,
+  KERNEL_ACCEL_MIN            = 1,
+  KERNEL_ACCEL_MAX            = 1024,
+  KERNEL_ACCEL_MAX_BRIDGE     = 16384,
+  KERNEL_ACCEL_MAX_CANDIDATES = 65536,
+  KERNEL_LOOPS_MIN            = 1,
+  KERNEL_LOOPS_MAX            = 1024,
+  KERNEL_THREADS_MIN          = 1,
+  KERNEL_THREADS_MAX          = 1024,
 
 } kernel_workload_t;
 
@@ -2535,6 +2843,7 @@ typedef struct hm_attrs
   int od_version;
 
   bool buslanes_get_supported;
+  bool busgen_get_supported;
   bool corespeed_get_supported;
   bool fanspeed_get_supported;
   bool fanpolicy_get_supported;
@@ -2665,6 +2974,7 @@ typedef struct outfile_ctx
   bool    outfile_json;
   bool    is_fifo;
   bool    lock_warned;
+  bool    write_failed;
 
   char   *filename;
 
@@ -2689,6 +2999,7 @@ typedef struct potfile_ctx
 
   bool     enabled;
   bool     lock_warned;
+  bool     write_failed;
 
   char    *filename;
 
@@ -2738,6 +3049,14 @@ typedef struct pot_orig_line_entry
 
 } pot_orig_line_entry_t;
 
+// words_cur is the low half of the restore position. A host with the wide u128 writes the high half
+// into the argv slot, which every reader replaces with a pointer of its own after reading. Its
+// pointers are eight bytes, so words_cur_check fits the padding between argc and that slot. A 32-bit
+// host has neither field and no high half to write. See write_restore ().
+//
+// cwd is the fixed field of the file layout, and a working directory can be longer. The directory in
+// use is restore_ctx->cwd, see read_restore_cwd ().
+
 typedef struct restore_data
 {
   int  version;
@@ -2749,6 +3068,11 @@ typedef struct restore_data
   u64  words_cur;
 
   u32  argc;
+
+  #ifdef U128_WIDE
+  u32  words_cur_check;
+  #endif
+
   char **argv;
 
 } restore_data_t;
@@ -2782,11 +3106,31 @@ typedef struct restore_ctx
   char   *eff_restore_file;
   char   *new_restore_file;
 
+  // The working directory of the session, at its full length. It is this process's own until a restore
+  // file is read, and the one the file names after that.
+
+  char   *cwd;
+
   restore_data_t *rd;
 
   u32  dicts_pos_prev;
   u32  masks_pos_prev;
-  u64  words_cur_prev;
+  u128 words_cur_prev;
+
+  // The high half of the position the restore file holds, zero for a file without one.
+
+  u64  words_cur_hi;
+
+  // Set while writing the restore file keeps failing, so the error is reported once and not with
+  // every update. cycle_restore () runs about once a second.
+
+  bool write_failed;
+
+  // Set once this run has put a restore file of its own in place. Until then, a restore file at
+  // that path was left by an earlier session of the same name, and it is the only way back into
+  // that one.
+
+  bool written;
 
 } restore_ctx_t;
 
@@ -2819,6 +3163,7 @@ typedef struct out
   int    len;
   bool   write_failed;
   bool   always_ascii;
+  bool   autohex;
 
 } out_t;
 
@@ -2877,6 +3222,7 @@ typedef struct user_options
   bool         brain_server_timer_chgd;
   #endif
   bool         bypass_delay_chgd;
+  bool         bypass_eta_chgd;
   bool         bypass_threshold_chgd;
   bool         hash_mode_chgd;
   bool         identify;
@@ -2885,7 +3231,6 @@ typedef struct user_options
   bool         kernel_accel_chgd;
   bool         kernel_loops_chgd;
   bool         kernel_threads_chgd;
-  bool         spin_damp_chgd;
   bool         backend_vector_width_chgd;
   bool         outfile_chgd;
   bool         outfile_format_chgd;
@@ -2959,12 +3304,14 @@ typedef struct user_options
   bool         stdout_flag;
   bool         stdin_count_chgd;
   bool         stdin_timeout_abort_chgd;
+  bool         stdin_timeout_flush_chgd;
   bool         username;
   bool         version;
   bool         wordlist_autohex;
   #ifdef WITH_BRAIN
   char        *brain_host;
   char        *brain_password;
+  char        *brain_server_dump_dir;
   char        *brain_session_whitelist;
   #endif
   char        *bridge_parameter1;
@@ -2987,6 +3334,8 @@ typedef struct user_options
   char       **rp_files;
   char        *rp_gen_func_sel;
   char        *cache_path;
+  char        *profile_dir;
+  char        *plugins_dir;
   char        *separator;
   const char  *custom_charset_1;
   const char  *custom_charset_2;
@@ -3001,6 +3350,7 @@ typedef struct user_options
   const char  *rule_buf_l;
   const char  *rule_buf_r;
   const char  *session;
+  char        *session_alloc;
   char        *encrypt_with_pubkey;
   u32          attack_mode;
 
@@ -3030,6 +3380,7 @@ typedef struct user_options
   u32          brain_attack;
   #endif
   u32          bypass_delay;
+  u32          bypass_eta;
   u32          bypass_threshold;
   u32          debug_mode;
   u32          hwmon_temp_abort;
@@ -3042,7 +3393,6 @@ typedef struct user_options
   u32          kernel_loops;
   u32          kernel_threads;
   u32          markov_threshold;
-  u32          spin_damp;
   u32          backend_vector_width;
   u32          outfile_check_timer;
   u32          outfile_format;
@@ -3057,9 +3407,10 @@ typedef struct user_options
   u32          metal_compiler_runtime;
   u32          status_timer;
   u32          stdin_timeout_abort;
+  u32          stdin_timeout_flush;
   u32          usage;
-  u64          limit;
-  u64          skip;
+  u128         limit;
+  u128         skip;
   u64          stdin_count;
   bool         hash_copy;
 
@@ -3156,6 +3507,13 @@ typedef struct bitmap_ctx
 
 } bitmap_ctx_t;
 
+typedef struct folder_request
+{
+  bool  given;
+  char *profile_folder;
+
+} folder_request_t;
+
 typedef struct folder_config
 {
   char *cwd;
@@ -3164,7 +3522,18 @@ typedef struct folder_config
   char *cache_dir;
   char *session_dir;
   char *shared_dir;
+  char *plugins_dir;
   char *cpath_real;
+
+  // What a program asked for with hashcat_session_init_folders (). folder_config_destroy () keeps it,
+  // because a restore into another working directory sets the folders above up a second time.
+
+  folder_request_t request;
+
+  // The plugins folder the build was configured with (PLUGINS_FOLDER), or NULL for a build without
+  // one. Owned by the caller, never freed, and kept across folder_config_destroy () like request.
+
+  const char *plugins_folder;
 
 } folder_config_t;
 
@@ -3187,6 +3556,13 @@ typedef struct outcheck_ctx
   char *root_directory;
 
 } outcheck_ctx_t;
+
+typedef struct outcheck_cracked
+{
+  u32 digests;
+  u32 files;
+
+} outcheck_cracked_t;
 
 typedef struct straight_ctx
 {
@@ -3264,7 +3640,7 @@ typedef struct mask_lookup
   u32   round;      // masks_pos of the round that reached it
   char  mask[0x400]; // as wide as mf_t's, so no mask a maskfile can hold is truncated
 
-  u64   word;       // the -s value, counted from the start of the queue
+  u128  word;       // the -s value, counted from the start of the queue
   u64   amp;        // where in that base word's cell the candidate sits
   u64   amp_cnt;    // how wide the cell is, which is 1 when -s counts candidates
 
@@ -3312,7 +3688,7 @@ typedef struct combi_lookup
   u32   round;
   char  mask[0x400];
 
-  u64   word;       // the -s value, counted from the start of the queue
+  u128  word;       // the -s value, counted from the start of the queue
   u64   amp;        // where in that base word's cell the candidate sits
   u64   amp_cnt;    // how wide the cell is
 
@@ -3341,9 +3717,17 @@ typedef struct mask_ctx
 
   // How many candidates this round's mask holds, which is what the mask feed reports as its
   // keyspace. bfs_cnt is the part of the mask the device generates and is not the same number: it
-  // is a suffix of the mask, and under the feed there is no device side at all.
+  // is a suffix of the mask, and under the feed there is no device side at all. It is 128 bits wide
+  // because the mask feed is -a 3 given rules, and -a 3 takes a mask past 2^64.
 
-  u64    feed_keyspace;
+  u128   feed_keyspace;
+
+  // How many consecutive right words share the low bytes of w0, which is what a mode's run kernels
+  // hoist work on: the product of the charset sizes of the right positions above those bytes, and
+  // the mask of those bytes. Both are zero for a mode without run kernels.
+
+  u32    bfs_run;
+  u32    bfs_run_mask;
 
   cs_t  *css_buf;
   u32    css_cnt;
@@ -3396,6 +3780,12 @@ typedef struct mask_ctx
   u32    masks_cnt;
   u32    masks_avail;
 
+  // Prefix sums of the per mask keyspaces, sized once at init: entry i is the queue's work
+  // before round i, entry masks_cnt is the whole queue. Read by the status thread, so it is
+  // built once and never written again.
+
+  u128  *masks_prefix_cnt;
+
   char  *mask;
 
   mf_t  *mfs;
@@ -3420,9 +3810,8 @@ typedef struct generic_global_ctx
   char  *profile_dir;
   char  *cache_dir;
 
-  // Where hashcat keeps the files it ships. A feed that carries data of its own finds it here, the
-  // same way the frontend finds the feed itself: shared_dir/feeds is what was searched to load this
-  // plugin, so shared_dir/<something> is where anything shipped beside it lives.
+  // Where hashcat keeps the files it ships. A feed that carries data of its own finds it here: the
+  // data stays with the shared files even when the plugin itself loads from the plugins folder.
 
   char  *shared_dir;
 
@@ -3467,7 +3856,8 @@ typedef struct generic_global_ctx
   // by whatever the mean lost to rounding, and the total a run is measured against is short with it.
   // A feed that already knows the exact number says it here and the multiplication is not used.
   //
-  // Zero means the feed did not say, and the mean stands.
+  // Zero means the feed did not say, and the mean stands. A total that can pass 2^64 goes in
+  // dev_total_u128 at the end of this struct instead.
 
   u64 dev_total;
 
@@ -3543,13 +3933,19 @@ typedef struct generic_global_ctx
 
   void  *gbldata; // super generic
 
+  // dev_total at full width. Zero means the feed did not say, and where a feed sets both, this one is
+  // read. It comes after every field a feed was built against before it existed, so their offsets
+  // stay where those feeds expect them.
+
+  u128 dev_total_u128;
+
 } generic_global_ctx_t;
 
 typedef struct generic_thread_ctx
 {
-  // A failure inside thread_init (), thread_term (), thread_next () or thread_seek () is reported
-  // here and not in the global context, because those four run on one device thread each and a
-  // shared flag would let one device's failure speak for all of them.
+  // A failure inside thread_init (), thread_term (), thread_next () or the seek, thread_seek () or
+  // thread_seek_u128 (), is reported here and not in the global context, because those four run on
+  // one device thread each and a shared flag would let one device's failure speak for all of them.
 
   bool   error;
   char   error_msg[256];
@@ -3577,6 +3973,12 @@ typedef int  (*GENERIC_THREAD_NEXT_DEV) (generic_global_ctx_t *, generic_thread_
 typedef int  (*GENERIC_GLOBAL_EXPLAIN)  (generic_global_ctx_t *, const pcfg_cell_t *, const u32 *, const u8 *, const int, const u32, const u64, char *, const int);
 typedef bool (*GENERIC_THREAD_SEEK)     (generic_global_ctx_t *, generic_thread_ctx_t *, const u64);
 typedef bool (*GENERIC_GLOBAL_DEV_INIT) (generic_global_ctx_t *, const u32 **, u64 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, pcfg_cell_t *);
+
+typedef u128 (*GENERIC_GLOBAL_KEYSPACE_U128) (generic_global_ctx_t *, generic_thread_ctx_t **, void *);
+typedef bool (*GENERIC_THREAD_SEEK_U128)     (generic_global_ctx_t *, generic_thread_ctx_t *, const u128);
+typedef int  (*GENERIC_GLOBAL_EXPLAIN_U128)  (generic_global_ctx_t *, const pcfg_cell_t *, const u32 *, const u8 *, const int, const u32, const u128, char *, const int);
+
+typedef u128 (*GENERIC_GLOBAL_DEV_CANDS)     (generic_global_ctx_t *, const u128);
 
 // What a live feed instance is for. A run can hold one of each, and that is what lets -a 1 be
 // expressed without a second reader: its amplifier is a wordlist too, so the number of amplifier
@@ -3649,6 +4051,20 @@ typedef struct generic_ctx
   GENERIC_THREAD_NEXT_DEV  thread_next_dev;
   GENERIC_GLOBAL_EXPLAIN   global_explain;
 
+  // Optional even for a device engine feed, and NULL where the feed does not export it. See
+  // global_dev_cands () in feed.h.
+
+  GENERIC_GLOBAL_DEV_CANDS global_dev_cands;
+
+  // The 128-bit forms of global_keyspace (), thread_seek () and global_explain (). A feed that exports
+  // the first two has u128_enable set, is driven through these instead, and has no u64 forms loaded.
+
+  GENERIC_GLOBAL_KEYSPACE_U128 global_keyspace_u128;
+  GENERIC_THREAD_SEEK_U128     thread_seek_u128;
+  GENERIC_GLOBAL_EXPLAIN_U128  global_explain_u128;
+
+  bool u128_enable;
+
   bool autohex_enable;
   bool iconv_enable;
   bool rules_enable;
@@ -3697,8 +4113,10 @@ typedef struct generic_ctx
   // What the feed said its keyspace is, in base words, before any amplifier is applied. It cannot be
   // finished here: -a 6 and -a 7 amplify with the mask, and the mask is only sized once per round, in
   // mask_ctx_update_loop. So the number is kept and straight_ctx_update_loop finishes it.
+  //
+  // It is held at full width whichever form the feed counted in, see generic_global_keyspace ().
 
-  u64 keyspace;
+  u128 keyspace;
 
 } generic_ctx_t;
 
@@ -3707,9 +4125,44 @@ typedef struct cpt_ctx
   bool enabled;
 
   cpt_t     *cpt_buf;
-  int        cpt_pos;
   time_t     cpt_start;
   u64        cpt_total;
+
+  // The curve the recovered count follows against the candidates spent, and the fit over it. It
+  // lives here because it answers for the same line of the status view, and because one array does
+  // not earn a context of its own.
+
+  curve_point_t *curve_buf;
+  int            curve_cnt;
+
+  // The fit over those points. The share of the ever crackable digests found by a given point is
+  // taken as a normal distribution over the logarithm of the candidates spent, which for a fixed
+  // floor is a straight line through the probit of that share. curve_have says there is a line.
+
+  u32            curve_total;
+  u32            curve_never;
+  double         curve_inter;
+  double         curve_slope;
+  bool           curve_have;
+
+  // What the residuals say about that line: the scatter of the points about it, the mean and the
+  // spread of their x, and how many carry it. Those four give the standard error of anything read
+  // off the line, which is what decides whether a figure is worth printing rather than a threshold
+  // written into the source.
+
+  double         curve_s;
+  double         curve_xbar;
+  double         curve_sxx;
+  int            curve_n;
+
+  // The widest and narrowest floor whose fit this data cannot tell apart from the best one, which
+  // is the ceiling's own error bar. curve_bounded says the search bounded the floor at all: an exact
+  // fit admits no rival, so the pair below is then the whole searched range and says nothing.
+
+  bool           curve_bounded;
+
+  u32            curve_never_lo;
+  u32            curve_never_hi;
 
 } cpt_ctx_t;
 
@@ -3784,6 +4237,11 @@ typedef struct hashcat_status
   double      guess_mod_percent;
   char       *guess_charset;
   int         guess_mask_length;
+
+  // How many rules the attack applies to each base word, after chaining several rule files and
+  // after dropping the ones that do not convert. 0 when it applies none.
+
+  u32         guess_rules_count;
   char       *session;
   #ifdef WITH_BRAIN
   int         brain_session;
@@ -3805,29 +4263,46 @@ typedef struct hashcat_status
   u32         digests_done_pot;
   u32         digests_done_zero;
   u32         digests_done_new;
+  u32         digests_done_attack;
   double      digests_percent;
   double      digests_percent_new;
+  double      digests_percent_attack;
+  int         recovered_est_min;
+  int         recovered_est_hour;
+  int         recovered_est_day;
+  u32         recovered_limit;
+  double      recovered_limit_percent;
   u32         salts_cnt;
   u32         salts_done;
   double      salts_percent;
   int         progress_mode;
   double      progress_finished_percent;
-  u64         progress_cur;
-  u64         progress_cur_relative_skip;
-  u64         progress_done;
-  u64         progress_end;
-  u64         progress_end_relative_skip;
-  u64         progress_ignore;
-  u64         progress_rejected;
+  u128        progress_cur;
+  u128        progress_cur_relative_skip;
+  u128        progress_done;
+  u128        progress_end;
+  u128        progress_end_relative_skip;
+  u128        progress_ignore;
+  u128        progress_rejected;
   double      progress_rejected_percent;
   #ifdef WITH_BRAIN
-  u64         brain_rejects_attacks;
+  u128        brain_rejects_attacks;
   u64         brain_rejects_hashes;
   #endif
-  u64         progress_restored;
-  u64         progress_skip;
-  u64         restore_point;
-  u64         restore_total;
+  u128        progress_restored;
+  u128        progress_skip;
+
+  // The queue-wide counterparts of progress_end, progress_cur and the two time_estimated strings.
+  // queue_keyspace is zero when the run has no mask queue whose keyspace is known, and the other
+  // three then carry nothing either.
+
+  u128        queue_keyspace;
+  u128        queue_progress_done;
+  char       *queue_time_estimated_absolute;
+  char       *queue_time_estimated_relative;
+
+  u128        restore_point;
+  u128        restore_total;
   double      restore_percent;
   int         cpt_cur_min;
   int         cpt_cur_hour;
@@ -3852,6 +4327,16 @@ typedef struct hashcat_status
 
 } hashcat_status_t;
 
+// A keyspace count the core holds but cannot state: a feed whose word count is unknown, or a product
+// or sum that did not fit the type. It is the largest value of the type. A product or sum that could
+// reach this value is checked. One that overflows is set to KEYSPACE_UNSIZED rather than wrapped. A
+// count that lands on exactly this value reads as unsized, which needs a contrived queue of masks.
+//
+// A feed reports the same state as GENERIC_KEYSPACE_UNKNOWN, or as GENERIC_KEYSPACE_UNKNOWN_U128 when it
+// counts in 128 bits. The core turns either into this one where it reads the feed.
+
+#define KEYSPACE_UNSIZED ((u128) ~((u128) 0))
+
 typedef struct status_ctx
 {
   /**
@@ -3861,6 +4346,11 @@ typedef struct status_ctx
   bool accessible;
 
   u32  devices_status;
+
+  // An exhausted round with more of the queue after it holds its final status back, and the next
+  // round to start takes the job over. outer_loop prints it if no later round starts.
+
+  bool finished_pending;
 
   /**
    * full (final) status snapshot
@@ -3903,11 +4393,11 @@ typedef struct status_ctx
    * workload
    */
 
-  u64  words_off;               // used by dispatcher; get_work () as offset; attention: needs to be redone on in restore case!
-  u64  words_cur;               // used by dispatcher; the different to words_cur_next is that this counter guarantees that the work from zero to this counter has been actually computed
+  u128 words_off;               // used by dispatcher; get_work () as offset; attention: needs to be redone on in restore case!
+  u128 words_cur;               // used by dispatcher; the different to words_cur_next is that this counter guarantees that the work from zero to this counter has been actually computed
                                 // has been finished actually, can be used for restore point therefore
-  u64  words_base;              // the unamplified max keyspace
-  u64  words_cnt;               // the amplified max keyspace
+  u128 words_base;              // the unamplified max keyspace
+  u128 words_cnt;               // the amplified max keyspace
 
   // What the producer of this round knows its unamplified keyspace to be.
   //
@@ -3917,7 +4407,7 @@ typedef struct status_ctx
   // division recovers the wrong number from a saturated product. A producer that knows the base says
   // so here and the division is not consulted. Zero means it did not, which is every mask.
 
-  u64  words_base_given;
+  u128 words_base_given;
 
   // -i and a mask file are a queue of rounds, and the queue is one keyspace. --skip and --limit
   // address the queue, so each round takes its own share of that window rather than applying the
@@ -3925,21 +4415,28 @@ typedef struct status_ctx
   // into the queue the rounds before this one already got, unamplified and amplified, and --keyspace
   // is what they are for once the queue has been walked.
 
-  u64  words_walk_base;
-  u64  words_walk_cnt;
+  u128 words_walk_base;
+  u128 words_walk_cnt;
+
+  // The keyspace of the whole queue of masks, summed by mask_ctx_queue_keyspace () before the first
+  // round runs, so that the status screen can measure the run against the whole mask file rather
+  // than against the round in progress. Zero means there is no queue of masks or it could not be
+  // sized, and KEYSPACE_UNSIZED that the sum did not fit.
+
+  u128 words_queue_cnt;
 
   // This round's share of the window, both positions in the round's own keyspace. words_limit is
   // zero when the round runs to its own end, which is what --limit not being given means.
 
-  u64  words_skip;
-  u64  words_limit;
+  u128 words_skip;
+  u128 words_limit;
 
   // Where a seek is taking the run, once the devices it stopped have wound down. Only the position is
   // kept, because everything the run counts is a function of it and seek_apply () writes the rest
   // from the position alone.
 
   bool seek_pending;
-  u64  seek_target;
+  u128 seek_target;
 
   // How far the next press of a seek key moves, which way the run of presses is going, and when the
   // last one arrived. A held key repeats and each repeat moves further than the last, so one press
@@ -3954,9 +4451,9 @@ typedef struct status_ctx
    * progress
    */
 
-  u64 *words_progress_done;     // progress number of words done     per salt
-  u64 *words_progress_rejected; // progress number of words rejected per salt
-  u64 *words_progress_restored; // progress number of words restored per salt
+  u128 *words_progress_done;     // progress number of words done     per salt
+  u128 *words_progress_rejected; // progress number of words rejected per salt
+  u128 *words_progress_restored; // progress number of words restored per salt
 
   #ifdef WITH_BRAIN
   // words_progress_rejected mixes every reason a candidate was dropped, so it cannot answer "how much
@@ -3964,11 +4461,13 @@ typedef struct status_ctx
   // are independent: ATTACKS skips a keyspace position another client already reserved, HASHES drops
   // a candidate the brain has seen before whatever position it came from.
 
-  u64 brain_rejects_attacks;
-  u64 brain_rejects_hashes;
+  u128 brain_rejects_attacks;
+  u64  brain_rejects_hashes;
   #endif
 
   int bypass_digests_done_new;  // --bypass-threshold cracked counter
+
+  u32 attack_digests_done_new;  // digests_done_new when the current queue item started
 
   /**
    * timer
@@ -3984,6 +4483,8 @@ typedef struct status_ctx
 
   time_t timer_bypass_start;
   time_t timer_bypass_cur;
+
+  bool bypass_eta_checked;      // --bypass-eta decides once per queue item
 
   hc_timer_t timer_running;     // timer on current dict
   hc_timer_t timer_paused;      // timer on current dict
@@ -4298,6 +4799,28 @@ typedef struct module_option
 
 } module_option_t;
 
+// One way a module can run its kernels, see module_tune_variants (). module_tune is what the kernel
+// reads from kernel_param->module_tune, and kernel_accel the candidates the variant launches with.
+// loop_phases names the loop phases whose kernels module_tune governs, bit 0 for loop_prepare and
+// loop, bit 1 for loop2_prepare and loop2, bit 2 for loop3_prepare and loop3, and autotune times the
+// loop kernel of the first of them. loop_lanes is how many work items one candidate takes in those
+// loop kernels, where several candidates share a work group, and 0 keeps the whole work group per
+// candidate that OPTS_TYPE_THREAD_MULTI_DISABLE gives. loop_launches is how many launches of that
+// loop kernel one candidate's whole run costs, the other kernels it needs counted as their share of
+// that, so that the time of one launch makes a speed.
+
+typedef struct tune_variant
+{
+  u32    module_tune;
+  u32    kernel_accel;
+  u32    loop_phases;
+  u32    loop_lanes;
+  double loop_launches;
+
+} tune_variant_t;
+
+#define TUNE_VARIANTS_MAX 128
+
 typedef struct module_ctx
 {
   size_t      module_context_size;
@@ -4363,6 +4886,10 @@ typedef struct module_ctx
   u64         (*module_tmp_size)                (const hashconfig_t *, const user_options_t *, const user_options_extra_t *);
   bool        (*module_warmup_disable)          (const hashconfig_t *, const user_options_t *, const user_options_extra_t *);
 
+  u32         (*module_combined_len_max)        (const hashconfig_t *, const user_options_t *, const user_options_extra_t *);
+  u32         (*module_combined_len_pw)         (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const u32);
+  u32         (*module_combined_len_salt)       (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const salt_t *, const void *);
+
   int         (*module_hash_binary_count)       (const hashes_t *);
   int         (*module_hash_binary_parse)       (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, hashes_t *);
   int         (*module_hash_binary_save)        (const hashes_t *, const u32, const u32, char **);
@@ -4381,6 +4908,7 @@ typedef struct module_ctx
   u64         (*module_extra_tmp_size)          (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hashes_t *);
   char       *(*module_jit_build_options)       (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hashes_t *, const hc_device_param_t *);
   bool        (*module_jit_cache_disable)       (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hashes_t *, const hc_device_param_t *);
+  bool        (*module_salt_sweep)              (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hashes_t *, const hc_device_param_t *);
   u32         (*module_deep_comp_kernel)        (const hashes_t *, const u32, const u32);
   int         (*module_hash_init_selftest)      (const hashconfig_t *, hash_t *);
 
@@ -4394,6 +4922,8 @@ typedef struct module_ctx
   int         (*module_build_plain_postprocess) (const hashconfig_t *, const hashes_t *, const void *, const u32 *, const size_t, const int, u32 *, const size_t);
 
   bool        (*module_unstable_warning)        (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hc_device_param_t *);
+
+  u32         (*module_tune_variants)           (const hashconfig_t *, const user_options_t *, const user_options_extra_t *, const hashes_t *, const hc_device_param_t *, tune_variant_t *, const u32);
 
   bool        (*module_potfile_custom_check)    (const hashconfig_t *, const hash_t *, const hash_t *, const void *);
 
@@ -4473,6 +5003,11 @@ typedef struct hook_thread_param
 
   bool salt_per_pw;
   u64  pws_pos;
+
+  // The candidates the thread passed over because the run was stopping, which keep whatever their
+  // hook entries held before.
+
+  u64  skipped;
 
 } hook_thread_param_t;
 

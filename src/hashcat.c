@@ -247,6 +247,45 @@ static int inner2_autotune (hashcat_ctx_t *hashcat_ctx, thread_param_t *threads_
   return 0;
 }
 
+#ifdef WITH_BRAIN
+// The brain reserves ranges of the keyspace in u64 positions, on the wire and in the server's
+// database, so a round whose positions pass 2^64 cannot share its work that way. Deduplicating
+// candidates does not depend on positions, so --brain-client-features 1 works for any keyspace.
+//
+// This stops the run rather than skipping the round. --keyspace runs without the brain and cannot
+// skip what this check skips, so a skip would shift every later round away from the positions a
+// chunk cut from --keyspace addresses.
+
+static int inner2_brain_check (hashcat_ctx_t *hashcat_ctx, const rc_final_t round_error)
+{
+  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (user_options->brain_client == false) return 0;
+
+  if ((user_options->brain_client_features & BRAIN_CLIENT_FEATURE_ATTACKS) == 0) return 0;
+
+  if (u128_fits_u64 (status_ctx->words_base) == true) return 0;
+
+  // A u128 feed that cannot count itself is not capped at 2^64 the way a u64 feed is, so its
+  // positions can pass what the brain reserves without any keyspace saying so. inner2_loop () caps
+  // its base, so it is told apart by its count, which stays unsized.
+
+  if (status_ctx->words_cnt == KEYSPACE_UNSIZED)
+  {
+    event_log_error (hashcat_ctx, "The keyspace is unknown and can pass 2^64 positions, which a brain cannot reserve. Use --brain-client-features 1.");
+  }
+  else
+  {
+    event_log_error (hashcat_ctx, "The keyspace passes 2^64 positions, which a brain cannot reserve. Use --brain-client-features 1.");
+  }
+
+  status_set_rc_error (hashcat_ctx, round_error);
+
+  return -1;
+}
+#endif
+
 // inner2_loop iterates through wordlists, then calls kernel execution
 
 static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
@@ -268,7 +307,13 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   status_ctx->run_thread_level1 = true;
   status_ctx->run_thread_level2 = true;
 
-  status_ctx->devices_status = STATUS_INIT;
+  // How the round before this one ended, which a mask passed over for its length hands on, see below.
+
+  const u32 devices_status_prev = status_ctx->devices_status;
+
+  // A quit is kept for the check ahead of autotune, see outer_loop ().
+
+  if (status_ctx->devices_status != STATUS_ABORTED) status_ctx->devices_status = STATUS_INIT;
 
   logfile_generate_subid (hashcat_ctx);
 
@@ -295,6 +340,8 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     status_progress_reset (hashcat_ctx);
 
     status_ctx->msec_paused = 0;
+
+    status_ctx->attack_digests_done_new = hashcat_ctx->hashes->digests_done_new;
   }
 
   status_ctx->words_off = 0;
@@ -318,7 +365,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
     restore_data_t *rd = restore_ctx->rd;
 
-    status_ctx->words_off = rd->words_cur;
+    status_ctx->words_off = u128_join (restore_ctx->words_cur_hi, rd->words_cur);
     status_ctx->words_cur = status_ctx->words_off;
 
     restored = true;
@@ -337,7 +384,23 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   status_ctx->words_base_given = 0;
 
-  if (mask_ctx_update_loop (hashcat_ctx) == -1) return 0;
+  // A mask passed over for its length, which mask_ctx_update_loop () counts in lookup.skipped, is a
+  // round that never starts, so the queue stands as the round before it left it. Left in STATUS_INIT,
+  // a queue whose last mask is passed over would end as an error, because EVENT_OUTERLOOP_FINISHED
+  // turns STATUS_INIT into STATUS_ERROR, and would keep its restore file. A queue that runs no round
+  // at all does end that way, and so does a mask that fails for any other reason. Only STATUS_INIT is
+  // replaced, because a quit, a runtime limit or a crack that another thread set meanwhile stands.
+
+  const u32 masks_skipped = mask_ctx->lookup.skipped;
+
+  if (mask_ctx_update_loop (hashcat_ctx) == -1)
+  {
+    const bool passed_over = (mask_ctx->lookup.skipped > masks_skipped);
+
+    if ((passed_over == true) && (status_ctx->devices_status == STATUS_INIT)) status_ctx->devices_status = devices_status_prev;
+
+    return 0;
+  }
 
   // A mask that failed only skips its round, so its error code must not outlive the next round that
   // does run. It is still set at the end when no round ran after it. A bridge unit that failed before
@@ -365,13 +428,84 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   const bool base_given = ((status_ctx->words_base_given > 0) && (user_options->slow_candidates == false));
 
-  status_ctx->words_base = (base_given == true) ? status_ctx->words_base_given : (status_ctx->words_cnt / amplifier_cnt);
+  if (base_given == true)
+  {
+    status_ctx->words_base = status_ctx->words_base_given;
+  }
+  else if (status_ctx->words_cnt == KEYSPACE_UNSIZED)
+  {
+    status_ctx->words_base = KEYSPACE_UNSIZED;
+  }
+  else
+  {
+    status_ctx->words_base = status_ctx->words_cnt / amplifier_cnt;
+  }
+
+  // The feed check below caps an unknown base for the run, at 2^64-1 for a u64 feed. The queue sum
+  // reads this flag instead, so --keyspace refuses an unknown count on every host.
+
+  const bool base_unsized = (status_ctx->words_base == KEYSPACE_UNSIZED);
+
+  // A round whose feed base this run cannot address is skipped with this error, the same way as a
+  // mask whose keyspace overflows. The queue then goes on with its other rounds, and --keyspace counts
+  // the same rounds a run walks.
+
+  const rc_final_t round_error = (mask_ctx->mask_from_file == true) ? RC_FINAL_ERROR_TASK : RC_FINAL_ERROR_COMMAND;
+
+  // A feed addresses its base words with u64 positions, or with u128 ones when it exports
+  // thread_seek_u128 (), see feed.h. A u64 feed whose count is unknown reaches as far as its positions
+  // go, so a --skip or a restore point past that is refused below as past the keyspace, and a base it
+  // states past 2^64 skips the round.
+  //
+  // A u128 feed is held to what the run can number instead. A crack position and the restored progress
+  // are a base word times what amplifies it, so a round whose stated base gives more candidates than a
+  // u128 holds is skipped, as a mask past 2^128 is. An unknown count reaches only as far as those
+  // products fit. On a 32-bit host a u128 is a u64 and the limit is 2^64.
+
+  if (user_options_extra->base_source == BASE_SOURCE_FEED)
+  {
+    const bool feed_u128 = hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE].u128_enable;
+
+    bool reachable = true;
+
+    if (feed_u128 == true)
+    {
+      if (status_ctx->words_cnt == KEYSPACE_UNSIZED) status_ctx->words_base = MIN (status_ctx->words_base, KEYSPACE_UNSIZED / amplifier_cnt);
+
+      if ((status_ctx->words_base_given > 0) && (status_ctx->words_cnt == KEYSPACE_UNSIZED)) reachable = false;
+    }
+    else
+    {
+      if (status_ctx->words_cnt == KEYSPACE_UNSIZED) status_ctx->words_base = MIN (status_ctx->words_base, (u128) UINT64_MAX);
+
+      if (u128_fits_u64 (status_ctx->words_base_given) == false) reachable = false;
+    }
+
+    if (reachable == false)
+    {
+      #ifdef U128_WIDE
+      const char *limit = (feed_u128 == true) ? "2^128 candidates" : "2^64 base words";
+      #else
+      const char *limit = (feed_u128 == true) ? "2^64 candidates" : "2^64 base words";
+      #endif
+
+      event_log_error (hashcat_ctx, "The keyspace passes %s, which this attack cannot address. Split the wordlist or the mask.", limit);
+
+      status_set_rc_error (hashcat_ctx, round_error);
+
+      return 0;
+    }
+  }
+
+  #ifdef WITH_BRAIN
+  if (inner2_brain_check (hashcat_ctx, round_error) == -1) return -1;
+  #endif
 
   // Where this round sits in the queue, and how much longer the queue is now. A mask that was skipped
   // for being too short or too long returned above and adds nothing, which is right: it is not part
   // of the keyspace and --keyspace must not count it.
 
-  const u64 walk_first = status_ctx->words_walk_base;
+  const u128 walk_first = status_ctx->words_walk_base;
 
   // --lookup answered in this round's own numbering, because that is the only numbering the round's
   // tables know. --skip addresses the queue, so the answer is moved into the queue's here, where how
@@ -391,15 +525,17 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   }
 
   // How much the whole queue holds, summed as each round of it is sized. A round that cannot be counted
-  // reports UINT64_MAX, which is hashcat's way of saying more than a u64 holds, and adding anything to
-  // that wraps. The status line then measures the progress against a total smaller than itself:
-  // -a 9 with phases=rules,pcfg and -r rules/best66.rule reported 2528130 of 65999.
+  // reports KEYSPACE_UNSIZED. A sum that passes what the type holds is set to KEYSPACE_UNSIZED as well,
+  // and adding to it keeps it there. A wrapped sum would measure the progress against a total smaller
+  // than itself, such as 2528130 of 65999 for -a 9 with phases=rules,pcfg and -r rules/best66.rule.
 
-  const bool walk_base_over = overflow_check_u64_add (status_ctx->words_walk_base, status_ctx->words_base);
-  const bool walk_cnt_over  = overflow_check_u64_add (status_ctx->words_walk_cnt,  status_ctx->words_cnt);
+  const bool cnt_unsized = (status_ctx->words_cnt == KEYSPACE_UNSIZED);
 
-  status_ctx->words_walk_base = (walk_base_over == true) ? UINT64_MAX : (status_ctx->words_walk_base + status_ctx->words_base);
-  status_ctx->words_walk_cnt  = (walk_cnt_over  == true) ? UINT64_MAX : (status_ctx->words_walk_cnt  + status_ctx->words_cnt);
+  const bool walk_base_over = (base_unsized == true) || (overflow_check_u128_add (status_ctx->words_walk_base, status_ctx->words_base) == true);
+  const bool walk_cnt_over  = (cnt_unsized  == true) || (overflow_check_u128_add (status_ctx->words_walk_cnt,  status_ctx->words_cnt)  == true);
+
+  status_ctx->words_walk_base = (walk_base_over == true) ? KEYSPACE_UNSIZED : (status_ctx->words_walk_base + status_ctx->words_base);
+  status_ctx->words_walk_cnt  = (walk_cnt_over  == true) ? KEYSPACE_UNSIZED : (status_ctx->words_walk_cnt  + status_ctx->words_cnt);
 
   // --keyspace answers for the whole queue, so every round is sized and none of them is run. The
   // total is reported once the queue has been walked, by outer_loop.
@@ -509,7 +645,9 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
     if (device_id == -1) return -1;
 
-    if (generic_ctx_base_discard (hashcat_ctx, device_id, status_ctx->words_off) == -1) return -1;
+    // A pipe cannot count itself, so the position is within u64, see the feed check above.
+
+    if (generic_ctx_base_discard (hashcat_ctx, device_id, u128_lo (status_ctx->words_off)) == -1) return -1;
   }
   else if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
   {
@@ -524,19 +662,24 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
     const u32 salts_cnt = hashes->salts_cnt;
 
-    const u64 rounds = (salts_cnt > 0) ? (status_ctx->words_off / salts_cnt) : 0;
-    const u32 extra  = (salts_cnt > 0) ? (u32) (status_ctx->words_off % salts_cnt) : 0;
+    const u128 rounds = (salts_cnt > 0) ? (status_ctx->words_off / salts_cnt) : 0;
+    const u32  extra  = (salts_cnt > 0) ? (u32) (status_ctx->words_off % salts_cnt) : 0;
 
     for (u32 i = 0; i < salts_cnt; i++)
     {
-      const u64 done = rounds + ((i < extra) ? 1 : 0);
+      const u128 done = rounds + ((i < extra) ? 1 : 0);
 
       status_ctx->words_progress_restored[i] = done * amplifier_cnt;
     }
   }
   else
   {
-    const u64 progress_restored = status_ctx->words_off * amplifier_cnt;
+    // A round whose candidates do not fit a u128 never gets here: mpsp.c refuses such a mask, and the
+    // feed check above such a feed.
+
+    bool overflow = false;
+
+    const u128 progress_restored = user_options_extra_base_cands (hashcat_ctx, status_ctx->words_off, &overflow);
 
     for (u32 i = 0; i < hashes->salts_cnt; i++)
     {
@@ -550,6 +693,19 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     user_options->brain_attack = brain_compute_attack (hashcat_ctx);
   }
   #endif
+
+  // A quit while this round was set up ends it ahead of autotune, which looks at no run flag. This
+  // round and the loops above it raised some of the run flags again, so they are cleared once more,
+  // or every later round of a queue would be set up only to end here as well.
+
+  if (status_ctx->devices_status == STATUS_ABORTED)
+  {
+    myabort (hashcat_ctx);
+
+    logfile_sub_msg ("STOP");
+
+    return 0;
+  }
 
   /**
    * limit kernel loops by the amplification count we have from:
@@ -655,6 +811,8 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     hc_timer_set (&status_ctx->timer_running);
 
     time (&status_ctx->runtime_start);
+
+    status_ctx->bypass_eta_checked = false;
   }
 
   const time_t runtime_start = status_ctx->runtime_start;
@@ -665,7 +823,16 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   if (round_continues == false) EVENT (EVENT_CRACKER_STARTING);
 
-  status_ctx->devices_status = STATUS_RUNNING;
+  // This round prints a final status of its own, so the one the round before it held back is no
+  // longer due.
+
+  status_ctx->finished_pending = false;
+
+  // A quit during autotune, or one sent from the EVENT_CRACKER_STARTING handler, has cleared the run
+  // flags already, and the threads below stop at once. The round has to end as aborted, not as
+  // exhausted.
+
+  if (status_ctx->devices_status != STATUS_ABORTED) status_ctx->devices_status = STATUS_RUNNING;
 
   // A status snapshot taken between rounds borrows its strings from hashcat_status_final, and
   // status_status_destroy () reads this flag to decide whether to free them. The keypress and monitor
@@ -760,6 +927,22 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     myabort_finish (hashcat_ctx);
   }
 
+  // A bypass ends the round and not the queue, and bypass () clears both requests, so a checkpoint or
+  // a finish seen here was asked for after it. It stops the queue all the same, and the run has to
+  // end as stopped by it rather than as bypassed, which would read as having run out.
+
+  if (status_ctx->devices_status == STATUS_BYPASS)
+  {
+    if ((status_ctx->checkpoint_shutdown == true) || (status_ctx->checkpoint_taken == true))
+    {
+      myabort_checkpoint (hashcat_ctx);
+    }
+    else if (status_ctx->finish_shutdown == true)
+    {
+      myabort_finish (hashcat_ctx);
+    }
+  }
+
   if ((status_ctx->devices_status != STATUS_CRACKED)
    && (status_ctx->devices_status != STATUS_ERROR)
    && (status_ctx->devices_status != STATUS_ABORTED)
@@ -778,7 +961,8 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     // therefore, they will end up (if no other error occurred) as STATUS_EXHAUSTED.
     // however, that can create confusion in hashcats RC, because exhausted translates to RC = 1.
     // but then having RC = 1 does not match our exception if we use for speed-only and progress-only.
-    // to get hashcat to return RC = 0 we have to set it to CRACKED or BYPASS
+    // to get hashcat to return RC = 0 we set it to BYPASS, which hashcat_session_execute () maps to 0
+    // for these two options only
     // note: other options like --show, --left, --benchmark, --keyspace, --backend-info, etc.
     // do not reach this section of the code, they've returned already with rc 0.
 
@@ -827,7 +1011,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   {
     event_log_error (hashcat_ctx, "All compute devices were lost during this attack, so nothing was computed.");
 
-    status_ctx->devices_status = STATUS_ERROR;
+    myerror (hashcat_ctx);
   }
 
   // update some timer
@@ -870,15 +1054,22 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   // crack that finished the hash list, an abort and a quit all end the run here, and each of them
   // wants the final status printed rather than swallowed.
   //
-  // inner1_loop is what actually decides to run the next round, and it decides on run_main_level3.
-  // Asking the same question the same way is what keeps a round from being the last one silently.
+  // A queue of rounds, the masks of --increment or of a mask file as much as the phases of -a 9
+  // splitting its own hash file, is one run and ends with one final status, as those phases always
+  // did. A wrapper reading --machine-readable otherwise saw STATUS 5 after the first length of an
+  // --increment run and took the task for finished. The status is held rather than dropped, because
+  // the next round may never start: --limit can end the window inside the queue, and a mask can be
+  // passed over for its length.
+  //
+  // inner1_loop and outer_loop decide on run_main_level3 and run_main_level2 whether to run the next
+  // round. Asking the same question the same way is what keeps a round from being the last one silently.
 
-  bool round_follows = false;
+  const bool dict_follows = (straight_ctx->dicts_pos + 1 < straight_ctx->dicts_cnt);
+  const bool mask_follows = (mask_ctx->masks_pos     + 1 < mask_ctx->masks_cnt);
 
-  if (user_options_extra->association_autosplit == true)
-  {
-    round_follows = ((status_ctx->run_main_level3 == true) && (status_ctx->devices_status == STATUS_EXHAUSTED) && (straight_ctx->dicts_pos + 1 < straight_ctx->dicts_cnt));
-  }
+  const bool round_follows = (status_ctx->run_main_level3 == true) && (status_ctx->run_main_level2 == true) && (status_ctx->devices_status == STATUS_EXHAUSTED) && ((dict_follows == true) || (mask_follows == true));
+
+  status_ctx->finished_pending = round_follows;
 
   if (round_follows == false) EVENT (EVENT_CRACKER_FINISHED);
 
@@ -901,7 +1092,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   if (induct_ctx->induction_dictionaries_cnt == 0)
   {
-    induct_ctx_scan (hashcat_ctx);
+    if (induct_ctx_scan (hashcat_ctx) == -1) return -1;
 
     bool induct_stop = false;
 
@@ -942,7 +1133,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
       // induct_ctx_scan () owns the previous scan now, strings included
 
-      induct_ctx_scan (hashcat_ctx);
+      if (induct_ctx_scan (hashcat_ctx) == -1) return -1;
     }
   }
 
@@ -1082,7 +1273,11 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   user_options_t       *user_options        = hashcat_ctx->user_options;
   user_options_extra_t *user_options_extra  = hashcat_ctx->user_options_extra;
 
-  status_ctx->devices_status = STATUS_INIT;
+  // myabort () marks a quit in devices_status, and the session acts on it between the startup phases
+  // below, none of which looks at a run flag. A status set over it here would leave the quit to be
+  // noticed only once the attack starts.
+
+  if (status_ctx->devices_status != STATUS_ABORTED) status_ctx->devices_status = STATUS_INIT;
 
   //status_ctx->run_main_level1   = true;
   status_ctx->run_main_level2   = true;
@@ -1098,10 +1293,15 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   EVENT (EVENT_HASHCONFIG_PRE);
 
+  // Every reason hashconfig_init () fails for has already been logged by the time it returns, and
+  // three earlier callers see the same failure first: user_options_check_files (), bridges_init ()
+  // and autodetect. So a reason that reaches this call is one only this call can see, which means
+  // the hash-mode is not what is wrong with it. Naming the mode here sent the reader after the
+  // wrong thing. The mode is named where a missing module ends the run instead, in
+  // user_options_check_files ().
+
   if (hashconfig_init (hashcat_ctx) == -1)
   {
-    event_log_error (hashcat_ctx, "Invalid hash-mode '%u' selected.", user_options->hash_mode);
-
     outer_loop_destroy (hashcat_ctx);
 
     return -1;
@@ -1220,6 +1420,9 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     {
       event_log_error (hashcat_ctx, "No hashes loaded.");
 
+      event_log_advice (hashcat_ctx, "The format this hash-mode expects is shown by --hash-info -m %d, and docs/hashcat-example-hashes.md has an example hash for every hash-mode.", user_options->hash_mode);
+      event_log_advice (hashcat_ctx, NULL);
+
       status_set_rc_error (hashcat_ctx, (hashes->hashlist_mode == HL_MODE_ARG) ? RC_FINAL_ERROR_COMMAND : RC_FINAL_ERROR_TASK);
 
       outer_loop_destroy (hashcat_ctx);
@@ -1254,11 +1457,21 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
       loopback_write_open (hashcat_ctx);
     }
 
-    potfile_remove_parse (hashcat_ctx);
+    // a potfile that exists but cannot be read would otherwise have its hashes cracked again and
+    // appended a second time
+
+    const int rc_potfile = potfile_remove_parse (hashcat_ctx);
 
     if (user_options->loopback == true)
     {
       loopback_write_close (hashcat_ctx);
+    }
+
+    if (rc_potfile == -1)
+    {
+      outer_loop_destroy (hashcat_ctx);
+
+      return -1;
     }
 
     EVENT (EVENT_POTFILE_REMOVE_PARSE_POST);
@@ -1303,11 +1516,11 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
       return -1;
     }
 
-    outfile_write_close (hashcat_ctx);
+    const int rc_outfile = outfile_write_close (hashcat_ctx);
 
     outer_loop_destroy (hashcat_ctx);
 
-    return 0;
+    return rc_outfile;
   }
 
   if (user_options->left == true)
@@ -1323,11 +1536,11 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
       return -1;
     }
 
-    outfile_write_close (hashcat_ctx);
+    const int rc_outfile = outfile_write_close (hashcat_ctx);
 
     outer_loop_destroy (hashcat_ctx);
 
-    return 0;
+    return rc_outfile;
   }
 
   /**
@@ -1382,6 +1595,17 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     outer_loop_destroy (hashcat_ctx);
 
     return 0;
+  }
+
+  /**
+   * a potfile that cannot take a crack stops the run before the kernels are built
+   */
+
+  if (potfile_write_check (hashcat_ctx) == -1)
+  {
+    outer_loop_destroy (hashcat_ctx);
+
+    return -1;
   }
 
   /**
@@ -1667,6 +1891,17 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   }
 
   /**
+   * the key of --encrypt-with-pubkey, against the longest password this hash mode and attack report
+   */
+
+  if (pubkey_ctx_check_size (hashcat_ctx) == -1)
+  {
+    outer_loop_destroy (hashcat_ctx);
+
+    return -1;
+  }
+
+  /**
    * status progress init; needs hashes that's why we have to do it here and separate from status_ctx_init
    */
 
@@ -1688,6 +1923,12 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
    */
 
   EVENT (EVENT_POTFILE_NUM_CRACKED);
+
+  /**
+   * take over the restore file name from an earlier session of the same name
+   */
+
+  restore_keep_earlier (hashcat_ctx);
 
   /**
    * the bridge this hash mode selects
@@ -1742,6 +1983,16 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   EVENT (EVENT_BRIDGES_SALT_POST);
 
+  // A quit while the hashes were loaded and the attack was set up. The kernel builds below can take
+  // minutes on a cold cache.
+
+  if (status_ctx->devices_status == STATUS_ABORTED)
+  {
+    outer_loop_destroy (hashcat_ctx);
+
+    return 0;
+  }
+
   /**
    * inform the user
    */
@@ -1780,6 +2031,17 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   }
 
   EVENT (EVENT_BACKEND_SESSION_POST);
+
+  // A quit during the kernel builds, which nothing interrupts, ends the session once they are done.
+
+  if (status_ctx->devices_status == STATUS_ABORTED)
+  {
+    backend_session_destroy (hashcat_ctx);
+
+    outer_loop_destroy (hashcat_ctx);
+
+    return 0;
+  }
 
   /**
    * create self-test threads
@@ -1855,9 +2117,18 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
       }
     }
 
-    status_ctx->devices_status = STATUS_INIT;
+    if (status_ctx->devices_status != STATUS_ABORTED) status_ctx->devices_status = STATUS_INIT;
 
     EVENT (EVENT_SELFTEST_FINISHED);
+  }
+
+  if (status_ctx->devices_status == STATUS_ABORTED)
+  {
+    backend_session_destroy (hashcat_ctx);
+
+    outer_loop_destroy (hashcat_ctx);
+
+    return 0;
   }
 
   /**
@@ -1973,6 +2244,20 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   status_ctx->words_walk_base = 0;
   status_ctx->words_walk_cnt  = 0;
 
+  status_ctx->finished_pending = false;
+
+  // Restored into a later round of a queue: the rounds before it ran in the session being
+  // restored, and what they held is part of the queue's progress. The walk that measures the
+  // queue starts at this round, so the sum of the rounds before it is seeded here, the same sum
+  // mask_ctx_queue_keyspace () reports for the whole queue. Only words_walk_cnt is seeded: it is
+  // advanced by words_cnt, which counts candidates the way masks_prefix_cnt does, while
+  // words_walk_base advances by words_base, which counts base words.
+
+  if ((mask_ctx->masks_pos > 0) && (mask_ctx->masks_prefix_cnt != NULL))
+  {
+    status_ctx->words_walk_cnt = mask_ctx->masks_prefix_cnt[mask_ctx->masks_pos];
+  }
+
   int rc_outer = 0;
 
   if (mask_ctx->masks_cnt)
@@ -1996,17 +2281,50 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     if (round_failed (hashcat_ctx, inner1_loop (hashcat_ctx)) == -10) rc_outer = -10;
   }
 
+  // A round held its final status back for one that never started, because --limit ended the window
+  // or the remaining masks were passed over. That round was the last, so its status is due now.
+
+  if (status_ctx->finished_pending == true)
+  {
+    status_ctx->finished_pending = false;
+
+    EVENT (EVENT_CRACKER_FINISHED);
+  }
+
   // --keyspace answers for the whole queue and the queue has now been walked, so this is the earliest
   // the answer exists. One number, whether the queue held one round or fifty, which is what lets
-  // --skip and --limit address it.
+  // --skip and --limit address it. A skipped round leaves the sum of the rounds that can run. An
+  // aborted walk has no answer.
 
-  if (user_options->keyspace == true)
+  if ((user_options->keyspace == true) && (status_ctx->devices_status != STATUS_ABORTED))
   {
     status_ctx->words_base = status_ctx->words_walk_base;
     status_ctx->words_cnt  = status_ctx->words_walk_cnt;
 
-    EVENT (EVENT_CALCULATED_WORDS_BASE);
-    EVENT (EVENT_CALCULATED_WORDS_CNT);
+    // A count that cannot be stated is an error rather than a number. Printing the largest value would
+    // hand a controller a keyspace to cut chunks from that does not exist. --lookup prints neither
+    // figure, so neither check applies to it.
+
+    const bool asks_base = (user_options->lookup == NULL) && (user_options->total_candidates == false);
+    const bool asks_cnt  = (user_options->lookup == NULL) && (user_options->total_candidates == true);
+
+    const bool unsized_base = (asks_base == true) && (status_ctx->words_base == KEYSPACE_UNSIZED);
+    const bool unsized_cnt  = (asks_cnt  == true) && (status_ctx->words_cnt  == KEYSPACE_UNSIZED);
+
+    if (unsized_base == true) event_log_error (hashcat_ctx, "The keyspace cannot be stated.");
+    if (unsized_cnt  == true) event_log_error (hashcat_ctx, "The number of candidates cannot be stated.");
+
+    if ((unsized_base == true) || (unsized_cnt == true))
+    {
+      status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
+
+      rc_outer = -1;
+    }
+    else
+    {
+      EVENT (EVENT_CALCULATED_WORDS_BASE);
+      EVENT (EVENT_CALCULATED_WORDS_CNT);
+    }
   }
 
   // --lookup borrows --keyspace to have every round sized, and answers here for the same reason
@@ -2036,9 +2354,10 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   EVENT (EVENT_INNERLOOP1_FINISHED);
 
-  // finalize potfile
+  // finalize potfile. zlib writes the end of a gzip potfile only now, so this can still fail after
+  // every crack was reported, and the run must not then end as if it had succeeded.
 
-  potfile_write_close (hashcat_ctx);
+  if (potfile_write_close (hashcat_ctx) == -1) myerror (hashcat_ctx);
 
   // finalize backend session
 
@@ -2161,6 +2480,69 @@ void hashcat_destroy (hashcat_ctx_t *hashcat_ctx)
   memset (hashcat_ctx, 0, sizeof (hashcat_ctx_t));
 }
 
+// A broken driver can leave a runtime call that never returns, and the startup then waits on
+// "Please be patient" with nothing to say which runtime it is. Once a runtime has taken longer than
+// a working one does, this names it and the option that leaves it out.
+
+static const u32 BACKEND_WATCHDOG_SEC = 60;
+
+static HC_THREAD_FUNC thread_backend_watchdog (void *p)
+{
+  hashcat_ctx_t *hashcat_ctx = (hashcat_ctx_t *) p;
+
+  const backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+
+  backend_phase_t phase = BACKEND_PHASE_NONE;
+
+  u32 slices = 0;
+
+  bool warned = false;
+
+  while (backend_ctx->init_done == false)
+  {
+    usleep (100000);
+
+    if (backend_ctx->init_phase != phase)
+    {
+      phase  = backend_ctx->init_phase;
+      slices = 0;
+      warned = false;
+
+      continue;
+    }
+
+    slices++;
+
+    if (warned == true) continue;
+
+    if (phase == BACKEND_PHASE_NONE) continue;
+
+    const bool overdue = (slices >= (BACKEND_WATCHDOG_SEC * 10));
+
+    if (overdue == false) continue;
+
+    warned = true;
+
+    backend_slow_t slow;
+
+    slow.phase   = phase;
+    slow.seconds = BACKEND_WATCHDOG_SEC;
+
+    EVENT_DATA (EVENT_BACKEND_RUNTIME_SLOW, &slow, sizeof (slow));
+  }
+
+  return 0;
+}
+
+static void backend_watchdog_stop (hashcat_ctx_t *hashcat_ctx, const bool watchdog, hc_thread_t *watchdog_thr)
+{
+  backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+
+  backend_ctx->init_done = true;
+
+  if (watchdog == true) hc_thread_wait (1, watchdog_thr);
+}
+
 int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder, const char *shared_folder, int argc, char **argv, const int comptime)
 {
   user_options_t *user_options = hashcat_ctx->user_options;
@@ -2220,7 +2602,7 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
    * restore
    */
 
-  if (restore_ctx_init (hashcat_ctx, argc, argv) == -1) return -1;
+  if (restore_ctx_init (hashcat_ctx, argc, argv, install_folder, shared_folder) == -1) return -1;
 
   // --restore has printed the command line the restore file holds and nothing else may run. Stopping
   // here rather than further down is the point: user_options_preprocess has not run, so nothing has
@@ -2351,6 +2733,12 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
   if (user_options_check_files (hashcat_ctx) == -1) return -1;
 
   /**
+   * A mask on the command line is parsed before the backend is set up and the hashes are loaded
+   */
+
+  if (mask_ctx_check_arg (hashcat_ctx) == -1) return -1;
+
+  /**
    * Load bridge a bit too early actually, but we need to know the unit count so we can automatically configure virtualization for the user
    */
 
@@ -2371,9 +2759,25 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
    * Init backend library loader
    */
 
+  backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+
+  backend_ctx->init_phase = BACKEND_PHASE_NONE;
+  backend_ctx->init_done  = false;
+
+  hc_thread_t watchdog_thr;
+
+  const bool watchdog = hc_thread_create_ok (watchdog_thr, thread_backend_watchdog, hashcat_ctx);
+
   EVENT (EVENT_BACKEND_RUNTIMES_INIT_PRE);
 
-  if (backend_ctx_init (hashcat_ctx) == -1) return -1;
+  const int rc_backend_init = backend_ctx_init (hashcat_ctx);
+
+  if (rc_backend_init == -1)
+  {
+    backend_watchdog_stop (hashcat_ctx, watchdog, &watchdog_thr);
+
+    return -1;
+  }
 
   EVENT (EVENT_BACKEND_RUNTIMES_INIT_POST);
 
@@ -2383,7 +2787,11 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
 
   EVENT (EVENT_BACKEND_DEVICES_INIT_PRE);
 
-  if (backend_ctx_devices_init (hashcat_ctx, comptime) == -1) return -1;
+  const int rc_devices_init = backend_ctx_devices_init (hashcat_ctx, comptime);
+
+  backend_watchdog_stop (hashcat_ctx, watchdog, &watchdog_thr);
+
+  if (rc_devices_init == -1) return -1;
 
   EVENT (EVENT_BACKEND_DEVICES_INIT_POST);
 
@@ -2396,6 +2804,27 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
   // done
 
   return 0;
+}
+
+// hashcat_session_init () picks the installed or the portable layout by comparing install_folder with
+// the folder of the running executable. In a program built against libhashcat that executable is the
+// program, so the layout comes out portable and the folders it passed are dropped. This variant
+// takes them as given.
+//
+// shared_folder holds what hashcat ships, OpenCL/ and modules/ among it. profile_folder holds the
+// potfile and the sessions, and NULL leaves them where an installed hashcat keeps them. The cache
+// stays where an installed hashcat keeps it, and user_options->cache_path moves it as --cache-path
+// does. Windows has no per user folders, so there the profile folder holds the cache as well, and a
+// NULL profile folder means the shared one. user_options->profile_dir replaces profile_folder, as
+// --profile-dir does.
+
+int hashcat_session_init_folders (hashcat_ctx_t *hashcat_ctx, const char *shared_folder, const char *profile_folder, int argc, char **argv, const int comptime)
+{
+  folder_request_init (hashcat_ctx, profile_folder);
+
+  const int rc = hashcat_session_init (hashcat_ctx, NULL, shared_folder, argc, argv, comptime);
+
+  return rc;
 }
 
 // Everything autodetect_hashmode_test () builds for one module's attempt, given back in one place.
@@ -2417,6 +2846,7 @@ static void autodetect_hashmode_test_destroy (hashes_t *hashes, void *digest, sa
   // hashes carries a pointer to each of these for the probe's own sake, and they are gone now.
 
   hashes->hashes_buf     = NULL;
+  hashes->hashes_cnt     = 0;
   hashes->digests_buf    = NULL;
   hashes->salts_buf      = NULL;
   hashes->esalts_buf     = NULL;
@@ -2527,6 +2957,7 @@ static void autodetect_hashmode_test (hashcat_ctx_t *hashcat_ctx, const u32 hits
   }
 
   hashes->hashes_buf     = hashes_buf;
+  hashes->hashes_cnt     = HASHES_IN_BINARY;
   hashes->digests_buf    = digest;
   hashes->salts_buf      = salt;
   hashes->esalts_buf     = esalt;
@@ -3211,12 +3642,19 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
 
   if (rc_final == 0)
   {
+    // A run that ends bypassed has gone as far as its queue goes without cracking every hash, which
+    // is what exhausted says. --speed-only and --progress-only end bypassed once their measurement is
+    // done, see inner2_loop (), and for them that is success.
+
+    const bool measure_only = (user_options->speed_only == true) || (user_options->progress_only == true);
+
     if (status_ctx->devices_status == STATUS_ABORTED_FINISH)      rc_final = RC_FINAL_ABORT_FINISH;
     if (status_ctx->devices_status == STATUS_ABORTED_RUNTIME)     rc_final = RC_FINAL_ABORT_RUNTIME;
     if (status_ctx->devices_status == STATUS_ABORTED_CHECKPOINT)  rc_final = RC_FINAL_ABORT_CHECKPOINT;
     if (status_ctx->devices_status == STATUS_ABORTED)             rc_final = RC_FINAL_ABORT;
     if (status_ctx->devices_status == STATUS_QUIT)                rc_final = RC_FINAL_ABORT;
     if (status_ctx->devices_status == STATUS_EXHAUSTED)           rc_final = RC_FINAL_EXHAUSTED;
+    if (status_ctx->devices_status == STATUS_BYPASS)              rc_final = (measure_only == true) ? RC_FINAL_OK : RC_FINAL_EXHAUSTED;
     if (status_ctx->devices_status == STATUS_CRACKED)             rc_final = RC_FINAL_OK;
     if (status_ctx->devices_status == STATUS_ERROR)               rc_final = RC_FINAL_ERROR;
   }
@@ -3233,11 +3671,12 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
     if (backend_ctx->self_test_warnings    == true)               rc_final = -11;
   }
 
-  // special case for --stdout
+  // special case for --stdout, whose candidates are done when they run out or when a library caller
+  // bypasses the last item
 
   if (user_options->stdout_flag == true)
   {
-    if (status_ctx->devices_status == STATUS_EXHAUSTED)
+    if ((status_ctx->devices_status == STATUS_EXHAUSTED) || (status_ctx->devices_status == STATUS_BYPASS))
     {
       rc_final = 0;
     }
@@ -3250,12 +3689,28 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
 
 int hashcat_session_pause (hashcat_ctx_t *hashcat_ctx)
 {
-  return SuspendThreads (hashcat_ctx);
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  hc_thread_mutex_lock (status_ctx->mux_display);
+
+  const int rc = SuspendThreads (hashcat_ctx);
+
+  hc_thread_mutex_unlock (status_ctx->mux_display);
+
+  return rc;
 }
 
 int hashcat_session_resume (hashcat_ctx_t *hashcat_ctx)
 {
-  return ResumeThreads (hashcat_ctx);
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  hc_thread_mutex_lock (status_ctx->mux_display);
+
+  const int rc = ResumeThreads (hashcat_ctx);
+
+  hc_thread_mutex_unlock (status_ctx->mux_display);
+
+  return rc;
 }
 
 int hashcat_session_bypass (hashcat_ctx_t *hashcat_ctx)
@@ -3293,6 +3748,7 @@ int hashcat_session_destroy (hashcat_ctx_t *hashcat_ctx)
 
   debugfile_destroy           (hashcat_ctx);
   folder_config_destroy       (hashcat_ctx);
+  folder_request_destroy      (hashcat_ctx);
   hwmon_ctx_destroy           (hashcat_ctx);
   induct_ctx_destroy          (hashcat_ctx);
   logfile_destroy             (hashcat_ctx);
@@ -3345,8 +3801,10 @@ int hashcat_get_status (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashcat_st
   hashcat_status->digests_done_pot            = status_get_digests_done_pot           (hashcat_ctx);
   hashcat_status->digests_done_zero           = status_get_digests_done_zero          (hashcat_ctx);
   hashcat_status->digests_done_new            = status_get_digests_done_new           (hashcat_ctx);
+  hashcat_status->digests_done_attack         = status_get_digests_done_attack        (hashcat_ctx);
   hashcat_status->digests_percent             = status_get_digests_percent            (hashcat_ctx);
   hashcat_status->digests_percent_new         = status_get_digests_percent_new        (hashcat_ctx);
+  hashcat_status->digests_percent_attack      = status_get_digests_percent_attack     (hashcat_ctx);
   hashcat_status->hash_target                 = status_get_hash_target                (hashcat_ctx);
   hashcat_status->hash_name                   = status_get_hash_name                  (hashcat_ctx);
   hashcat_status->guess_base                  = status_get_guess_base                 (hashcat_ctx);
@@ -3360,6 +3818,7 @@ int hashcat_get_status (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashcat_st
   hashcat_status->guess_mod_percent           = status_get_guess_mod_percent          (hashcat_ctx);
   hashcat_status->guess_charset               = status_get_guess_charset              (hashcat_ctx);
   hashcat_status->guess_mask_length           = status_get_guess_mask_length          (hashcat_ctx);
+  hashcat_status->guess_rules_count           = status_get_guess_rules_count          (hashcat_ctx);
   hashcat_status->guess_mode                  = status_get_guess_mode                 (hashcat_ctx);
   hashcat_status->msec_paused                 = status_get_msec_paused                (hashcat_ctx);
   hashcat_status->msec_running                = status_get_msec_running               (hashcat_ctx);
@@ -3399,6 +3858,11 @@ int hashcat_get_status (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashcat_st
   hashcat_status->time_estimated_relative     = status_get_time_estimated_relative    (hashcat_ctx);
   hashcat_status->time_started_absolute       = status_get_time_started_absolute      (hashcat_ctx);
   hashcat_status->time_started_relative       = status_get_time_started_relative      (hashcat_ctx);
+
+  hashcat_status->queue_keyspace                = status_get_queue_keyspace                (hashcat_ctx);
+  hashcat_status->queue_progress_done           = status_get_queue_progress_done           (hashcat_ctx);
+  hashcat_status->queue_time_estimated_absolute = status_get_time_estimated_absolute_queue (hashcat_ctx);
+  hashcat_status->queue_time_estimated_relative = status_get_time_estimated_relative_queue (hashcat_ctx);
   hashcat_status->cpt_cur_min                 = status_get_cpt_cur_min                (hashcat_ctx);
   hashcat_status->cpt_cur_hour                = status_get_cpt_cur_hour               (hashcat_ctx);
   hashcat_status->cpt_cur_day                 = status_get_cpt_cur_day                (hashcat_ctx);
@@ -3406,6 +3870,11 @@ int hashcat_get_status (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashcat_st
   hashcat_status->cpt_avg_hour                = status_get_cpt_avg_hour               (hashcat_ctx);
   hashcat_status->cpt_avg_day                 = status_get_cpt_avg_day                (hashcat_ctx);
   hashcat_status->cpt                         = status_get_cpt                        (hashcat_ctx);
+  hashcat_status->recovered_est_min           = status_get_recovered_est_min          (hashcat_ctx);
+  hashcat_status->recovered_est_hour          = status_get_recovered_est_hour         (hashcat_ctx);
+  hashcat_status->recovered_est_day           = status_get_recovered_est_day          (hashcat_ctx);
+  hashcat_status->recovered_limit             = status_get_recovered_limit            (hashcat_ctx);
+  hashcat_status->recovered_limit_percent     = status_get_recovered_limit_percent    (hashcat_ctx);
 
   // multiple devices
 

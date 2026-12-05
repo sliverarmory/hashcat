@@ -1286,43 +1286,11 @@ DECLSPEC u32x hc_swap32 (const u32x v)
   #ifdef HC_CPU_OPENCL_EMU_H
   r = byte_swap_32 (v);
   #else
-  #if defined IS_NV  && HAS_PRMT  == 1
+  // When Apple's Metal compiler folds rotate () on a constant, a rotation by 8 bits comes out as
+  // one by 24, and one by 24 as one by 8. This form would then swap constant words wrong, such as
+  // the strings of a hash recipe in a big endian family, so Metal takes hc_swap32_S () per lane.
 
-  #if VECT_SIZE == 1
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r) : "r"(v));
-  #endif
-
-  #if VECT_SIZE >= 2
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s0) : "r"(v.s0));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s1) : "r"(v.s1));
-  #endif
-
-  #if VECT_SIZE >= 4
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s2) : "r"(v.s2));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s3) : "r"(v.s3));
-  #endif
-
-  #if VECT_SIZE >= 8
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s4) : "r"(v.s4));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s5) : "r"(v.s5));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s6) : "r"(v.s6));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s7) : "r"(v.s7));
-  #endif
-
-  #if VECT_SIZE >= 16
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s8) : "r"(v.s8));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.s9) : "r"(v.s9));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.sa) : "r"(v.sa));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.sb) : "r"(v.sb));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.sc) : "r"(v.sc));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.sd) : "r"(v.sd));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.se) : "r"(v.se));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r.sf) : "r"(v.sf));
-  #endif
-
-  #else
-
-  #if defined USE_BITSELECT && defined USE_ROTATE
+  #if defined USE_BITSELECT && defined USE_ROTATE && !defined IS_METAL
   r = bitselect (rotate (v, make_u32x (24)),
                  rotate (v, make_u32x ( 8)),
                             make_u32x (0x00ff00ff));
@@ -1364,8 +1332,6 @@ DECLSPEC u32x hc_swap32 (const u32x v)
 
   #endif
 
-  #endif
-
   return r;
 }
 
@@ -1375,9 +1341,6 @@ DECLSPEC u32 hc_swap32_S (const u32 v)
 
   #ifdef HC_CPU_OPENCL_EMU_H
   r = byte_swap_32 (v);
-  #else
-  #if defined IS_NV  && HAS_PRMT  == 1
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r) : "r"(v));
   #else
   #ifdef USE_SWIZZLE
   #ifdef IS_METAL
@@ -1393,7 +1356,6 @@ DECLSPEC u32 hc_swap32_S (const u32 v)
     | ((v & 0x000000ff) << 24);
   #endif
   #endif
-  #endif
 
   return r;
 }
@@ -1405,131 +1367,7 @@ DECLSPEC u64x hc_swap64 (const u64x v)
   #ifdef HC_CPU_OPENCL_EMU_H
   r = byte_swap_64 (v);
   #else
-  #if defined IS_NV && HAS_MOV64 == 1 && HAS_PRMT == 1
-
-  u32x il;
-  u32x ir;
-
-  #if VECT_SIZE == 1
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il), "=r"(ir) : "l"(v));
-  #endif
-
-  #if VECT_SIZE >= 2
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s0), "=r"(ir.s0) : "l"(v.s0));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s1), "=r"(ir.s1) : "l"(v.s1));
-  #endif
-
-  #if VECT_SIZE >= 4
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s2), "=r"(ir.s2) : "l"(v.s2));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s3), "=r"(ir.s3) : "l"(v.s3));
-  #endif
-
-  #if VECT_SIZE >= 8
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s4), "=r"(ir.s4) : "l"(v.s4));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s5), "=r"(ir.s5) : "l"(v.s5));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s6), "=r"(ir.s6) : "l"(v.s6));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s7), "=r"(ir.s7) : "l"(v.s7));
-  #endif
-
-  #if VECT_SIZE >= 16
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s8), "=r"(ir.s8) : "l"(v.s8));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.s9), "=r"(ir.s9) : "l"(v.s9));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.sa), "=r"(ir.sa) : "l"(v.sa));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.sb), "=r"(ir.sb) : "l"(v.sb));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.sc), "=r"(ir.sc) : "l"(v.sc));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.sd), "=r"(ir.sd) : "l"(v.sd));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.se), "=r"(ir.se) : "l"(v.se));
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il.sf), "=r"(ir.sf) : "l"(v.sf));
-  #endif
-
-  u32x tl;
-  u32x tr;
-
-  #if VECT_SIZE == 1
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl) : "r"(il));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr) : "r"(ir));
-  #endif
-
-  #if VECT_SIZE >= 2
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s0) : "r"(il.s0));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s0) : "r"(ir.s0));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s1) : "r"(il.s1));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s1) : "r"(ir.s1));
-  #endif
-
-  #if VECT_SIZE >= 4
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s2) : "r"(il.s2));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s2) : "r"(ir.s2));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s3) : "r"(il.s3));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s3) : "r"(ir.s3));
-  #endif
-
-  #if VECT_SIZE >= 8
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s4) : "r"(il.s4));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s4) : "r"(ir.s4));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s5) : "r"(il.s5));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s5) : "r"(ir.s5));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s6) : "r"(il.s6));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s6) : "r"(ir.s6));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s7) : "r"(il.s7));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s7) : "r"(ir.s7));
-  #endif
-
-  #if VECT_SIZE >= 16
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s8) : "r"(il.s8));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s8) : "r"(ir.s8));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.s9) : "r"(il.s9));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.s9) : "r"(ir.s9));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.sa) : "r"(il.sa));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.sa) : "r"(ir.sa));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.sb) : "r"(il.sb));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.sb) : "r"(ir.sb));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.sc) : "r"(il.sc));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.sc) : "r"(ir.sc));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.sd) : "r"(il.sd));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.sd) : "r"(ir.sd));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.se) : "r"(il.se));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.se) : "r"(ir.se));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl.sf) : "r"(il.sf));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr.sf) : "r"(ir.sf));
-  #endif
-
-  #if VECT_SIZE == 1
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r) : "r"(tr), "r"(tl));
-  #endif
-
-  #if VECT_SIZE >= 2
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s0) : "r"(tr.s0), "r"(tl.s0));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s1) : "r"(tr.s1), "r"(tl.s1));
-  #endif
-
-  #if VECT_SIZE >= 4
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s2) : "r"(tr.s2), "r"(tl.s2));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s3) : "r"(tr.s3), "r"(tl.s3));
-  #endif
-
-  #if VECT_SIZE >= 8
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s4) : "r"(tr.s4), "r"(tl.s4));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s5) : "r"(tr.s5), "r"(tl.s5));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s6) : "r"(tr.s6), "r"(tl.s6));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s7) : "r"(tr.s7), "r"(tl.s7));
-  #endif
-
-  #if VECT_SIZE >= 16
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s8) : "r"(tr.s8), "r"(tl.s8));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.s9) : "r"(tr.s9), "r"(tl.s9));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.sa) : "r"(tr.sa), "r"(tl.sa));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.sb) : "r"(tr.sb), "r"(tl.sb));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.sc) : "r"(tr.sc), "r"(tl.sc));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.sd) : "r"(tr.sd), "r"(tl.sd));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.se) : "r"(tr.se), "r"(tl.se));
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r.sf) : "r"(tr.sf), "r"(tl.sf));
-  #endif
-
-  #else
-
-  // A 64 bit byte reverse is two 32 bit ones over the halves, and asking for it that way is what
-  // every backend without a byte permute instruction wants. The 64 bit spellings that were here
+  // A 64 bit byte reverse is two 32 bit ones over the halves. The 64 bit spellings that were here
   // ask a compiler to see through a chain of 64 bit shifts, and neither AMD compiler does: on a
   // gfx1100 the bitselect one cost 20 instructions under ROCm and 22 under Mesa, where this costs
   // 2 and 6.
@@ -1541,8 +1379,6 @@ DECLSPEC u64x hc_swap64 (const u64x v)
   const u32x t1 = hc_swap32 (a1);
 
   r = hl32_to_64 (t1, t0);
-
-  #endif
   #endif
 
   return r;
@@ -1555,22 +1391,6 @@ DECLSPEC u64 hc_swap64_S (const u64 v)
   #ifdef HC_CPU_OPENCL_EMU_H
   r = byte_swap_64 (v);
   #else
-  #if defined IS_NV  && HAS_PRMT  == 1
-  u32 il;
-  u32 ir;
-
-  asm volatile ("mov.b64 {%0, %1}, %2;" : "=r"(il), "=r"(ir) : "l"(v));
-
-  u32 tl;
-  u32 tr;
-
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tl) : "r"(il));
-  asm volatile ("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(tr) : "r"(ir));
-
-  asm volatile ("mov.b64 %0, {%1, %2};" : "=l"(r) : "r"(tr), "r"(tl));
-
-  #else
-
   const u32 v0 = h32_from_64_S (v);
   const u32 v1 = l32_from_64_S (v);
 
@@ -1578,12 +1398,20 @@ DECLSPEC u64 hc_swap64_S (const u64 v)
   const u32 t1 = hc_swap32_S (v1);
 
   r = hl32_to_64_S (t1, t0);
-
-  #endif
   #endif
 
   return r;
 }
+
+// These spell a byte align as a bit align, which does the same work with the count in a different
+// unit. v_alignbyte_b32 takes a byte count and masks it to two bits, v_alignbit_b32 takes a bit
+// count and masks it to five, and both extract 32 bits from {a, b} shifted right by that much, so a
+// count of n bytes is a count of n * 8 bits for every n.
+//
+// The reason to go the long way round is that LLVM 21.1.x, which some distributions build AMD's
+// OpenCL compiler against, segfaults in its AMDGPU branch relaxation pass on any module that
+// contains llvm.amdgcn.alignbyte and targets gfx10. That takes out every RDNA1 and RDNA2 card, and
+// llvm.amdgcn.alignbit compiles on the same targets.
 
 #if (defined IS_AMD || defined IS_HIP || defined IS_AMD_USE_OPENCL)
 
@@ -1592,35 +1420,35 @@ DECLSPEC u32x hc_bytealign_be (const u32x a, const u32x b, const int c)
   u32x r;
 
   #if VECT_SIZE == 1
-  r = __builtin_amdgcn_alignbyte (a, b, c);
+  r = __builtin_amdgcn_alignbit (a, b, c * 8);
   #endif
 
   #if VECT_SIZE >= 2
-  r.s0 = __builtin_amdgcn_alignbyte (a.s0, b.s0, c);
-  r.s1 = __builtin_amdgcn_alignbyte (a.s1, b.s1, c);
+  r.s0 = __builtin_amdgcn_alignbit (a.s0, b.s0, c * 8);
+  r.s1 = __builtin_amdgcn_alignbit (a.s1, b.s1, c * 8);
   #endif
 
   #if VECT_SIZE >= 4
-  r.s2 = __builtin_amdgcn_alignbyte (a.s2, b.s2, c);
-  r.s3 = __builtin_amdgcn_alignbyte (a.s3, b.s3, c);
+  r.s2 = __builtin_amdgcn_alignbit (a.s2, b.s2, c * 8);
+  r.s3 = __builtin_amdgcn_alignbit (a.s3, b.s3, c * 8);
   #endif
 
   #if VECT_SIZE >= 8
-  r.s4 = __builtin_amdgcn_alignbyte (a.s4, b.s4, c);
-  r.s5 = __builtin_amdgcn_alignbyte (a.s5, b.s5, c);
-  r.s6 = __builtin_amdgcn_alignbyte (a.s6, b.s6, c);
-  r.s7 = __builtin_amdgcn_alignbyte (a.s7, b.s7, c);
+  r.s4 = __builtin_amdgcn_alignbit (a.s4, b.s4, c * 8);
+  r.s5 = __builtin_amdgcn_alignbit (a.s5, b.s5, c * 8);
+  r.s6 = __builtin_amdgcn_alignbit (a.s6, b.s6, c * 8);
+  r.s7 = __builtin_amdgcn_alignbit (a.s7, b.s7, c * 8);
   #endif
 
   #if VECT_SIZE >= 16
-  r.s8 = __builtin_amdgcn_alignbyte (a.s8, b.s8, c);
-  r.s9 = __builtin_amdgcn_alignbyte (a.s9, b.s9, c);
-  r.sa = __builtin_amdgcn_alignbyte (a.sa, b.sa, c);
-  r.sb = __builtin_amdgcn_alignbyte (a.sb, b.sb, c);
-  r.sc = __builtin_amdgcn_alignbyte (a.sc, b.sc, c);
-  r.sd = __builtin_amdgcn_alignbyte (a.sd, b.sd, c);
-  r.se = __builtin_amdgcn_alignbyte (a.se, b.se, c);
-  r.sf = __builtin_amdgcn_alignbyte (a.sf, b.sf, c);
+  r.s8 = __builtin_amdgcn_alignbit (a.s8, b.s8, c * 8);
+  r.s9 = __builtin_amdgcn_alignbit (a.s9, b.s9, c * 8);
+  r.sa = __builtin_amdgcn_alignbit (a.sa, b.sa, c * 8);
+  r.sb = __builtin_amdgcn_alignbit (a.sb, b.sb, c * 8);
+  r.sc = __builtin_amdgcn_alignbit (a.sc, b.sc, c * 8);
+  r.sd = __builtin_amdgcn_alignbit (a.sd, b.sd, c * 8);
+  r.se = __builtin_amdgcn_alignbit (a.se, b.se, c * 8);
+  r.sf = __builtin_amdgcn_alignbit (a.sf, b.sf, c * 8);
   #endif
 
   return r;
@@ -1628,7 +1456,7 @@ DECLSPEC u32x hc_bytealign_be (const u32x a, const u32x b, const int c)
 
 DECLSPEC u32 hc_bytealign_be_S (const u32 a, const u32 b, const int c)
 {
-  return __builtin_amdgcn_alignbyte (a, b, c);
+  return __builtin_amdgcn_alignbit (a, b, c * 8);
 }
 
 DECLSPEC u32x hc_bytealign (const u32x a, const u32x b, const int c)
@@ -1638,35 +1466,35 @@ DECLSPEC u32x hc_bytealign (const u32x a, const u32x b, const int c)
   u32x r;
 
   #if VECT_SIZE == 1
-  r = (c_mod_4 == 0) ? b : __builtin_amdgcn_alignbyte (b, a, 4 - c_mod_4);
+  r = (c_mod_4 == 0) ? b : __builtin_amdgcn_alignbit (b, a, (4 - c_mod_4) * 8);
   #endif
 
   #if VECT_SIZE >= 2
-  r.s0 = (c_mod_4 == 0) ? b.s0 : __builtin_amdgcn_alignbyte (b.s0, a.s0, 4 - c_mod_4);
-  r.s1 = (c_mod_4 == 0) ? b.s1 : __builtin_amdgcn_alignbyte (b.s1, a.s1, 4 - c_mod_4);
+  r.s0 = (c_mod_4 == 0) ? b.s0 : __builtin_amdgcn_alignbit (b.s0, a.s0, (4 - c_mod_4) * 8);
+  r.s1 = (c_mod_4 == 0) ? b.s1 : __builtin_amdgcn_alignbit (b.s1, a.s1, (4 - c_mod_4) * 8);
   #endif
 
   #if VECT_SIZE >= 4
-  r.s2 = (c_mod_4 == 0) ? b.s2 : __builtin_amdgcn_alignbyte (b.s2, a.s2, 4 - c_mod_4);
-  r.s3 = (c_mod_4 == 0) ? b.s3 : __builtin_amdgcn_alignbyte (b.s3, a.s3, 4 - c_mod_4);
+  r.s2 = (c_mod_4 == 0) ? b.s2 : __builtin_amdgcn_alignbit (b.s2, a.s2, (4 - c_mod_4) * 8);
+  r.s3 = (c_mod_4 == 0) ? b.s3 : __builtin_amdgcn_alignbit (b.s3, a.s3, (4 - c_mod_4) * 8);
   #endif
 
   #if VECT_SIZE >= 8
-  r.s4 = (c_mod_4 == 0) ? b.s4 : __builtin_amdgcn_alignbyte (b.s4, a.s4, 4 - c_mod_4);
-  r.s5 = (c_mod_4 == 0) ? b.s5 : __builtin_amdgcn_alignbyte (b.s5, a.s5, 4 - c_mod_4);
-  r.s6 = (c_mod_4 == 0) ? b.s6 : __builtin_amdgcn_alignbyte (b.s6, a.s6, 4 - c_mod_4);
-  r.s7 = (c_mod_4 == 0) ? b.s7 : __builtin_amdgcn_alignbyte (b.s7, a.s7, 4 - c_mod_4);
+  r.s4 = (c_mod_4 == 0) ? b.s4 : __builtin_amdgcn_alignbit (b.s4, a.s4, (4 - c_mod_4) * 8);
+  r.s5 = (c_mod_4 == 0) ? b.s5 : __builtin_amdgcn_alignbit (b.s5, a.s5, (4 - c_mod_4) * 8);
+  r.s6 = (c_mod_4 == 0) ? b.s6 : __builtin_amdgcn_alignbit (b.s6, a.s6, (4 - c_mod_4) * 8);
+  r.s7 = (c_mod_4 == 0) ? b.s7 : __builtin_amdgcn_alignbit (b.s7, a.s7, (4 - c_mod_4) * 8);
   #endif
 
   #if VECT_SIZE >= 16
-  r.s8 = (c_mod_4 == 0) ? b.s8 : __builtin_amdgcn_alignbyte (b.s8, a.s8, 4 - c_mod_4);
-  r.s9 = (c_mod_4 == 0) ? b.s9 : __builtin_amdgcn_alignbyte (b.s9, a.s9, 4 - c_mod_4);
-  r.sa = (c_mod_4 == 0) ? b.sa : __builtin_amdgcn_alignbyte (b.sa, a.sa, 4 - c_mod_4);
-  r.sb = (c_mod_4 == 0) ? b.sb : __builtin_amdgcn_alignbyte (b.sb, a.sb, 4 - c_mod_4);
-  r.sc = (c_mod_4 == 0) ? b.sc : __builtin_amdgcn_alignbyte (b.sc, a.sc, 4 - c_mod_4);
-  r.sd = (c_mod_4 == 0) ? b.sd : __builtin_amdgcn_alignbyte (b.sd, a.sd, 4 - c_mod_4);
-  r.se = (c_mod_4 == 0) ? b.se : __builtin_amdgcn_alignbyte (b.se, a.se, 4 - c_mod_4);
-  r.sf = (c_mod_4 == 0) ? b.sf : __builtin_amdgcn_alignbyte (b.sf, a.sf, 4 - c_mod_4);
+  r.s8 = (c_mod_4 == 0) ? b.s8 : __builtin_amdgcn_alignbit (b.s8, a.s8, (4 - c_mod_4) * 8);
+  r.s9 = (c_mod_4 == 0) ? b.s9 : __builtin_amdgcn_alignbit (b.s9, a.s9, (4 - c_mod_4) * 8);
+  r.sa = (c_mod_4 == 0) ? b.sa : __builtin_amdgcn_alignbit (b.sa, a.sa, (4 - c_mod_4) * 8);
+  r.sb = (c_mod_4 == 0) ? b.sb : __builtin_amdgcn_alignbit (b.sb, a.sb, (4 - c_mod_4) * 8);
+  r.sc = (c_mod_4 == 0) ? b.sc : __builtin_amdgcn_alignbit (b.sc, a.sc, (4 - c_mod_4) * 8);
+  r.sd = (c_mod_4 == 0) ? b.sd : __builtin_amdgcn_alignbit (b.sd, a.sd, (4 - c_mod_4) * 8);
+  r.se = (c_mod_4 == 0) ? b.se : __builtin_amdgcn_alignbit (b.se, a.se, (4 - c_mod_4) * 8);
+  r.sf = (c_mod_4 == 0) ? b.sf : __builtin_amdgcn_alignbit (b.sf, a.sf, (4 - c_mod_4) * 8);
   #endif
 
   return r;
@@ -1676,7 +1504,7 @@ DECLSPEC u32 hc_bytealign_S (const u32 a, const u32 b, const int c)
 {
   const int c_mod_4 = c & 3;
 
-  return (c_mod_4 == 0) ? b : __builtin_amdgcn_alignbyte (b, a, 4 - c_mod_4);
+  return (c_mod_4 == 0) ? b : __builtin_amdgcn_alignbit (b, a, (4 - c_mod_4) * 8);
 }
 
 #endif
@@ -3028,6 +2856,25 @@ DECLSPEC int is_valid_hex_32 (const u32 v)
   if (is_valid_hex_8 ((u8) (v >>  8)) == 0) return 0;
   if (is_valid_hex_8 ((u8) (v >> 16)) == 0) return 0;
   if (is_valid_hex_8 ((u8) (v >> 24)) == 0) return 0;
+
+  return 1;
+}
+
+DECLSPEC int is_valid_hex_8_incl_uppercase (const u8 v)
+{
+  if ((v >= (u8) '0') && (v <= (u8) '9')) return 1;
+  if ((v >= (u8) 'a') && (v <= (u8) 'f')) return 1;
+  if ((v >= (u8) 'A') && (v <= (u8) 'F')) return 1;
+
+  return 0;
+}
+
+DECLSPEC int is_valid_hex_32_incl_uppercase (const u32 v)
+{
+  if (is_valid_hex_8_incl_uppercase ((u8) (v >>  0)) == 0) return 0;
+  if (is_valid_hex_8_incl_uppercase ((u8) (v >>  8)) == 0) return 0;
+  if (is_valid_hex_8_incl_uppercase ((u8) (v >> 16)) == 0) return 0;
+  if (is_valid_hex_8_incl_uppercase ((u8) (v >> 24)) == 0) return 0;
 
   return 1;
 }
@@ -5006,6 +4853,24 @@ DECLSPEC u32 combs_assemble_1x64_le_S (GLOBAL_AS const pw_t *combs_buf, const u3
   }
   #endif
 
+  if (combs_mode == COMBINATOR_MODE_BASE_RIGHT)
+  {
+    // -a 1 may pick the larger wordlist as the base word, which puts the amplifier in front of the
+    // base word instead of behind it. Lay down the amplifier first, then append the base word.
+
+    const u32 amp_len = combs_buf[il_pos].pw_len;
+
+    for (int i = 0; i < 64; i++) out[i] = combs_buf[il_pos].i[i];
+
+    combs_base_copy (tmp, base, base_len);
+
+    combs_append_1x64_le_S (out, amp_len, tmp);
+
+    const u32 len = amp_len + base_len;
+
+    return len;
+  }
+
   // the base word and one piece behind it, which is what every attack mode other than -a 12 has
   // and what -a 12 itself has whenever the mask puts nothing in front of the word
 
@@ -5078,6 +4943,24 @@ DECLSPEC u32 combs_assemble_1x64_be_S (GLOBAL_AS const pw_t *combs_buf, const u3
     return out_len;
   }
   #endif
+
+  if (combs_mode == COMBINATOR_MODE_BASE_RIGHT)
+  {
+    // -a 1 may pick the larger wordlist as the base word, which puts the amplifier in front of the
+    // base word instead of behind it. Lay down the amplifier first, then append the base word.
+
+    const u32 amp_len = combs_buf[il_pos].pw_len;
+
+    for (int i = 0; i < 64; i++) out[i] = hc_swap32_S (combs_buf[il_pos].i[i]);
+
+    combs_base_copy (tmp, base, base_len);
+
+    combs_append_1x64_be_S (out, amp_len, tmp);
+
+    const u32 len = amp_len + base_len;
+
+    return len;
+  }
 
   // the base word and one piece behind it, which is what every attack mode other than -a 12 has
   // and what -a 12 itself has whenever the mask puts nothing in front of the word

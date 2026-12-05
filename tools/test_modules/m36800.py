@@ -13,6 +13,7 @@ import struct
 from Crypto.Cipher import AES
 
 from lib.bcrypt_pbkdf import bcrypt_pbkdf
+from lib.test_helpers import test_iteration_parameters
 
 
 # AES through ECB blocks, so CTR and CBC share one shape and neither depends on a padding convention.
@@ -116,8 +117,21 @@ def default_plain():
   return plain
 
 
-def module_constraints():
-  return [[0, 256], [32, 32], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [32, 32],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None, cid=6, blob=None, ct_off=None):

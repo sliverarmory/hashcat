@@ -42,10 +42,26 @@
 #endif
 
 static const int BRAIN_CLIENT_CONNECT_TIMEOUT     = 5;
+static const int BRAIN_CLIENT_RECONNECT_INTERVAL  = 30;
 static const int BRAIN_SERVER_TIMER               = 5 * 60;
 static const int BRAIN_SERVER_SESSIONS_MAX        = 64;
 static const int BRAIN_SERVER_ATTACKS_MAX         = 64 * 1024;
 static const int BRAIN_SERVER_CLIENTS_MAX         = 256;
+
+// How long a connection may take to get through the handshake. A connection that is still in it
+// holds one of the slots above, so without a deadline a peer that connects and sends nothing holds
+// a slot for as long as it likes. The deadline covers the handshake only, never the session after
+// it, so it has to be generous enough for a slow link and short enough that filling every slot
+// takes continuous effort rather than one burst.
+
+static const int BRAIN_SERVER_HANDSHAKE_TIMEOUT   = 10;
+
+// How long a stopping server waits for its client threads to end before it frees the tables they
+// use. It is longer than the handshake deadline, so a thread in the handshake ends within it even
+// where shutting its socket down does not wake it. A thread that is still running after that keeps
+// the tables, and they stay allocated until exit.
+
+static const int BRAIN_SERVER_STOP_TIMEOUT        = 12;
 static const int BRAIN_SERVER_REALLOC_ATTACK_SIZE = 1024;
 static const int BRAIN_HASH_SIZE                  = 2 * sizeof (u32);
 // The wire format changed when brain_auth_hash moved from a checksum to SHA-256, so a client and
@@ -270,6 +286,8 @@ typedef struct brain_server_dumper_options
 
   u32 brain_server_timer;
 
+  const char *dump_dir;
+
 } brain_server_dumper_options_t;
 
 typedef struct brain_server_client_options
@@ -305,15 +323,16 @@ bool  brain_send                        (int sockfd, void *buf, size_t len, int 
 bool  brain_recv_all                    (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx);
 bool  brain_send_all                    (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx);
 
-bool  brain_client_reserve              (hc_device_param_t *device_param, const status_ctx_t *status_ctx, u64 words_off, u64 work, u64 *overlap);
-bool  brain_client_commit               (hc_device_param_t *device_param, const status_ctx_t *status_ctx);
-bool  brain_client_lookup               (hc_device_param_t *device_param, const status_ctx_t *status_ctx);
-bool  brain_client_connect              (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const status_ctx_t *status_ctx, const char *host, const int port, const char *password, u32 brain_session, u32 brain_attack, i64 passwords_max, u64 *highest);
-void  brain_client_disconnect           (hc_device_param_t *device_param);
+bool  brain_client_reserve              (hc_device_param_t *device_param, const brain_link_t *link, const status_ctx_t *status_ctx, u64 words_off, u64 work, u64 *overlap);
+bool  brain_client_commit               (hc_device_param_t *device_param, const brain_link_t *link, const status_ctx_t *status_ctx);
+bool  brain_client_lookup               (hc_device_param_t *device_param, const brain_link_t *link, const status_ctx_t *status_ctx);
+bool  brain_client_connect              (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, brain_link_t *link, const status_ctx_t *status_ctx, const char *host, const int port, const char *password, u32 brain_session, u32 brain_attack, i64 passwords_max, u64 *highest);
+void  brain_client_disconnect           (brain_link_t *link);
 void  brain_client_generate_hash        (u64 *hash, const char *line_buf, const size_t line_len);
 
 HC_API int   brain_feed                        (hashcat_ctx_t *hashcat_ctx);
 HC_API int   brain_server                      (const char *listen_host, const int listen_port, const char *brain_password, const char *brain_session_whitelist, const u32 brain_server_timer);
+HC_API int   brain_server_dump_folder          (const char *listen_host, const int listen_port, const char *brain_password, const char *brain_session_whitelist, const u32 brain_server_timer, const char *dump_folder);
 bool  brain_server_read_hash_dumps      (brain_server_dbs_t *brain_server_dbs, const char *path);
 bool  brain_server_write_hash_dumps     (brain_server_dbs_t *brain_server_dbs, const char *path);
 bool  brain_server_read_hash_dump       (brain_server_db_hash_t *brain_server_db_hash, const char *file);

@@ -755,10 +755,8 @@ static void feed_optv_add_split (feed_optv_t *o, const char *opts)
 // hash_comp (), which a feed kernel does not call, so they are fixed rather than taken from a hash
 // mode the feed has nothing to do with. Otherwise the cache key would move with the mode.
 //
-// The whole HAS_* block is emitted verbatim, because hc_swap32 () and hc_swap64 () in inc_common.cl
-// pick vendor assembly on IS_NV && HAS_PRMT and fall back to rotate (), which is commented out for
-// CUDA and HIP. That is not a slower path, it is a build failure, the same one hashcat's own kernels
-// would hit.
+// The whole HAS_* block is emitted verbatim, so the inc_common.cl functions a feed kernel calls take
+// the same vendor arms as they do in hashcat's own kernels.
 //
 // Left out on purpose: KERN_TYPE and ATTACK_*, which nothing here reads; VECT_SIZE, forced to 1 as
 // long as NEW_SIMD_CODE is undefined; and ATTACK_EXEC, which is left undefined deliberately because
@@ -799,8 +797,6 @@ static void feed_optv_common (feed_optv_t *o, const hc_device_param_t *device_pa
   feed_optv_add (o, "-D HAS_VBFE=%u",     device_param->has_vbfe);
   feed_optv_add (o, "-D HAS_BFE=%u",      device_param->has_bfe);
   feed_optv_add (o, "-D HAS_LOP3=%u",     device_param->has_lop3);
-  feed_optv_add (o, "-D HAS_MOV64=%u",    device_param->has_mov64);
-  feed_optv_add (o, "-D HAS_PRMT=%u",     device_param->has_prmt);
   feed_optv_add (o, "-D HAS_SHFW=%u",     device_param->has_shfw);
 }
 
@@ -992,13 +988,18 @@ static void feed_gpu_cache_write (const char *path, const void *buf, const size_
 {
   if (len == 0) return;
 
-  char tmp[HCBUFSIZ_SMALL];
+  char *tmp = NULL;
 
-  snprintf (tmp, sizeof (tmp), "%s.tmp.%016" PRIx64, path, hc_tmp_tag ());
+  hc_asprintf (&tmp, "%s.tmp.%016" PRIx64, path, hc_tmp_tag ());
 
   HCFILE fp;
 
-  if (hc_fopen (&fp, tmp, "wb") == false) return;
+  if (hc_fopen (&fp, tmp, "wb") == false)
+  {
+    hcfree (tmp);
+
+    return;
+  }
 
   const size_t put = hc_fwrite (buf, 1, len, &fp);
 
@@ -1008,6 +1009,8 @@ static void feed_gpu_cache_write (const char *path, const void *buf, const size_
   if (put != len)
   {
     remove (tmp);
+
+    hcfree (tmp);
 
     return;
   }
@@ -1019,6 +1022,8 @@ static void feed_gpu_cache_write (const char *path, const void *buf, const size_
   #endif
 
   if (rename (tmp, path) != 0) remove (tmp);
+
+  hcfree (tmp);
 }
 
 // Read through cpath_real rather than through INCLUDE_PATH, because those two are deliberately
@@ -1029,11 +1034,15 @@ static char *feed_gpu_source_read (hashcat_ctx_t *hashcat_ctx, const char *kerne
 {
   const folder_config_t *folder_config = hashcat_ctx->folder_config;
 
-  char path[HCBUFSIZ_SMALL];
+  char *path = NULL;
 
-  snprintf (path, sizeof (path), "%s/%s", folder_config->cpath_real, kernel_file);
+  hc_asprintf (&path, "%s/%s", folder_config->cpath_real, kernel_file);
 
-  return feed_file_read (path, out_len);
+  char *buf = feed_file_read (path, out_len);
+
+  hcfree (path);
+
+  return buf;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1767,9 +1776,9 @@ feed_gpu_t *feed_gpu_init (hashcat_ctx_t *hashcat_ctx, const int device_id, cons
 
   feed_gpu_cache_key (hashcat_ctx, device_param, desc->name, opts, source, source_len, key, sizeof (key));
 
-  char cache_file[HCBUFSIZ_SMALL];
+  char *cache_file = NULL;
 
-  snprintf (cache_file, sizeof (cache_file), "%s/kernels/feed_%s.%s.kernel", folder_config->cache_dir, desc->name, key);
+  hc_asprintf (&cache_file, "%s/kernels/feed_%s.%s.kernel", folder_config->cache_dir, desc->name, key);
 
   feed_gpu_t *gp = (feed_gpu_t *) hcmalloc (sizeof (feed_gpu_t));
 
@@ -1874,6 +1883,7 @@ feed_gpu_t *feed_gpu_init (hashcat_ctx_t *hashcat_ctx, const int device_id, cons
     feed_device_unbind (hashcat_ctx, device_param);
   }
 
+  hcfree (cache_file);
   hcfree (opts);
   hcfree (source);
 
@@ -2121,7 +2131,7 @@ static bool feed_gpu_run_opencl (feed_gpu_t *gp, const u32 blocks, const feed_gp
 // The stream is the feed's own and never hashcat's. hashcat's cuda_stream does not exist when
 // thread_init () runs and is already destroyed when thread_term () runs, and sharing it would put
 // these launches inside the cuEventRecord pair run_kernel () uses to time the cracking kernel, which
-// is the Exec column, --spin-damp and the TDR abort.
+// is the Exec column, the launch time prediction and the TDR abort.
 //
 // A launch is refused while autotune is measuring. Nothing can reach here during that window today,
 // because autotune joins its own threads before any calc thread exists and every producer thread is

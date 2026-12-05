@@ -72,6 +72,8 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->bitmap_max                 = BITMAP_MAX;
   user_options->bitmap_min                 = BITMAP_MIN;
   user_options->cache_path                 = NULL;
+  user_options->profile_dir                = NULL;
+  user_options->plugins_dir                = NULL;
   #ifdef WITH_BRAIN
   user_options->brain_client               = BRAIN_CLIENT;
   user_options->brain_feed                 = false;
@@ -82,6 +84,7 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->brain_server               = BRAIN_SERVER;
   user_options->brain_server_timer         = BRAIN_SERVER_TIMER;
   user_options->brain_session              = BRAIN_SESSION;
+  user_options->brain_server_dump_dir      = NULL;
   user_options->brain_session_whitelist    = NULL;
   #endif
   user_options->color_cracked              = COLOR_CRACKED;
@@ -175,11 +178,11 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->self_test                  = SELF_TEST;
   user_options->separator                  = SEPARATOR;
   user_options->session                    = PROGNAME;
+  user_options->session_alloc              = NULL;
   user_options->show                       = SHOW;
   user_options->skip                       = SKIP;
   user_options->slow_candidates            = SLOW_CANDIDATES;
   user_options->speed_only                 = SPEED_ONLY;
-  user_options->spin_damp                  = SPIN_DAMP;
   user_options->status                     = STATUS;
   user_options->status_json                = STATUS_JSON;
   user_options->pipeline_stats             = PIPELINE_STATS;
@@ -187,6 +190,7 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->status_timer               = STATUS_TIMER;
   user_options->stdin_count                = STDIN_COUNT;
   user_options->stdin_timeout_abort        = STDIN_TIMEOUT_ABORT;
+  user_options->stdin_timeout_flush        = STDIN_TIMEOUT_FLUSH;
   user_options->stdout_flag                = STDOUT_FLAG;
   user_options->usage                      = USAGE;
   user_options->username                   = USERNAME;
@@ -210,6 +214,7 @@ void user_options_destroy (hashcat_ctx_t *hashcat_ctx)
   hcfree (user_options->hc_argv_alias);
 
   hcfree (user_options->lookup_alias);
+  hcfree (user_options->session_alloc);
 
   option_table_destroy (hashcat_ctx);
 
@@ -220,9 +225,10 @@ void user_options_destroy (hashcat_ctx_t *hashcat_ctx)
 }
 
 // The module options are collected before the command line is parsed, because the parse needs them.
-// Two core options control how they are collected: --cache-path names where their cache file is, and
-// --module-cache-rebuild has it built again. Those two are read here first, the way getopt reads a
-// long option, an unambiguous start of its name included, and the parse reads them again later.
+// Three core options control how they are collected: --cache-path and --profile-dir decide where their
+// cache file is, and --module-cache-rebuild has it built again. Those three are read here first, the
+// way getopt reads a long option, an unambiguous start of its name included, and the parse reads them
+// again later.
 
 static const char *const PRESCAN_CORE_NAMES[] =
 {
@@ -279,7 +285,11 @@ void user_options_prescan (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       continue;
     }
 
-    if (prescan_match (arg, typed_len, "cache-path") == false) continue;
+    const bool is_cache   = prescan_match (arg, typed_len, "cache-path");
+    const bool is_profile = prescan_match (arg, typed_len, "profile-dir");
+    const bool is_plugins = prescan_match (arg, typed_len, "plugins-dir");
+
+    if ((is_cache == false) && (is_profile == false) && (is_plugins == false)) continue;
 
     char *value = NULL;
 
@@ -296,7 +306,11 @@ void user_options_prescan (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
 
     // an empty one is refused by the parse, and until then it names no directory
 
-    if ((value != NULL) && (value[0] != 0)) user_options->cache_path = value;
+    if ((value == NULL) || (value[0] == 0)) continue;
+
+    if (is_cache   == true) user_options->cache_path  = value;
+    if (is_profile == true) user_options->profile_dir = value;
+    if (is_plugins == true) user_options->plugins_dir = value;
   }
 }
 
@@ -372,9 +386,9 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       case IDX_HASH_INFO:                 user_options->hash_info++;                                                 break;
       case IDX_FORCE:                     user_options->force                     = true;                            break;
       case IDX_SELF_TEST_DISABLE:         user_options->self_test                 = false;                           break;
-      case IDX_SKIP:                      user_options->skip                      = hc_strtoull (optarg, NULL, 10);
+      case IDX_SKIP:                      hc_strtou128 (optarg, &user_options->skip);
                                           user_options->skip_chgd                 = true;                            break;
-      case IDX_LIMIT:                     user_options->limit                     = hc_strtoull (optarg, NULL, 10);
+      case IDX_LIMIT:                     hc_strtou128 (optarg, &user_options->limit);
                                           user_options->limit_chgd                = true;                            break;
       case IDX_KEEP_GUESSING:             user_options->keep_guessing             = true;                            break;
       case IDX_KEYSPACE:                  user_options->keyspace                  = true;                            break;
@@ -391,6 +405,8 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
                                           user_options->stdin_count_chgd          = true;                            break;
       case IDX_STDIN_TIMEOUT_ABORT:       user_options->stdin_timeout_abort       = hc_strtoul (optarg, NULL, 10);
                                           user_options->stdin_timeout_abort_chgd  = true;                            break;
+      case IDX_STDIN_TIMEOUT_FLUSH:       user_options->stdin_timeout_flush       = hc_strtoul (optarg, NULL, 10);
+                                          user_options->stdin_timeout_flush_chgd  = true;                            break;
       case IDX_IDENTIFY:                  user_options->identify                  = true;                            break;
       case IDX_SPEED_ONLY:                user_options->speed_only                = true;                            break;
       case IDX_LENGTH_SORT_DISABLE:       user_options->length_sort_disable       = true;                            break;
@@ -398,6 +414,8 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       case IDX_RESTORE_DISABLE:           user_options->restore_enable            = false;                           break;
       case IDX_RESTORE_FILE_PATH:         user_options->restore_file_path         = optarg;                          break;
       case IDX_CACHE_PATH:                user_options->cache_path                = optarg;                          break;
+      case IDX_PROFILE_DIR:               user_options->profile_dir               = optarg;                          break;
+      case IDX_PLUGINS_DIR:               user_options->plugins_dir               = optarg;                          break;
       case IDX_STATUS:                    user_options->status                    = true;                            break;
       case IDX_STATUS_JSON:               user_options->status_json               = true;                            break;
       case IDX_PIPELINE_STATS:            user_options->pipeline_stats            = true;                            break;
@@ -472,6 +490,8 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
                                           user_options->backend_vector_width_chgd = true;                            break;
       case IDX_BYPASS_DELAY:              user_options->bypass_delay              = hc_strtoul (optarg, NULL, 10);
                                           user_options->bypass_delay_chgd         = true;                            break;
+      case IDX_BYPASS_ETA:                user_options->bypass_eta                = hc_strtoul (optarg, NULL, 10);
+                                          user_options->bypass_eta_chgd           = true;                            break;
       case IDX_BYPASS_THRESHOLD:          user_options->bypass_threshold          = hc_strtoul (optarg, NULL, 10);
                                           user_options->bypass_threshold_chgd     = true;                            break;
       case IDX_OPENCL_DEVICE_TYPES:       user_options->opencl_device_types       = optarg;                          break;
@@ -483,8 +503,6 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
                                           user_options->kernel_loops_chgd         = true;                            break;
       case IDX_KERNEL_THREADS:            user_options->kernel_threads            = hc_strtoul (optarg, NULL, 10);
                                           user_options->kernel_threads_chgd       = true;                            break;
-      case IDX_SPIN_DAMP:                 user_options->spin_damp                 = hc_strtoul (optarg, NULL, 10);
-                                          user_options->spin_damp_chgd            = true;                            break;
       case IDX_HWMON_DISABLE:             user_options->hwmon                     = false;                           break;
       case IDX_HWMON_TEMP_ABORT:          user_options->hwmon_temp_abort          = hc_strtoul (optarg, NULL, 10);   break;
       case IDX_LOGFILE_DISABLE:           user_options->logfile                   = false;                           break;
@@ -524,6 +542,7 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
                                           user_options->brain_port_chgd           = true;                            break;
       case IDX_BRAIN_SESSION:             user_options->brain_session             = hc_strtoul (optarg, NULL, 16);   break;
       case IDX_BRAIN_SESSION_WHITELIST:   user_options->brain_session_whitelist   = optarg;                          break;
+      case IDX_BRAIN_SERVER_DUMP_DIR:     user_options->brain_server_dump_dir     = optarg;                          break;
       #endif
       case IDX_COLOR_CRACKED:             user_options->color_cracked             = true;                            break;
       case IDX_HASH_COPY:                 user_options->hash_copy                 = true;                            break;
@@ -696,6 +715,24 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
         show_error = false;
       }
     }
+    else if (user_options->attack_mode == ATTACK_MODE_PRINCE)
+    {
+      // at least the wordlist, and settings after it
+
+      if (user_options->hc_argc >= 1)
+      {
+        show_error = false;
+      }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_TOKENMASK)
+    {
+      // the mask, and settings after it
+
+      if (user_options->hc_argc >= 1)
+      {
+        show_error = false;
+      }
+    }
     else if (user_options->attack_mode == ATTACK_MODE_HYBRID1)
     {
       // at least one wordlist, and the mask
@@ -774,6 +811,24 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
       // at least one wordlist and the table, and settings after them
 
       if (user_options->hc_argc >= 2)
+      {
+        show_error = false;
+      }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_PRINCE)
+    {
+      // at least the wordlist, and settings after it
+
+      if (user_options->hc_argc >= 1)
+      {
+        show_error = false;
+      }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_TOKENMASK)
+    {
+      // the mask, and settings after it
+
+      if (user_options->hc_argc >= 1)
       {
         show_error = false;
       }
@@ -863,6 +918,24 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
         show_error = false;
       }
     }
+    else if (user_options->attack_mode == ATTACK_MODE_PRINCE)
+    {
+      // the hash file and the wordlist
+
+      if (user_options->hc_argc >= 2)
+      {
+        show_error = false;
+      }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_TOKENMASK)
+    {
+      // the hash file and the mask, with settings after it
+
+      if (user_options->hc_argc >= 2)
+      {
+        show_error = false;
+      }
+    }
     else if (user_options->attack_mode == ATTACK_MODE_HYBRID1)
     {
       // the hash file, at least one wordlist, and the mask
@@ -922,74 +995,97 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
 
 void user_options_session_auto (hashcat_ctx_t *hashcat_ctx)
 {
+  const char *mode = NULL;
   user_options_t *user_options = hashcat_ctx->user_options;
+
+  // Use dedicated session names for these operations
+  // when --session is not explicitly specified
 
   if (strcmp (user_options->session, PROGNAME) == 0)
   {
     if (user_options->benchmark == true)
     {
       user_options->session = "benchmark";
-    }
-
-    if (user_options->hash_info > 0)
-    {
-      user_options->session = "hash_info";
-    }
-
-    if (user_options->usage > 0)
-    {
-      user_options->session = "usage";
+      return;
     }
 
     if (user_options->speed_only == true)
     {
       user_options->session = "speed_only";
+      return;
     }
 
     if (user_options->progress_only == true)
     {
       user_options->session = "progress_only";
-    }
-
-    if (user_options->total_candidates == true)
-    {
-      user_options->session = "candidates";
-    }
-
-    if (user_options->keyspace == true)
-    {
-      user_options->session = "keyspace";
-    }
-
-    if (user_options->lookup != NULL)
-    {
-      user_options->session = "lookup";
+      return;
     }
 
     if (user_options->stdout_flag == true)
     {
       user_options->session = "stdout";
+      return;
     }
 
     if (user_options->backend_info > 0)
     {
       user_options->session = "backend_info";
+      return;
     }
+  }
 
-    if (user_options->show == true)
-    {
-      user_options->session = "show";
-    }
+  if (user_options->hash_info > 0)
+  {
+    mode = "hash_info";
+  }
 
-    if (user_options->left == true)
-    {
-      user_options->session = "left";
-    }
+  if (user_options->usage > 0)
+  {
+    mode = "usage";
+  }
 
-    if (user_options->identify == true)
-    {
-      user_options->session = "identify";
-    }
+  if (user_options->total_candidates == true)
+  {
+    mode = "candidates";
+  }
+
+  if (user_options->keyspace == true)
+  {
+    mode = "keyspace";
+  }
+
+  if (user_options->lookup != NULL)
+  {
+    mode = "lookup";
+  }
+
+  if (user_options->show == true)
+  {
+    mode = "show";
+  }
+
+  if (user_options->left == true)
+  {
+    mode = "left";
+  }
+
+  if (user_options->identify == true)
+  {
+    mode = "identify";
+  }
+
+  if (mode != NULL)
+  {
+    // Operations such as --show and --left should work without requiring
+    // users to manually specify a different session name when hashcat is
+    // already running.
+    //
+    // Append the operation name to avoid session conflicts, whether
+    // --session is explicitly specified or the default name is used.
+
+    hc_asprintf (&user_options->session_alloc, "%s.%s", user_options->session, mode);
+
+    user_options->session = user_options->session_alloc;
   }
 }
 
@@ -1038,7 +1134,7 @@ static void user_options_alias_attack_mode (hashcat_ctx_t *hashcat_ctx)
 
   const bool hybrid_takes_rules = (hybrid_is_typed == true) && (rules_given == true);
 
-  if ((attack_mode != ATTACK_MODE_COMBI) && (attack_mode != ATTACK_MODE_HYBRID1) && (attack_mode != ATTACK_MODE_HYBRID2) && (attack_mode != ATTACK_MODE_PCFG) && (attack_mode != ATTACK_MODE_TABLE) && (mask_takes_rules == false) && (hybrid_takes_rules == false)) return;
+  if ((attack_mode != ATTACK_MODE_COMBI) && (attack_mode != ATTACK_MODE_HYBRID1) && (attack_mode != ATTACK_MODE_HYBRID2) && (attack_mode != ATTACK_MODE_PCFG) && (attack_mode != ATTACK_MODE_TABLE) && (attack_mode != ATTACK_MODE_PRINCE) && (attack_mode != ATTACK_MODE_TOKENMASK) && (mask_takes_rules == false) && (hybrid_takes_rules == false)) return;
 
   // The argument count was checked against the mode the user typed, so anything that did not pass
   // that check is left alone for the error to be reported the way it always was.
@@ -1168,11 +1264,27 @@ static void user_options_alias_attack_mode (hashcat_ctx_t *hashcat_ctx)
   }
   else
   {
-    // -a 4 and -a 5 are feed attacks whose feed is already known, so the whole rewrite is the feed
-    // name in front of the work arguments. What follows it is what that feed reads either way: for
-    // pcfg a ruleset and settings, for table the wordlists, the table and settings.
+    // -a 4, -a 5, -a 10 and -a 13 are feed attacks whose feed is already known, so the whole rewrite is
+    // the feed name in front of the work arguments. What follows it is what that feed reads either way:
+    // for pcfg a ruleset and settings, for table the wordlists and the table, for prince a wordlist, and
+    // for tokenmask the mask.
 
-    hc_argv[hc_argc_new] = (attack_mode == ATTACK_MODE_PCFG) ? "pcfg" : "table";
+    char *feed_name = "table";
+
+    if (attack_mode == ATTACK_MODE_PCFG)
+    {
+      feed_name = "pcfg";
+    }
+    else if (attack_mode == ATTACK_MODE_PRINCE)
+    {
+      feed_name = "prince";
+    }
+    else if (attack_mode == ATTACK_MODE_TOKENMASK)
+    {
+      feed_name = "tokenmask";
+    }
+
+    hc_argv[hc_argc_new] = feed_name;
 
     hc_argc_new++;
 
@@ -1247,7 +1359,6 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     user_options->hwmon               = false;
     user_options->left                = false;
     user_options->logfile             = false;
-    user_options->spin_damp           = 0;
     user_options->outfile_check_timer = 0;
     user_options->potfile             = false;
     user_options->restore_enable      = false;
@@ -1259,15 +1370,10 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     user_options->status_timer        = 0;
     user_options->bitmap_min          = 1;
     user_options->bitmap_max          = 1;
-
-    // the slow candidate path prints nothing usable for a mask here, and --stdout ignores -S
-
-    user_options->slow_candidates     = false;
   }
 
-  // After --stdout has dropped -S and before the actions below turn the client off: --keyspace and
-  // --speed-only measure the path the candidate feature puts a cracking run on, so they keep that
-  // path, while -b drops it again.
+  // Before the actions below turn the client off: --keyspace and --speed-only measure the path the
+  // candidate feature puts a cracking run on, so they keep that path, while -b drops it again.
 
   #ifdef WITH_BRAIN
   if (user_options->brain_client == true)
@@ -1299,7 +1405,6 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     //user_options->hwmon               = false;
     user_options->left                = false;
     user_options->logfile             = false;
-    user_options->spin_damp           = 0;
     user_options->outfile_check_timer = 0;
     user_options->potfile             = false;
     user_options->restore_enable      = false;
@@ -1336,7 +1441,6 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     user_options->increment           = INCREMENT_NONE;
     user_options->left                = false;
     user_options->logfile             = false;
-    user_options->spin_damp           = 0;
     user_options->potfile             = false;
     user_options->progress_only       = false;
     user_options->restore_enable      = false;
@@ -1491,9 +1595,20 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     user_options->restore_position = false;
   }
 
+  // From here on --limit is where the window ends. An end past the type's range lies past every
+  // keyspace, and so does the largest value. The sum therefore stops there rather than wrapping to a
+  // position near the start.
+
   if (user_options->skip != 0 && user_options->limit != 0)
   {
-    user_options->limit += user_options->skip;
+    if (overflow_check_u128_add (user_options->limit, user_options->skip) == true)
+    {
+      user_options->limit = U128_MAX;
+    }
+    else
+    {
+      user_options->limit += user_options->skip;
+    }
   }
 
   if (user_options->markov_threshold == 0)
@@ -1863,8 +1978,16 @@ static u32 user_options_extra_base_source (hashcat_ctx_t *hashcat_ctx)
   // base from the mask. Which kernel it will be is decided inside hashconfig_init, which has not run,
   // so the answer given here is the pure one and user_options_extra_init_late () upgrades it once the
   // kernel type is known.
+  //
+  // --slow-candidates builds every candidate on the host, which can put the mask in front. It has no
+  // producer for a mask base, so there the dictionary is the base whatever the kernel.
 
-  if (attack_mode == ATTACK_MODE_HYBRID2) return BASE_SOURCE_MASK;
+  if (user_options->attack_mode_typed == ATTACK_MODE_HYBRID2)
+  {
+    if (user_options->slow_candidates == true) return BASE_SOURCE_FEED;
+
+    return BASE_SOURCE_MASK;
+  }
 
   return BASE_SOURCE_FEED;
 }
@@ -1909,7 +2032,7 @@ void user_options_extra_init_late (hashcat_ctx_t *hashcat_ctx)
   // so it takes its base from the dictionary; the pure kernel can only append, so the mask has to be
   // the base and the dictionary the amplifier.
 
-  if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
+  if (user_options->attack_mode_typed == ATTACK_MODE_HYBRID2)
   {
     if (user_options_extra->base_source != BASE_SOURCE_MASK) return;
 
@@ -1968,11 +2091,20 @@ void user_options_extra_init_late (hashcat_ctx_t *hashcat_ctx)
   user_options_extra->wordlist_mode = WL_MODE_MASK;
 
   // The wordlist has moved from the base loop to the amplifier loop and every producer picks its rule
-  // by role, so the rule that named the word has to move with it. -j named it before and names it
-  // still.
+  // by role, so the rule that governs the wordlist has to move with it. For -a 7 that word is the
+  // defined right hand side and -k governs it. For -a 12 the wordlist rode in on a ?w and keeps -j
+  // wherever its mask puts the marker; a word meant to take -k is written as a ?q instead.
 
-  user_options_extra->rule_buf_amp = user_options->rule_buf_l;
-  user_options_extra->rule_len_amp = user_options_extra->rule_len_l;
+  if (user_options->attack_mode_typed == ATTACK_MODE_HYBRID2)
+  {
+    user_options_extra->rule_buf_amp = user_options->rule_buf_r;
+    user_options_extra->rule_len_amp = user_options_extra->rule_len_r;
+  }
+  else
+  {
+    user_options_extra->rule_buf_amp = user_options->rule_buf_l;
+    user_options_extra->rule_len_amp = user_options_extra->rule_len_l;
+  }
 }
 
 void user_options_extra_init (hashcat_ctx_t *hashcat_ctx)
@@ -2016,17 +2148,17 @@ void user_options_extra_init (hashcat_ctx_t *hashcat_ctx)
   user_options_extra->rule_buf_amp  = user_options->rule_buf_r;
   user_options_extra->rule_len_amp  = user_options_extra->rule_len_r;
 
-  // -a 7 appends a word to a mask, so its word is the right hand side and -k is the rule for it. That
-  // holds whichever loop the word ends up in: the optimized kernel makes it the base and the pure
-  // kernel makes it the amplifier, and -k applies either way. Which means this one does not have to
-  // wait for the kernel type, and it must not: the pure kernel counts that dictionary twice, once in
-  // combinator_ctx_init and once per round in straight_ctx_update_loop, and the two counts divide into
-  // each other. They have to be made with the same rule.
+  // The two word markers carry the two rules: ?w is the base word and takes -j, ?q is the amplifier
+  // word and takes -k, which is what the defaults above already say and what -a 1 and -a 12 both use.
   //
-  // The mask is the other side and nothing applies a rule to a mask, so both fields naming -k is right
-  // rather than merely harmless.
+  // -a 7 is the exception. It appends a single word to a mask and that word is defined to be the right
+  // hand side, so -k names it even though it rides in on a ?w. The optimized kernel makes that word the
+  // base, so the base rule has to carry the -k; the pure kernel makes it the amplifier, where -k is
+  // already the default. This is settled here, before the kernel type is known, and it must be: the
+  // pure kernel counts that dictionary twice, once in combinator_ctx_init and once per round in
+  // straight_ctx_update_loop, and the two counts divide into each other, so both use the same rule.
 
-  if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
+  if (user_options->attack_mode_typed == ATTACK_MODE_HYBRID2)
   {
     user_options_extra->rule_buf_base = user_options->rule_buf_r;
     user_options_extra->rule_len_base = user_options_extra->rule_len_r;
@@ -2273,6 +2405,76 @@ u64 user_options_extra_amplifier (hashcat_ctx_t *hashcat_ctx)
   return 1;
 }
 
+// Whether the base words of this run are counted in candidates by the feed itself rather than at the
+// mean cell. Only the device engine amplifies by a cell that differs from one base word to the next,
+// and only a feed that exports global_dev_cands () can say what a stretch of them holds.
+
+bool user_options_extra_base_cands_exact (const hashcat_ctx_t *hashcat_ctx)
+{
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  const generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE];
+
+  if (user_options->slow_candidates == true) return false;
+
+  if (user_options_extra->attack_kern != ATTACK_KERN_PCFG) return false;
+
+  if (generic_ctx->dev_avg == 0) return false;
+
+  if (generic_ctx->global_dev_cands == NULL) return false;
+
+  return true;
+}
+
+// The candidates the first base_words base words of the run stand for, for one salt. This is what a
+// --skip, a --limit, a seek or a restore point is booked at.
+//
+// The mean cell is right only where the base words passed over average it. A token mask under
+// --increment is where they do not: its one position mask carries 36 candidates a base word over the
+// Arabic tokens and its longer masks 46656, so a --skip past the short masks would take the mean of
+// the whole run off the total, and the progress would read 1679616/1594713. A feed that can count its
+// cells answers here, and every other run is counted at the mean cell as before. overflow is set, and
+// the product returned anyway, when the count does not fit.
+
+u128 user_options_extra_base_cands (hashcat_ctx_t *hashcat_ctx, const u128 base_words, bool *overflow)
+{
+  u128 cells = GENERIC_KEYSPACE_UNKNOWN_U128;
+
+  if (user_options_extra_base_cands_exact (hashcat_ctx) == true)
+  {
+    generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE];
+
+    cells = generic_ctx->global_dev_cands (&generic_ctx->global_ctx, base_words);
+  }
+
+  if (cells == GENERIC_KEYSPACE_UNKNOWN_U128)
+  {
+    const u64 amplifier = user_options_extra_amplifier (hashcat_ctx);
+
+    if (overflow_check_u128_mul (base_words, amplifier) == true) overflow[0] = true;
+
+    const u128 candidates = base_words * amplifier;
+
+    return candidates;
+  }
+
+  // Where the engine applies the rules itself, every candidate of a cell is tried once per rule, as
+  // user_options_extra_amplifier () multiplies the mean cell.
+
+  const straight_ctx_t *straight_ctx = hashcat_ctx->straight_ctx;
+
+  const bool dev_rules = hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE].global_ctx.dev_rules;
+
+  const u64 rules = (dev_rules == true) ? straight_ctx->kernel_rules_cnt : 1;
+
+  if (overflow_check_u128_mul (cells, rules) == true) overflow[0] = true;
+
+  const u128 candidates = cells * rules;
+
+  return candidates;
+}
+
 int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
 {
   folder_config_t      *folder_config      = hashcat_ctx->folder_config;
@@ -2372,6 +2574,13 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
   if (hc_path_read (folder_config->shared_dir) == false)
   {
     event_log_error (hashcat_ctx, "%s: %s", folder_config->shared_dir, strerror (errno));
+
+    return -1;
+  }
+
+  if (hc_path_read (folder_config->plugins_dir) == false)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", folder_config->plugins_dir, strerror (errno));
 
     return -1;
   }
@@ -2962,6 +3171,17 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
 
         return -1;
       }
+
+      // The log is opened for every line it gets, and an xz or zstd one would refuse each of them.
+
+      const char *container = hc_path_container_name (logfile_ctx->logfile);
+
+      if ((strcmp (container, "xz") == 0) || (strcmp (container, "zstd") == 0))
+      {
+        event_log_error (hashcat_ctx, "%s: Cannot append to an existing %s file. Decompress it or choose another file.", logfile_ctx->logfile, container);
+
+        return -1;
+      }
     }
     else
     {
@@ -3009,6 +3229,22 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
       if (hc_path_write (outfile_ctx->filename) == false)
       {
         event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, strerror (errno));
+
+        return -1;
+      }
+
+      // A crack goes only to an outfile that is a plain file, so a compressed one would lose every
+      // crack. --stdout can append to a gzip file. Nothing can append to xz or zstd.
+
+      const char *container = hc_path_container_name (outfile_ctx->filename);
+
+      const bool stdout_gzip = (user_options->stdout_flag == true) && (strcmp (container, "gzip") == 0);
+
+      if ((container[0] != 0) && (stdout_gzip == false))
+      {
+        event_log_error (hashcat_ctx, "%s: Cannot append to an existing %s file. Decompress it or choose another file.", outfile_ctx->filename, container);
+
+        status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
 
         return -1;
       }
@@ -3267,6 +3503,8 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
       {
         const int path_errno = errno;
 
+        event_log_error (hashcat_ctx, "Invalid hash-mode '%u' selected.", user_options->hash_mode);
+
         status_set_rc_error (hashcat_ctx, path_missing_rc (path_errno));
       }
 
@@ -3296,9 +3534,16 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
 
   // same check but for an backend kernel
 
-  char *kernelfile = (char *) hcmalloc (HCBUFSIZ_SMALL);
+  char *kernelfile = (char *) hcmalloc (KERNEL_PATH_SZ);
 
   generate_source_kernel_filename (false, ATTACK_EXEC_OUTSIDE_KERNEL, ATTACK_KERN_STRAIGHT, 4000, 0, folder_config->shared_dir, kernelfile);
+
+  if (kernel_path_fits (hashcat_ctx, kernelfile) == false)
+  {
+    hcfree (kernelfile);
+
+    return -1;
+  }
 
   if (hc_path_read (kernelfile) == false)
   {
@@ -3409,6 +3654,7 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_ctx_t  *logfile_ctx  = hashcat_ctx->logfile_ctx;
 
   #ifdef WITH_BRAIN
+  logfile_top_string (user_options->brain_server_dump_dir);
   logfile_top_string (user_options->brain_session_whitelist);
   #endif
   logfile_top_string (user_options->encrypt_with_pubkey);
@@ -3418,6 +3664,7 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_top_string (user_options->bridge_parameter4);
   logfile_top_string (user_options->hash_recipe);
   logfile_top_string (user_options->cache_path);
+  logfile_top_string (user_options->profile_dir);
   logfile_top_string (user_options->cpu_affinity);
   logfile_top_string (user_options->custom_charset_1);
   logfile_top_string (user_options->custom_charset_2);
@@ -3447,8 +3694,10 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   #ifdef WITH_BRAIN
   logfile_top_string (user_options->brain_host);
   #endif
-  logfile_top_uint64 (user_options->limit);
-  logfile_top_uint64 (user_options->skip);
+
+  logfile_top_uint128 (user_options->limit);
+  logfile_top_uint128 (user_options->skip);
+
   logfile_top_uint64 (user_options->stdin_count);
   logfile_top_uint   (user_options->attack_mode);
   logfile_top_uint   (user_options->backend_devices_virtmulti);
@@ -3522,7 +3771,6 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_top_uint   (user_options->slow_candidates);
   logfile_top_uint   (user_options->show);
   logfile_top_uint   (user_options->speed_only);
-  logfile_top_uint   (user_options->spin_damp);
   logfile_top_uint   (user_options->status);
   logfile_top_uint   (user_options->json);
   logfile_top_uint   (user_options->status_json);

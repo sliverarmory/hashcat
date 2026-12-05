@@ -9,7 +9,7 @@ import hashlib
 
 from Crypto.Cipher import AES
 
-from lib.test_helpers import random_number, random_hex_string
+from lib.test_helpers import random_number, random_hex_string, test_iteration_parameters
 
 # ENCsecurity Data Vault, PBKDF2-HMAC-SHA256 with a keychain. The derived key first decrypts a 128
 # byte keychain in the same nb_keys parallel AES-ECB counter mode, and the keychain in turn supplies
@@ -49,11 +49,24 @@ def _ctr_stream(aes, ivs, num_keys, counter_start, nblocks):
   return out_all
 
 
-def module_constraints():
-  return [[0, 256], [64, 64], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [64, 64],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
 
 
-def module_generate_hash(word, salt, algo=None, iv=None, ct=None, iter=None, keychain=None):
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
+
+
+def module_generate_hash(word, salt, algo=None, iv=None, ct=None, iter=None, keychain=None, iterations=None):
   if algo is None:
     algo = random_number(1, 4)
 
@@ -61,7 +74,7 @@ def module_generate_hash(word, salt, algo=None, iv=None, ct=None, iter=None, key
     iv = random_hex_string(16)
 
   if iter is None:
-    iter = 100000
+    iter = 100000 if iterations is None else iterations
 
   if keychain is None:
     keychain = random_hex_string(256)

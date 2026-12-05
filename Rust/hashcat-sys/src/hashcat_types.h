@@ -29,6 +29,7 @@ typedef struct salt
     u32 salt_len_pc;
     u32 salt_iter;
     u32 salt_iter2;
+    u32 salt_iter3;
     u32 salt_dimy;
     u32 salt_sign[2];
     u32 salt_repeats;
@@ -68,12 +69,8 @@ typedef struct
 
 typedef struct
 {
-    u32 hash_buf[256];
     u32 hash_len;
-
-    u32 salt_buf[256];
     u32 salt_len;
-
 } generic_io_t;
 
 /// Context of a bridge, including parameters and function pointers for the different steps.

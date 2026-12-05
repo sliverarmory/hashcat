@@ -19,16 +19,22 @@
 #undef RC4_FOLD_ON_POCL
 #endif
 
+#ifndef FIXED_LOCAL_SIZE
+#define FIXED_LOCAL_SIZE 32
+#endif
+
 #define COMPARE_S M2S(INCLUDE_PATH/inc_comp_single.cl)
 #define COMPARE_M M2S(INCLUDE_PATH/inc_comp_multi.cl)
 
 typedef struct krb5asrep
 {
-  u32 account_info[512];
+  u32 raw_token[512];
   u32 checksum[4];
   u32 edata2[5120];
   u32 edata2_len;
   u32 format;
+  u32 user[128];
+  u32 realm[128];
 } krb5asrep_t;
 
 typedef struct asrep_tmp
@@ -66,6 +72,15 @@ KERNEL_FQ KERNEL_FA void m35400_init (KERN_ATTR_TMPS_ESALT (asrep_tmp_t, krb5asr
   in[ 6] = pws[gid].i[ 6];
   in[ 7] = pws[gid].i[ 7];
 
+  if (is_valid_hex_32_incl_uppercase (in[0]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[1]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[2]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[3]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[4]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[5]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[6]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (in[7]) == 0) return;
+
   u8 nt16[16];
 
   PRIVATE_AS u8 *in_ptr = (PRIVATE_AS u8 *) in;
@@ -92,6 +107,16 @@ KERNEL_FQ KERNEL_FA void m35400_comp (KERN_ATTR_TMPS_ESALT (asrep_tmp_t, krb5asr
   const u64 lid = get_local_id  (0);
 
   if (gid >= GID_CNT) return;
+
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[0]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[1]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[2]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[3]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[4]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[5]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[6]) == 0) return;
+  if (is_valid_hex_32_incl_uppercase (pws[gid].i[7]) == 0) return;
+
 
   u32 checksum[4];
   checksum[0] = esalt_bufs[DIGESTS_OFFSET_HOST].checksum[0];
@@ -161,8 +186,10 @@ KERNEL_FQ KERNEL_FA void m35400_comp (KERN_ATTR_TMPS_ESALT (asrep_tmp_t, krb5asr
   }
 
   if (((out0[2] & 0x00ff80ff) != 0x00300079) &&
+      ((out0[2] & 0x00ff80ff) != 0x0030007a) &&
       ((out0[2] & 0xFF00FFFF) != 0x30008179) &&
-      ((out0[2] & 0x0000FFFF) != 0x00008279 || (out0[3] & 0x000000FF) != 0x00000030))
+      ((out0[2] & 0xFF00FFFF) != 0x3000817a) &&
+      (((out0[2] & 0x0000FFFF) != 0x00008279 && (out0[2] & 0x0000FFFF) != 0x0000827a) || (out0[3] & 0x000000FF) != 0x00000030))
   {
     return;
   }

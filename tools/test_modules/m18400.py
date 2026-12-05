@@ -9,15 +9,28 @@ import hashlib
 
 from Crypto.Cipher import AES
 
-from lib.test_helpers import random_hex_string
+from lib.test_helpers import random_hex_string, test_iteration_parameters
 
 # Open Document Format (ODF) 1.2. The password is SHA-256 hashed, that digest is the PBKDF2-HMAC-SHA1
 # input for a 32 byte AES key, and the file blob is AES-CBC. The stored checksum is SHA-256 of the
 # plaintext, so verify decrypts and re-encrypts from the file's own fields.
 
 
-def module_constraints():
-  return [[0, 256], [32, 32], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [32, 32],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 1000}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None, iv=None, plain=None):

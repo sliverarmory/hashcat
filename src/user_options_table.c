@@ -112,7 +112,7 @@ typedef enum option_action
 
 #define AM(n) (1u << (n))
 
-#define AM_ALL (AM (0) | AM (1) | AM (3) | AM (4) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12))
+#define AM_ALL (AM (0) | AM (1) | AM (3) | AM (4) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (10) | AM (12) | AM (13))
 
 typedef enum option_type
 {
@@ -120,6 +120,7 @@ typedef enum option_type
   OPTION_TYPE_COUNTER,
   OPTION_TYPE_U32,
   OPTION_TYPE_U64,
+  OPTION_TYPE_U128,
   OPTION_TYPE_STR,
 
 } option_type_t;
@@ -147,6 +148,10 @@ typedef struct option_given
 
 } option_given_t;
 
+// The text of a number option, long enough for any u128 in decimal.
+
+typedef char option_num_t[U128_DEC_SIZE];
+
 typedef struct option_rule option_rule_t;
 
 // Every array below has one element per option: the core options and then the module options, which
@@ -166,7 +171,7 @@ typedef struct option_table
 
   option_given_t *given;
   u64            *value;
-  char          (*numbers)[24];
+  option_num_t   *numbers;
 
   option_id_t    *order;
   u32             order_cnt;
@@ -370,6 +375,8 @@ static bool vf_session             (option_table_t *table, const option_id_t id,
 static bool vf_rule                (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_hash_recipe         (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_cache_path          (option_table_t *table, const option_id_t id, option_text_t *text);
+static bool vf_profile_dir         (option_table_t *table, const option_id_t id, option_text_t *text);
+static bool vf_plugins_dir         (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_vector_width        (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_backend_devices     (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_device_types        (option_table_t *table, const option_id_t id, option_text_t *text);
@@ -392,7 +399,7 @@ static bool sf_device_types        (const option_table_t *table, const option_id
   {                                                                                 \
     .type         = OPTION_TYPE_STR,                                                \
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,         \
-    .attack_modes = AM (3) | AM (4) | AM (6) | AM (7) | AM (8) | AM (12),           \
+    .attack_modes = AM (3) | AM (4) | AM (6) | AM (7) | AM (8) | AM (12) | AM (13), \
     .static_fn    = sf_custom_charset,                                              \
     .late         = LATE_FEED_MASK,                                                 \
   }
@@ -486,6 +493,13 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .actions      = ACT_CRACK,
     .requires     = { OPT_BYPASS_DELAY },
   },
+  [OPT_BYPASS_ETA] =
+  {
+    .type         = OPTION_TYPE_U32,
+    .flags        = OPTION_FLAG_MIN,
+    .min          = 1,
+    .actions      = ACT_CRACK,
+  },
   [OPT_BENCHMARK_ALL] =
   {
     .type         = OPTION_TYPE_FLAG,
@@ -563,6 +577,13 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .value_fn     = vf_cache_path,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_BENCHMARK | ACT_SPEED_ONLY | ACT_MODULE_CACHE,
   },
+  [OPT_PLUGINS_DIR] =
+  {
+    .type         = OPTION_TYPE_STR,
+    .flags        = OPTION_FLAG_NONEMPTY,
+    .value_fn     = vf_plugins_dir,
+    .actions      = ACT_CRACK | ACT_STDOUT | ACT_BENCHMARK | ACT_SPEED_ONLY | ACT_MODULE_CACHE,
+  },
   [OPT_CPU_AFFINITY] =
   {
     .type         = OPTION_TYPE_STR,
@@ -627,9 +648,15 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_SESSION,
   },
+  // A generated rule is written into a buffer of RP_RULE_SIZE bytes, up to three for each function,
+  // and a kernel rule holds MAX_KERNEL_RULES functions. Bounding the count by the second keeps the
+  // first, and every generated rule then converts.
+
   [OPT_RP_GEN_FUNC_MAX] =
   {
     .type         = OPTION_TYPE_U32,
+    .flags        = OPTION_FLAG_MAX,
+    .max          = MAX_KERNEL_RULES,
     .def          = RP_GEN_FUNC_MAX,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
   },
@@ -715,7 +742,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
-    .attack_modes = AM (3) | AM (4) | AM (6) | AM (7) | AM (8) | AM (12),
+    .attack_modes = AM (3) | AM (4) | AM (6) | AM (7) | AM (8) | AM (12) | AM (13),
   },
   [OPT_HEX_SALT] =
   {
@@ -727,7 +754,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (0) | AM (1) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12),
+    .attack_modes = AM (0) | AM (1) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (10) | AM (12),
   },
   [OPT_HOOK_THREADS] =
   {
@@ -752,7 +779,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .max          = INCREMENT_MAX,
     .def          = INCREMENT_MAX,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE,
-    .attack_modes = AM (1) | AM (3) | AM (6) | AM (7),
+    .attack_modes = AM (1) | AM (3) | AM (6) | AM (7) | AM (13),
     .requires_any = { OPT_INCREMENT, OPT_INCREMENT_INVERSE },
   },
   [OPT_INCREMENT_MIN] =
@@ -763,13 +790,14 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .def          = INCREMENT_MIN,
     .le           = OPT_INCREMENT_MAX,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE,
-    .attack_modes = AM (1) | AM (3) | AM (6) | AM (7),
+    .attack_modes = AM (1) | AM (3) | AM (6) | AM (7) | AM (13),
     .requires_any = { OPT_INCREMENT, OPT_INCREMENT_INVERSE },
   },
 
-  // -a 12 is left out because its ?w has a fixed position in the mask, and a shorter mask has nowhere
-  // to put it. A feed can read a mask, and the increment code would then shorten it as well, so the
-  // feed attacks are refused rather than ignored. -a 0 and -a 9 never build a mask.
+  // -a 12 keeps its ?w at a fixed mask position a shorter mask has no room for. The other modes in
+  // conflict_modes below are feed attacks, where hashcat's increment would shorten a mask the feed owns.
+  // -a 13 is a feed too but is allowed: it reads these options and lengthens its own mask list. -a 0 and
+  // -a 9 never build a mask.
 
   [OPT_INCREMENT] =
   {
@@ -777,15 +805,15 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .flags          = OPTION_FLAG_MAX,
     .max            = 2,
     .actions        = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE,
-    .attack_modes   = AM (1) | AM (3) | AM (6) | AM (7),
-    .conflict_modes = AM (4) | AM (5) | AM (8) | AM (12),
+    .attack_modes   = AM (1) | AM (3) | AM (6) | AM (7) | AM (13),
+    .conflict_modes = AM (4) | AM (5) | AM (8) | AM (10) | AM (12),
   },
   [OPT_INCREMENT_INVERSE] =
   {
     .type           = OPTION_TYPE_FLAG,
     .actions        = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE,
-    .attack_modes   = AM (1) | AM (3) | AM (6) | AM (7),
-    .conflict_modes = AM (4) | AM (5) | AM (8) | AM (12),
+    .attack_modes   = AM (1) | AM (3) | AM (6) | AM (7) | AM (13),
+    .conflict_modes = AM (4) | AM (5) | AM (8) | AM (10) | AM (12),
   },
 
   // An association attack reads the induction folder as well, from a loop that was not written for it.
@@ -810,15 +838,16 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .excludes     = { OPT_REMOVE },
   },
 
-  // The ceiling here is the one a bridge allows, where kernel_accel counts candidates. Every other
-  // mode is held against its own range once it is loaded, which is LATE_MODULE_ACCEL.
+  // The ceiling here is the highest any mode allows, where kernel_accel counts candidates as a bridge
+  // and the scrypt modes do. Every mode is held against its own range once it is loaded, which is
+  // LATE_MODULE_ACCEL.
 
   [OPT_KERNEL_ACCEL] =
   {
     .type         = OPTION_TYPE_U32,
     .flags        = OPTION_FLAG_MIN | OPTION_FLAG_MAX,
     .min          = 1,
-    .max          = KERNEL_ACCEL_MAX_BRIDGE,
+    .max          = KERNEL_ACCEL_MAX_CANDIDATES,
     .def          = KERNEL_ACCEL,
     .actions      = ACT_CRACK | ACT_BENCHMARK | ACT_SPEED_ONLY,
     .requires     = { OPT_FORCE },
@@ -883,7 +912,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   },
   [OPT_LIMIT] =
   {
-    .type         = OPTION_TYPE_U64,
+    .type         = OPTION_TYPE_U128,
     .flags        = OPTION_FLAG_MIN,
     .min          = 1,
     .def          = LIMIT,
@@ -1054,6 +1083,13 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .attack_modes   = AM_ALL & ~AM (9),
     .conflict_modes = AM (9),
   },
+  [OPT_PROFILE_DIR] =
+  {
+    .type         = OPTION_TYPE_STR,
+    .flags        = OPTION_FLAG_NONEMPTY,
+    .value_fn     = vf_profile_dir,
+    .actions      = ACT_SESSION | ACT_RESTORE | ACT_MODULE_CACHE,
+  },
   [OPT_PROGRESS_ONLY] =
   {
     .type         = OPTION_TYPE_FLAG,
@@ -1121,7 +1157,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .type         = OPTION_TYPE_STR,
     .value_fn     = vf_rule,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
-    .attack_modes = AM (0) | AM (1) | AM (4) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12),
+    .attack_modes = AM (0) | AM (1) | AM (4) | AM (5) | AM (6) | AM (7) | AM (8) | AM (9) | AM (10) | AM (12),
     .late         = LATE_FEED_ENGINE,
   },
   [OPT_RULE_BUF_R] =
@@ -1188,7 +1224,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   },
   [OPT_SKIP] =
   {
-    .type         = OPTION_TYPE_U64,
+    .type         = OPTION_TYPE_U128,
     .def          = SKIP,
     .actions      = ACT_CRACK | ACT_STDOUT,
   },
@@ -1198,7 +1234,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   [OPT_SLOW_CANDIDATES] =
   {
     .type           = OPTION_TYPE_FLAG,
-    .actions        = ACT_CRACK | ACT_KEYSPACE | ACT_SPEED_ONLY,
+    .actions        = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
     .attack_modes   = AM_ALL & ~AM (9),
     .conflict_modes = AM (9),
     .late           = LATE_INPUT_NOT_STDIN,
@@ -1208,14 +1244,6 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .type         = OPTION_TYPE_FLAG,
     .selects      = ACT_SPEED_ONLY,
     .actions      = ACT_SPEED_ONLY,
-  },
-  [OPT_SPIN_DAMP] =
-  {
-    .type         = OPTION_TYPE_U32,
-    .flags        = OPTION_FLAG_MAX,
-    .max          = 100,
-    .def          = SPIN_DAMP,
-    .actions      = ACT_CRACK,
   },
   [OPT_STATUS] =
   {
@@ -1266,6 +1294,14 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_U32,
     .def          = STDIN_TIMEOUT_ABORT,
+    .actions      = ACT_CRACK | ACT_STDOUT,
+    .attack_modes = AM (0),
+    .late         = LATE_INPUT_STDIN,
+  },
+  [OPT_STDIN_TIMEOUT_FLUSH] =
+  {
+    .type         = OPTION_TYPE_U32,
+    .def          = STDIN_TIMEOUT_FLUSH,
     .actions      = ACT_CRACK | ACT_STDOUT,
     .attack_modes = AM (0),
     .late         = LATE_INPUT_STDIN,
@@ -1371,6 +1407,12 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   [OPT_BRAIN_SESSION_WHITELIST] =
   {
     .type         = OPTION_TYPE_STR,
+    .actions      = ACT_BRAIN_SERVER,
+  },
+  [OPT_BRAIN_SERVER_DUMP_DIR] =
+  {
+    .type         = OPTION_TYPE_STR,
+    .flags        = OPTION_FLAG_NONEMPTY,
     .actions      = ACT_BRAIN_SERVER,
   },
   #endif
@@ -1772,6 +1814,26 @@ static bool vf_cache_path (option_table_t *table, const option_id_t id, option_t
   return false;
 }
 
+// The same as --cache-path: a directory that is not there is a typo, and creating it would hide that.
+
+static bool vf_profile_dir (option_table_t *table, const option_id_t id, option_text_t *text)
+{
+  if (hc_path_is_directory (table->given[id].arg) == true) return true;
+
+  text_printf (text, "--profile-dir must be an existing directory.");
+
+  return false;
+}
+
+static bool vf_plugins_dir (option_table_t *table, const option_id_t id, option_text_t *text)
+{
+  if (hc_path_is_directory (table->given[id].arg) == true) return true;
+
+  text_printf (text, "--plugins-dir must be an existing directory.");
+
+  return false;
+}
+
 static bool vf_vector_width (option_table_t *table, const option_id_t id, option_text_t *text)
 {
   const u64 width = table->value[id];
@@ -1931,7 +1993,7 @@ static bool sf_debug_mode (const option_table_t *table, const option_id_t id, op
 
   const bool rules_given = (option_given (table, OPT_RP_FILE) == true) || (option_given (table, OPT_RP_GEN) == true);
 
-  const bool has_feed = (attack_mode == ATTACK_MODE_PCFG) || (attack_mode == ATTACK_MODE_TABLE) || (attack_mode == ATTACK_MODE_GENERIC) || (attack_mode == ATTACK_MODE_ASSOCIATION);
+  const bool has_feed = (attack_mode == ATTACK_MODE_PCFG) || (attack_mode == ATTACK_MODE_TABLE) || (attack_mode == ATTACK_MODE_GENERIC) || (attack_mode == ATTACK_MODE_ASSOCIATION) || (attack_mode == ATTACK_MODE_PRINCE) || (attack_mode == ATTACK_MODE_TOKENMASK);
 
   const bool mask_is_typed = (attack_mode == ATTACK_MODE_COMBI) || (attack_mode == ATTACK_MODE_BF) || (attack_mode == ATTACK_MODE_HYBRID1) || (attack_mode == ATTACK_MODE_HYBRID2) || (attack_mode == ATTACK_MODE_HYBRID);
 
@@ -2101,9 +2163,28 @@ static void table_module_rule (option_table_t *table, const u32 idx)
   rule->requires[0] = option_by_name (table, row->requires);
 }
 
+static bool table_alloc_failed (const option_table_t *table)
+{
+  if (table->module_rules == NULL) return true;
+  if (table->long_options == NULL) return true;
+  if (table->given        == NULL) return true;
+  if (table->value        == NULL) return true;
+  if (table->numbers      == NULL) return true;
+  if (table->order        == NULL) return true;
+  if (table->ignored      == NULL) return true;
+  if (table->implied      == NULL) return true;
+  if (table->implied_by   == NULL) return true;
+
+  return false;
+}
+
+static void table_destroy (option_table_t *table);
+
 static option_table_t *table_create (module_options_t *module_options)
 {
   option_table_t *table = (option_table_t *) hccalloc (1, sizeof (option_table_t));
+
+  if (table == NULL) return NULL;
 
   const char *env = getenv ("HASHCAT_OPTION_DEBUG");
 
@@ -2120,11 +2201,18 @@ static option_table_t *table_create (module_options_t *module_options)
   table->long_options = (struct option *)   hccalloc (core_cnt + module_cnt + 1, sizeof (struct option));
   table->given        = (option_given_t *)  hccalloc (table->count,             sizeof (option_given_t));
   table->value        = (u64 *)             hccalloc (table->count,             sizeof (u64));
-  table->numbers      = (char (*)[24])      hccalloc (table->count,             sizeof (*table->numbers));
+  table->numbers      = (option_num_t *)    hccalloc (table->count,             sizeof (option_num_t));
   table->order        = (option_id_t *)     hccalloc (table->count,             sizeof (option_id_t));
   table->ignored      = (bool *)            hccalloc (table->count,             sizeof (bool));
   table->implied      = (bool *)            hccalloc (table->count,             sizeof (bool));
   table->implied_by   = (option_id_t *)     hccalloc (table->count,             sizeof (option_id_t));
+
+  if (table_alloc_failed (table) == true)
+  {
+    table_destroy (table);
+
+    return NULL;
+  }
 
   memcpy (table->long_options, option_table_long, core_cnt * sizeof (struct option));
 
@@ -2305,6 +2393,23 @@ static void table_parse_argv (option_table_t *table, option_verdict_t *v, const 
   optopt = 0;
 }
 
+// The struct keeps an OPTION_TYPE_U128 option wider than the table's u64, so its text is taken from
+// the struct field rather than from the table.
+
+static u128 table_struct_u128 (const user_options_t *user_options, const option_id_t id)
+{
+  u128 value = 0;
+
+  switch (id)
+  {
+    case OPT_LIMIT: value = user_options->limit; break;
+    case OPT_SKIP:  value = user_options->skip;  break;
+    default:                                     break;
+  }
+
+  return value;
+}
+
 // A program that fills user_options itself has no command line, so what it gave is read off the
 // struct: an option counts as given where its field differs from the default user_options_init ()
 // set, or where its _chgd flag is set. A caller never has a reason to set a _chgd flag, so a field
@@ -2339,6 +2444,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_BACKEND_INFO:              count = uo->backend_info;                                                                             break;
     case OPT_BACKEND_VECTOR_WIDTH:      count = ((uo->backend_vector_width_chgd == true) || (uo->backend_vector_width != BACKEND_VECTOR_WIDTH));  *value = uo->backend_vector_width;                  break;
     case OPT_BYPASS_DELAY:              count = ((uo->bypass_delay_chgd == true) || (uo->bypass_delay != 0));  *value = uo->bypass_delay;                          break;
+    case OPT_BYPASS_ETA:                count = ((uo->bypass_eta_chgd == true) || (uo->bypass_eta != 0));  *value = uo->bypass_eta;                                break;
     case OPT_BYPASS_THRESHOLD:          count = ((uo->bypass_threshold_chgd == true) || (uo->bypass_threshold != 0));  *value = uo->bypass_threshold;                      break;
     case OPT_BENCHMARK_ALL:             count = (uo->benchmark_all             == true);                                                      break;
     case OPT_BENCHMARK_JSON:            count = (uo->benchmark_json            == true);                                                      break;
@@ -2353,6 +2459,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_BRIDGE_PARAMETER3:         count = (uo->bridge_parameter3         != NULL);  *arg   = uo->bridge_parameter3;                     break;
     case OPT_BRIDGE_PARAMETER4:         count = (uo->bridge_parameter4         != NULL);  *arg   = uo->bridge_parameter4;                     break;
     case OPT_CACHE_PATH:                count = (uo->cache_path                != NULL);  *arg   = uo->cache_path;                            break;
+    case OPT_PLUGINS_DIR:               count = (uo->plugins_dir               != NULL);  *arg   = uo->plugins_dir;                           break;
     case OPT_CPU_AFFINITY:              count = (uo->cpu_affinity              != NULL);  *arg   = uo->cpu_affinity;                          break;
     case OPT_CUSTOM_CHARSET_1:          count = (uo->custom_charset_1          != NULL);  *arg   = uo->custom_charset_1;                      break;
     case OPT_CUSTOM_CHARSET_2:          count = (uo->custom_charset_2          != NULL);  *arg   = uo->custom_charset_2;                      break;
@@ -2400,7 +2507,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_TOTAL_CANDIDATES:          count = (uo->total_candidates          == true);                                                      break;
     case OPT_LEFT:                      count = (uo->left                      == true);                                                      break;
     case OPT_LENGTH_SORT_DISABLE:       count = (uo->length_sort_disable       == true);                                                      break;
-    case OPT_LIMIT:                     count = ((uo->limit_chgd == true) || (uo->limit != LIMIT));  *value = uo->limit;                                 break;
+    case OPT_LIMIT:                     count = ((uo->limit_chgd == true) || (uo->limit != LIMIT));  *value = u128_saturate_u64 (uo->limit);             break;
     case OPT_LOGFILE_DISABLE:           count = (uo->logfile                   == false);                                                     break;
     case OPT_LOOKUP:                    count = (uo->lookup                    != NULL);  *arg   = uo->lookup;                                break;
     case OPT_LOOPBACK:                  count = (uo->loopback                  == true);                                                      break;
@@ -2422,6 +2529,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_OUTFILE:                   count = (uo->outfile                   != NULL);  *arg   = uo->outfile;                               break;
     case OPT_POTFILE_DISABLE:           count = (uo->potfile                   == false);                                                     break;
     case OPT_POTFILE_PATH:              count = (uo->potfile_path              != NULL);  *arg   = uo->potfile_path;                          break;
+    case OPT_PROFILE_DIR:               count = (uo->profile_dir               != NULL);  *arg   = uo->profile_dir;                           break;
     case OPT_PROGRESS_ONLY:             count = (uo->progress_only             == true);                                                      break;
     case OPT_QUIET:                     count = (uo->quiet                     == true);                                                      break;
     case OPT_REMOVE:                    count = (uo->remove                    == true);                                                      break;
@@ -2439,10 +2547,9 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_SEPARATOR:                 count = ((uo->separator_chgd == true) || ((uo->separator != NULL) && (strcmp (uo->separator, ":") != 0)));  *arg   = uo->separator;                             break;
     case OPT_SESSION:                   count = (uo->session_chgd              == true);  *arg   = uo->session;                               break;
     case OPT_SHOW:                      count = (uo->show                      == true);                                                      break;
-    case OPT_SKIP:                      count = ((uo->skip_chgd == true) || (uo->skip != SKIP));  *value = uo->skip;                                  break;
+    case OPT_SKIP:                      count = ((uo->skip_chgd == true) || (uo->skip != SKIP));  *value = u128_saturate_u64 (uo->skip);              break;
     case OPT_SLOW_CANDIDATES:           count = (uo->slow_candidates           == true);                                                      break;
     case OPT_SPEED_ONLY:                count = (uo->speed_only                == true);                                                      break;
-    case OPT_SPIN_DAMP:                 count = ((uo->spin_damp_chgd == true) || (uo->spin_damp != SPIN_DAMP));  *value = uo->spin_damp;                             break;
     case OPT_STATUS:                    count = (uo->status                    == true);                                                      break;
     case OPT_STATUS_JSON:               count = (uo->status_json               == true);                                                      break;
     case OPT_PIPELINE_STATS:            count = (uo->pipeline_stats            == true);                                                      break;
@@ -2451,6 +2558,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_STDOUT_FLAG:               count = (uo->stdout_flag               == true);                                                      break;
     case OPT_STDIN_COUNT:               count = ((uo->stdin_count_chgd == true) || (uo->stdin_count != STDIN_COUNT));  *value = uo->stdin_count;                           break;
     case OPT_STDIN_TIMEOUT_ABORT:       count = ((uo->stdin_timeout_abort_chgd == true) || (uo->stdin_timeout_abort != STDIN_TIMEOUT_ABORT));  *value = uo->stdin_timeout_abort;                   break;
+    case OPT_STDIN_TIMEOUT_FLUSH:       count = ((uo->stdin_timeout_flush_chgd == true) || (uo->stdin_timeout_flush != STDIN_TIMEOUT_FLUSH));  *value = uo->stdin_timeout_flush;                   break;
     case OPT_USERNAME:                  count = (uo->username                  == true);                                                      break;
     case OPT_VERSION:                   count = (uo->version                   == true);                                                      break;
     case OPT_MODULE_CACHE_REBUILD:      count = (uo->module_cache_rebuild      == true);                                                      break;
@@ -2466,6 +2574,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_BRAIN_PASSWORD:            count = ((uo->brain_password_chgd == true) || (uo->brain_password != NULL));  *arg   = uo->brain_password;                        break;
     case OPT_BRAIN_SESSION:             count = (uo->brain_session             != BRAIN_SESSION); *value = uo->brain_session;                 break;
     case OPT_BRAIN_SESSION_WHITELIST:   count = (uo->brain_session_whitelist   != NULL);  *arg   = uo->brain_session_whitelist;               break;
+    case OPT_BRAIN_SERVER_DUMP_DIR:     count = (uo->brain_server_dump_dir     != NULL);  *arg   = uo->brain_server_dump_dir;                 break;
     #endif
     case OPT_COLOR_CRACKED:             count = (uo->color_cracked             == true);                                                      break;
     case OPT_ENCRYPT_WITH_PUBKEY:       count = (uo->encrypt_with_pubkey       != NULL);  *arg   = uo->encrypt_with_pubkey;                   break;
@@ -2499,7 +2608,14 @@ static void table_parse_struct (option_table_t *table, const user_options_t *use
 
     if (arg == NULL)
     {
-      snprintf (table->numbers[id], sizeof (table->numbers[id]), "%" PRIu64, value);
+      if (option_rule (table, id)->type == OPTION_TYPE_U128)
+      {
+        u128_to_dec (table->numbers[id], table_struct_u128 (user_options, id));
+      }
+      else
+      {
+        snprintf (table->numbers[id], sizeof (table->numbers[id]), "%" PRIu64, value);
+      }
 
       arg = table->numbers[id];
     }
@@ -2584,6 +2700,55 @@ static void table_parse_option (option_table_t *table, option_verdict_t *v, cons
   }
 
   if (rule->type == OPTION_TYPE_FLAG) return;
+
+  // A keyspace position. It may pass 2^64, so it is parsed whole here and kept in user_options. The
+  // table keeps the value only for its own rules, which compare it to small bounds, so a value past
+  // 2^64 is held there as the largest u64.
+
+  if (rule->type == OPTION_TYPE_U128)
+  {
+    if (hc_string_is_digit (given->arg) == false)
+    {
+      text_printf (&text, "--%s takes a number, '%s' is not one.", option_name (table, id), given->arg);
+
+      verdict_refuse (v, "parse", "type", id, OPT_NONE, &text);
+
+      return;
+    }
+
+    u128 value128 = 0;
+
+    if (hc_strtou128 (given->arg, &value128) == false)
+    {
+      text_printf (&text, "--%s %s is too large.", option_name (table, id), given->arg);
+
+      verdict_refuse (v, "parse", "range", id, OPT_NONE, &text);
+
+      return;
+    }
+
+    const u64 value = u128_saturate_u64 (value128);
+
+    table->value[id] = value;
+
+    if (((rule->flags & OPTION_FLAG_MIN) != 0) && (value < rule->min))
+    {
+      text_printf (&text, "--%s must be at least %" PRIu64 ".", option_name (table, id), rule->min);
+
+      verdict_refuse (v, "parse", "range", id, OPT_NONE, &text);
+
+      return;
+    }
+
+    if (((rule->flags & OPTION_FLAG_MAX) != 0) && (value > rule->max))
+    {
+      text_printf (&text, "--%s must be at most %" PRIu64 ".", option_name (table, id), rule->max);
+
+      verdict_refuse (v, "parse", "range", id, OPT_NONE, &text);
+
+      return;
+    }
+  }
 
   if ((rule->type == OPTION_TYPE_U32) || (rule->type == OPTION_TYPE_U64))
   {
@@ -3136,6 +3301,37 @@ static u32 table_module_missing (const hashconfig_t *hashconfig, const module_ct
   return missing;
 }
 
+// kernel_accel_max bounds the work items of a launch rather than -n on its own. A launch holds
+// device_processors * kernel_threads_max * kernel_accel_max of them, so the accel that fits the
+// buffers moves inversely with the group size, and autotune3 () raises its own accel ceiling by
+// exactly that ratio whenever it settles below kernel_threads_max. A -T below kernel_threads_max is
+// a user asking for the same trade, so the ceiling moves with it here as well.
+//
+// Zero where the trade does not apply and the caller keeps the flat ceiling. Without -T there is no
+// group size to trade against, and a mode with OPTS_TYPE_THREAD_MULTI_DISABLE is sized with one
+// thread rather than with kernel_threads_max, which keeps its accel out of the product.
+
+static u32 table_accel_product_ceiling (const option_table_t *table, const hashconfig_t *hashconfig)
+{
+  if (option_given (table, OPT_KERNEL_THREADS) == false) return 0;
+
+  if ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) != 0) return 0;
+
+  if (hashconfig->kernel_threads_max == 0) return 0;
+
+  const u64 threads = table->value[OPT_KERNEL_THREADS];
+
+  if (threads == 0) return 0;
+  if (threads >= hashconfig->kernel_threads_max) return 0;
+  if (threads < hashconfig->kernel_threads_min) return 0;
+
+  const u64 workitems = (u64) hashconfig->kernel_accel_max * (u64) hashconfig->kernel_threads_max;
+
+  const u64 ceiling = MIN (workitems / threads, (u64) KERNEL_ACCEL_MAX_CANDIDATES);
+
+  return (u32) ceiling;
+}
+
 static bool table_module_range (const option_table_t *table, const hashconfig_t *hashconfig, const option_id_t id, option_text_t *text)
 {
   const u32 late = option_rule (table, id)->late;
@@ -3145,6 +3341,8 @@ static bool table_module_range (const option_table_t *table, const hashconfig_t 
   u32 lo = 0;
   u32 hi = 0;
 
+  bool advise_threads = false;
+
   if ((late & LATE_MODULE_ACCEL) != 0)
   {
     // a bridge clamps -n into the range it has allocated for, which only the device side can check
@@ -3153,6 +3351,12 @@ static bool table_module_range (const option_table_t *table, const hashconfig_t 
 
     lo = hashconfig->kernel_accel_min;
     hi = hashconfig->kernel_accel_max;
+
+    const u32 product = table_accel_product_ceiling (table, hashconfig);
+
+    hi = MAX (hi, product);
+
+    if ((product == 0) && ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) == 0)) advise_threads = true;
   }
   else if ((late & LATE_MODULE_THREADS) != 0)
   {
@@ -3167,6 +3371,11 @@ static bool table_module_range (const option_table_t *table, const hashconfig_t 
   if ((value >= lo) && (value <= hi)) return true;
 
   text_printf (text, "--%s %" PRIu64 " is outside the range %u-%u that hash-type %u allows.", option_name (table, id), value, lo, hi, hashconfig->hash_mode);
+
+  if ((advise_threads == true) && (value > hi))
+  {
+    snprintf (text->advice, sizeof (text->advice), "A launch holds kernel_threads times kernel_accel work items per multiprocessor, so a -T below %u raises what -n may be by the same ratio. Autotune makes that trade by itself.", hashconfig->kernel_threads_max);
+  }
 
   return false;
 }
@@ -3330,6 +3539,8 @@ int option_table_parse (hashcat_ctx_t *hashcat_ctx, const int argc, char **argv)
 
   user_options->option_table = table;
 
+  if (table == NULL) return -1;
+
   option_verdict_t v;
 
   memset (&v, 0, sizeof (v));
@@ -3391,6 +3602,8 @@ int option_table_check (hashcat_ctx_t *hashcat_ctx)
 
     user_options->option_table = table;
 
+    if (table == NULL) return -1;
+
     table->checked = true;
 
     table_struct_verdict (hashcat_ctx, table, &v);
@@ -3431,6 +3644,8 @@ int option_table_check (hashcat_ctx_t *hashcat_ctx)
   if (table->debug > 0)
   {
     option_table_t *table_struct = table_create (user_options->module_options);
+
+    if (table_struct == NULL) return -1;
 
     option_verdict_t v_struct;
 

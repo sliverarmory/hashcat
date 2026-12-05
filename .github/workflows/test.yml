@@ -3,9 +3,10 @@
 ## License.....: MIT
 ##
 
-## tools/test.py on the CPU, through PoCL, because a runner has no GPU. test.py
-## is the Python suite (issue #4917); its oracles are the Python modules under
-## tools/test_modules, so there is no perl stack to install here.
+## tools/test.py on the CPU, through the Intel CPU Runtime for OpenCL, because a
+## runner has no GPU. test.py is the Python suite (issue #4917); its oracles are
+## the Python modules under tools/test_modules, so there is no perl stack to
+## install here.
 ##
 ## When it runs, and what:
 ##
@@ -33,13 +34,17 @@
 ## than passes in one. The kernel kinds share the on-disk mode pool; container
 ## has its own and runs once. A pull request is optimized only, for latency.
 ##
+## The per-mode timings ci_matrix.py balances the shards with live in the Actions
+## cache and nowhere else. .github/workflows/keepalive.yml reads them on Thursdays
+## so they survive the seven days between two runs here.
+##
 ## test.py exits non-zero when a mode fails, so a job here reads its exit code:
 ## the per-mode runs are OR'd into one status and a nonzero one fails the job.
 
 name: test
 
 # Name a manual run after the kinds it was dispatched with, so the run list shows "test: opt pure
-# (all)" rather than a column of identical "test". A schedule or pull request keeps the event name.
+# (all)" rather than a column of identical "test".
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch'
       && format('test: {0}{1}{2}{3}{4}({5})',
@@ -53,7 +58,7 @@ run-name: >-
 
 on:
   schedule:
-    - cron: '0 1 * * 1'
+    - cron: '0 1 * * 6'
   workflow_dispatch:
     inputs:
       modes:
@@ -79,6 +84,10 @@ on:
         description: 'Test edge cases (both kernel types and all vector widths)'
         type: boolean
         default: false
+      artificially_low_iterations:
+        description: 'Artificially low iteration counts'
+        type: boolean
+        default: true
   pull_request:
     paths:
       - 'OpenCL/**'
@@ -87,6 +96,7 @@ on:
       - 'deps/**'
       - 'Makefile'
       - 'tools/test.py'
+      - 'tools/test_iterations.py'
       - 'tools/test_module_runner.*'
       - 'tools/test_modules/**'
       - 'tools/requirements.txt'
@@ -98,7 +108,7 @@ permissions:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     outputs:
       run: ${{ steps.plan.outputs.run }}
@@ -108,6 +118,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Restore saved timings
+        id: timing-cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: .github/workflows/ci_timings.json
+          key: ci-timings-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-timings-v2-${{ runner.os }}-
 
       - name: Plan
         id: plan
@@ -120,6 +139,7 @@ jobs:
           BRIDGE: ${{ inputs.bridge }}
           CONTAINER: ${{ inputs.container }}
           EDGE: ${{ inputs.edge }}
+          ARTIFICIALLY_LOW_ITERATION_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.artificially_low_iterations && 'true' || 'false' }}
         run: |
           # Weekly runs include edge tests. Manual runs select kinds with checkboxes.
           # An empty manual selection keeps the four ordinary kinds.
@@ -150,8 +170,8 @@ jobs:
   test:
     needs: plan
     if: needs.plan.outputs.run == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 90 || 330 }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 90 || 180 }}
 
     strategy:
       fail-fast: false
@@ -162,11 +182,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install PoCL
+      # The CPU runtime hashcat recommends, from Intel's oneAPI repository. Its
+      # package registers the ICD itself.
+
+      - name: Install the Intel CPU Runtime for OpenCL
         run: |
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
           sudo apt-get update
+          if ! apt-cache show clinfo > /dev/null 2>&1; then
+            . /etc/os-release
+            # Restore Ubuntu sources when the runner image has no Ubuntu package index.
+            cat <<EOF | sudo tee /etc/apt/sources.list.d/hashcat-ubuntu.sources > /dev/null
+          Types: deb
+          URIs: http://archive.ubuntu.com/ubuntu/
+          Suites: ${VERSION_CODENAME} ${VERSION_CODENAME}-updates ${VERSION_CODENAME}-backports
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: http://security.ubuntu.com/ubuntu/
+          Suites: ${VERSION_CODENAME}-security
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            sudo apt-get update
+          fi
           sudo apt-get install -y --no-install-recommends \
-               pocl-opencl-icd ocl-icd-libopencl1 clinfo build-essential
+               intel-oneapi-runtime-opencl ocl-icd-libopencl1 clinfo build-essential
           clinfo -l
 
       - uses: actions/setup-python@v6
@@ -187,13 +232,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: tools/luks_tests
-          key: luks1-tests-v1
+          key: luks1-tests-v2-blowfish
 
       - name: Fetch the luks1 test containers
         if: (contains(matrix.modes, '14600') || contains(matrix.modes, '2951') || contains(matrix.modes, '2952') || contains(matrix.modes, '2953') || contains(matrix.modes, '2954')) && steps.luks1.outputs.cache-hit != 'true'
         run: |
-          mkdir -p tools/luks_tests
-          cd tools/luks_tests
+          cd tools
           wget -q https://hashcat.net/misc/example_hashes/hashcat_luks_testfiles.7z
           7z x -y hashcat_luks_testfiles.7z >/dev/null
           rm -f hashcat_luks_testfiles.7z
@@ -203,7 +247,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: tools/luks_tests
-          key: luks1-tests-v1
+          key: luks1-tests-v2-blowfish
 
       - name: Restore the luks2 test containers
         id: luks2
@@ -211,13 +255,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: tools/luks2_tests
-          key: luks2-tests-v1
+          key: luks2-tests-v2
 
       - name: Fetch the luks2 test containers
         if: (contains(matrix.modes, '34100')) && steps.luks2.outputs.cache-hit != 'true'
         run: |
-          mkdir -p tools/luks2_tests
-          cd tools/luks2_tests
+          cd tools
           wget -q https://hashcat.net/misc/example_hashes/luks2_tests.7z
           7z x -y luks2_tests.7z >/dev/null
           rm -f luks2_tests.7z
@@ -227,7 +270,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: tools/luks2_tests
-          key: luks2-tests-v1
+          key: luks2-tests-v2
 
       - name: Install the Rust toolchain
         # Mode 74000 is a Rust bridge: its plugin only builds when cargo is present, and the mode
@@ -245,6 +288,7 @@ jobs:
 
       - name: test.py
         env:
+          ARTIFICIALLY_LOW_ITERATION_COUNT: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' && inputs.artificially_low_iterations) && 'true' || 'false' }}
           EVENT: ${{ github.event_name }}
           MODES: ${{ matrix.modes }}
           KIND: ${{ matrix.kind }}
@@ -259,7 +303,9 @@ jobs:
           # TrueCrypt/VeraCrypt/CryptoLoop/LUKS modes. run_container_mode ignores -a and -t and uses
           # the family's own fixed attack, so the container kind passes neither. A pull request is
           # optimized only and a single hash, to keep its latency. Edge tests cover both kernel
-          # families and every vector width in one pass.
+          # families and every vector width in one pass. Each mode is a test.py run of its own here,
+          # so --edge-all-scope keeps a slow mode to the whole word attacks, as a --edge run over
+          # every mode does.
           if [ "$EVENT" = "pull_request" ]; then
             OPTS="-a all -t single"
           elif [ "$KIND" = "pure" ]; then
@@ -269,7 +315,7 @@ jobs:
           elif [ "$KIND" = "container" ]; then
             OPTS=""
           elif [ "$KIND" = "edge" ]; then
-            OPTS="--edge"
+            OPTS="--edge --edge-all-scope"
           else
             OPTS="-a all -t all"
           fi
@@ -285,7 +331,61 @@ jobs:
             # summary below. bash -e does not abort on a command that is an if condition, so the
             # loop still runs every mode.
             # shellcheck disable=SC2086
-            if python3 tools/test.py -m "${mode}" ${OPTS} -D 1 -f > "${log}" 2>&1; then
+            if python3 - "${mode}" ${OPTS} > "${log}" 2>&1 <<'PYTHON'
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import threading
+          import time
+
+          sys.path.insert(0, "tools")
+          from test_iterations import iteration_reduction_enabled
+
+          # Measure this mode's test duration for the timing records used to balance CI shards. The
+          # record is rewritten every minute while test.py runs, so a mode that fails or that the job
+          # limit cuts off still leaves the time it ran. Only a pass is complete, the rest are lower
+          # bounds. A record is renamed into place, so a job killed mid write cannot leave half of one.
+          kind = os.environ["KIND"]
+          timed = (os.environ["EVENT"] != "pull_request") and (kind != "container")
+
+          if timed == True:
+            mode = int(sys.argv[1])
+            section = "reduced" if iteration_reduction_enabled(mode) else "normal"
+            directory = Path("ci-timing-records")
+
+            directory.mkdir(exist_ok=True)
+
+          started = time.monotonic()
+
+          def save(complete):
+            if timed == False:
+              return
+
+            seconds = max(1, math.ceil(time.monotonic() - started))
+            record = dict(mode=mode, kind=kind, section=section, seconds=seconds, complete=complete)
+            part = directory / f"{mode}-{kind}.part"
+
+            part.write_text(json.dumps(record) + "\n")
+            part.replace(directory / f"{mode}-{kind}.json")
+
+          def refresh():
+            while stop.wait(60) == False:
+              save(False)
+
+          stop = threading.Event()
+          refresher = threading.Thread(target=refresh, daemon=True)
+
+          refresher.start()
+          result = subprocess.run([sys.executable, "tools/test.py", "-m", *sys.argv[1:], "-D", "1"])
+          stop.set()
+          refresher.join()
+          save(result.returncode == 0)
+          sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
+          PYTHON
+            then
               rc=0
             else
               rc=$?
@@ -325,6 +425,15 @@ jobs:
 
           exit $fail
 
+      - name: Upload mode timings
+        if: always() && github.event_name != 'pull_request' && matrix.kind != 'container'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-timing-records-${{ matrix.name }}
+          path: ci-timing-records/*.json
+          if-no-files-found: ignore
+          overwrite: true
+
       - name: Upload the test logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -334,3 +443,76 @@ jobs:
             test_*/
             testpy_*.log
           if-no-files-found: ignore
+
+  timings:
+    needs: [plan, test]
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == 'true'
+      && (contains(needs.plan.outputs.matrix, 'opt') || contains(needs.plan.outputs.matrix, 'pure')
+          || contains(needs.plan.outputs.matrix, 'bridge') || contains(needs.plan.outputs.matrix, 'edge'))
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore saved timings
+        id: timing-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .github/workflows/ci_timings.json
+          key: ci-timings-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-timings-v2-${{ runner.os }}-
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ci-timing-records-*
+          path: ci-timing-records
+          merge-multiple: true
+
+      - name: Update saved timings
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          path = Path(".github/workflows/ci_timings.json")
+          data = json.loads(path.read_text()) if path.exists() else {"normal": {}, "reduced": {}}
+
+          # A run that failed or was cut off only shows that the mode takes at least that long. Its
+          # time is kept apart as a lower bound, which ci_matrix.py never plans the mode below, and
+          # the next pass measures the mode again and drops it.
+          lower = data.setdefault("lower", {"normal": {}, "reduced": {}})
+          measurements = {}
+          bounds = {}
+
+          for record in Path("ci-timing-records").glob("*.json"):
+            row = json.loads(record.read_text())
+            key = (row["section"], str(row["mode"]), row["kind"])
+            found = measurements if row.get("complete", True) == True else bounds
+
+            found[key] = max(found.get(key, 0), row["seconds"])
+
+          for (section, mode, kind), seconds in measurements.items():
+            data[section].setdefault(mode, {})[kind] = seconds
+            lower[section].get(mode, {}).pop(kind, None)
+
+          for (section, mode, kind), seconds in bounds.items():
+            saved = lower[section].get(mode, {}).get(kind, 0)
+
+            lower[section].setdefault(mode, {})[kind] = max(saved, seconds)
+
+          path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+          print("Updated %d mode/kind measurements and %d lower bounds" % (len(measurements), len(bounds)))
+          PYTHON
+
+      - name: Save updated timings
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@v6
+        with:
+          path: .github/workflows/ci_timings.json
+          key: ${{ steps.timing-cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-timings
+          path: .github/workflows/ci_timings.json
+          overwrite: true

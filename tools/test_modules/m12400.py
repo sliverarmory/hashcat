@@ -6,7 +6,7 @@
 ##
 
 from lib import libcrypt
-from lib.test_helpers import random_number
+from lib.test_helpers import random_number, test_iteration_parameters
 
 # BSDi Crypt / extended DES ("_" scheme). libcrypt builds the whole "_<iter><salt><hash>" string; the
 # iteration count is 4 crypt64 characters, the salt 4.
@@ -18,8 +18,22 @@ def _int24(v):
   return "".join(ITOA64[(v >> (6 * i)) & 0x3f] for i in range(4))
 
 
-def module_constraints():
-  return [[1, 31], [4, 4], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [1, 31],
+        'salt_length': [4, 4],
+      },
+      'optimized': None,
+      'combined_length': None,
+      'association_parameters': [{"iterations": (1, 5000)}],
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

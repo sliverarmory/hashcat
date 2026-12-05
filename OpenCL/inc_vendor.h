@@ -154,7 +154,8 @@ using namespace metal;
 #define LOCAL_MEM_TYPE_LOCAL  1
 #define LOCAL_MEM_TYPE_GLOBAL 2
 
-#if LOCAL_MEM_TYPE == LOCAL_MEM_TYPE_LOCAL
+// Fused salt staging also needs local storage on CPU OpenCL.
+#if (LOCAL_MEM_TYPE == LOCAL_MEM_TYPE_LOCAL) || defined(MULTI_SALT_WINDOW)
 #define REAL_SHM
 #endif
 
@@ -287,14 +288,23 @@ using namespace metal;
 // USE_ROTATE must not be set here, or any code that believes it fails to compile with
 // "use of undeclared identifier 'rotate'".
 //
-// Nothing hit that until now, because the two places that test USE_ROTATE without first
-// returning on IS_CUDA or IS_HIP are the fallback arms of hc_swap32 and hc_swap64, and
-// those were unreachable behind the V_PERM_B32 and prmt arms above them. The eight
-// hc_rotl/hc_rotr functions are unaffected either way; each one returns on
-// IS_CUDA || IS_HIP before it reaches its USE_ROTATE branch.
+// The one place that tests USE_ROTATE without first returning on IS_CUDA or IS_HIP is
+// hc_swap32, and every CUDA and HIP build compiles it. The eight hc_rotl/hc_rotr functions
+// each return on IS_CUDA || IS_HIP before they reach their USE_ROTATE branch.
 
 #ifdef IS_CUDA
 #define USE_BITSELECT
+#endif
+
+// A 1 the compiler cannot see as one. From Volta on, NVIDIA runs an integer multiply-add on the FMA
+// pipe and the other integer instructions on the ALU pipe, so a hash built from adds, logic and
+// rotates keeps the ALU pipe busy and leaves the FMA pipe idle. An add written as x * HC_FMA_ONE + y
+// moves to the FMA pipe. Every grid hashcat launches is one dimensional, so gridDim.y is 1. A grid
+// with a second dimension, launched by hashcat or by a plugin through hc_cuLaunchKernel (), would
+// make every hash step that uses this compute a wrong result.
+
+#if defined IS_CUDA && (CUDA_ARCH >= 700)
+#define HC_FMA_ONE ((u32) gridDim.y)
 #endif
 
 #ifdef IS_HIP

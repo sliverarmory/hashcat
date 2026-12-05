@@ -7,6 +7,8 @@
 
 import hashlib
 
+from Crypto.Hash import MD4
+
 from Crypto.Cipher import DES
 
 from lib.des_key import setup_des_key
@@ -44,8 +46,22 @@ def random_netntlmv1_salt(len_user, len_domain):
   return user + "::" + domain + ":" + c_challenge.hex() + s_challenge.hex()
 
 
-def module_constraints():
-  return [[32, 32], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
+
+def module_get_random_password(word):
+  return MD4.new(word.decode("latin-1").encode("utf-16-le")).hexdigest().encode()
+
+
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [32, 32],
+        'salt_length': None,
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+  }
 
 
 def module_generate_hash(word, salt=None, iterations=None, ntlm_salt=None):

@@ -14,6 +14,7 @@
 #include "dynloader.h"
 #include "status_rc.h"
 #include "emu_inc_hash_md4.h"
+#include "bridge_generic.h"
 
 #if defined (_WIN)
 #include "processenv.h"
@@ -233,12 +234,11 @@ static void units_term (bridge_context_t *bridge_context)
   }
 }
 
-// Both names are resolved against hashcat's shared folder, which is the hashcat directory for a source
-// build and $PREFIX/share/hashcat for an installed one. The crate is built into
-// Rust/bridges/generic_hash/target and the build then copies it into bridges/subs, which is what make
-// install ships, so a source tree finds the cargo output and an installed build finds the copy. These
-// were relative to the current working directory before, so an installed build could not load the
-// library at all and a source build could only do it from the hashcat directory.
+// The crate is built into Rust/bridges/generic_hash/target and the build then copies it into
+// bridges/subs. The cargo output is resolved against hashcat's shared folder and the copy against the
+// plugins folder, which is where make install ships bridges/ and --plugins-dir points. Both are the
+// hashcat directory for a source build, so a source tree finds the cargo output and an installed build
+// finds the copy under $PREFIX/lib/hashcat.
 
 #if defined (_WIN)
 #define DEFAULT_DYNLIB_FILENAME          "Rust/bridges/generic_hash/target/x86_64-pc-windows-gnu/release/generic_hash.dll"
@@ -274,7 +274,7 @@ void *platform_init (hashcat_ctx_t *hashcat_ctx)
     {
       hcfree (bridge_context->dynlib_filename);
 
-      hc_asprintf (&bridge_context->dynlib_filename, "%s/%s", folder_config->shared_dir, DEFAULT_DYNLIB_FILENAME_FALLBACK);
+      hc_asprintf (&bridge_context->dynlib_filename, "%s/%s", folder_config->plugins_dir, DEFAULT_DYNLIB_FILENAME_FALLBACK);
     }
   }
 
@@ -349,6 +349,34 @@ void *platform_init (hashcat_ctx_t *hashcat_ctx)
   HC_LOAD_FUNC_RUST(bridge_context, new_context, RS_NEW_CONTEXT);
   HC_LOAD_FUNC_RUST(bridge_context, drop_context, RS_DROP_CONTEXT);
 
+  if (hc_dlsym (bridge_context->lib, "GENERIC_ESALT_PACKED") == NULL)
+  {
+    event_log_error (hashcat_ctx, "Rust plugin uses the old generic record format. Rebuild it against the current hashcat-sys. Plugin: %s", bridge_context->dynlib_filename);
+    hcfree (bridge_context->dynlib_filename);
+    hcfree (bridge_context);
+
+    return NULL;
+  }
+
+  // A plugin without ST_HASH runs without a self-test. One with ST_HASH needs the password that
+  // produces it as well, or st_update_pass () has none to give and the self-test reads NULL. Only the
+  // self-test reads it, so a run with --self-test-disable still takes such a plugin.
+
+  const char **st_hash = (const char **) hc_dlsym (bridge_context->lib, "ST_HASH");
+  const char **st_pass = (const char **) hc_dlsym (bridge_context->lib, "ST_PASS");
+
+  const bool has_st_hash = ((st_hash != NULL) && (*st_hash != NULL));
+  const bool has_st_pass = ((st_pass != NULL) && (*st_pass != NULL));
+
+  if ((user_options->self_test == true) && (has_st_hash == true) && (has_st_pass == false))
+  {
+    event_log_error (hashcat_ctx, "Rust plugin exports ST_HASH without ST_PASS. A plugin exports both, the self-test hash and its password, or neither. Plugin: %s", bridge_context->dynlib_filename);
+    hcfree (bridge_context->dynlib_filename);
+    hcfree (bridge_context);
+
+    return NULL;
+  }
+
   bridge_context->bridge_parameter1 = user_options->bridge_parameter1;
   bridge_context->bridge_parameter2 = user_options->bridge_parameter2;
   bridge_context->bridge_parameter3 = user_options->bridge_parameter3;
@@ -401,6 +429,23 @@ bool thread_init (hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED void *platform_contex
 
   const int st_cnt = (hashes->st_salts_buf == NULL) ? 0 : 1;
 
+  u8 *packed_esalts = NULL;
+  u8 *packed_st_esalts = NULL;
+  u32 packed_len = 0;
+  u32 packed_st_len = 0;
+
+  // Pack loaded hashes and the optional self-test hash for the Rust plugin.
+  if ((generic_hash_pack (hashconfig, hashes, false, &packed_esalts, &packed_len) == false) || (generic_hash_pack (hashconfig, hashes, true, &packed_st_esalts, &packed_st_len) == false))
+  {
+    hcfree (packed_esalts);
+    hcfree (packed_st_esalts);
+    free ((void *) module_name);
+
+    event_log_error (hashcat_ctx, "Cannot pack the generic bridge hash records.");
+
+    return false;
+  }
+
   unit_buf->unit_context = bridge_context->new_context(
     module_name,
 
@@ -409,16 +454,16 @@ bool thread_init (hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED void *platform_contex
     hashes->salts_buf,
 
     hashes->digests_cnt,
-    hashconfig->esalt_size,
-    (const char *) hashes->esalts_buf,
+    packed_len,
+    (const char *) packed_esalts,
 
     st_cnt,
     sizeof (salt_t),
     hashes->st_salts_buf,
 
     st_cnt,
-    hashconfig->esalt_size,
-    (const char *) hashes->st_esalts_buf,
+    packed_st_len,
+    (const char *) packed_st_esalts,
 
     bridge_context->bridge_parameter1,
     bridge_context->bridge_parameter2,
@@ -427,6 +472,9 @@ bool thread_init (hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED void *platform_contex
 
     hashcat_ctx->user_options->attack_mode == ATTACK_MODE_ASSOCIATION
   );
+
+  hcfree (packed_esalts);
+  hcfree (packed_st_esalts);
 
   // We should free module_name, but if a user changes the Rust code to
   // use it without copying, we could get a dangling pointer. So we are
@@ -609,23 +657,9 @@ void bridge_init (bridge_ctx_t *bridge_ctx)
   bridge_ctx->get_unit_info         = get_unit_info;
   bridge_ctx->get_workitem_count    = get_workitem_count;
   bridge_ctx->get_workitem_multiple = get_workitem_multiple;
-  bridge_ctx->get_unit_tuning       = BRIDGE_DEFAULT;
   bridge_ctx->thread_init           = thread_init;
   bridge_ctx->thread_term           = thread_term;
-  bridge_ctx->salt_prepare          = BRIDGE_DEFAULT;
-  bridge_ctx->salt_destroy          = BRIDGE_DEFAULT;
   bridge_ctx->launch_loop           = launch_loop;
-  bridge_ctx->launch_loop2          = BRIDGE_DEFAULT;
   bridge_ctx->st_update_hash        = st_update_hash;
   bridge_ctx->st_update_pass        = st_update_pass;
-
-  bridge_ctx->get_unit_temperature       = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_temperature_str   = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_temperature_abort = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_fanspeed          = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_utilization       = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_corespeed         = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_memoryspeed       = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_buslanes          = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_power             = BRIDGE_DEFAULT;
 }

@@ -2,14 +2,7 @@
 
 ## Updating existing plugins
 
-A module written before bridge support was added must initialize the two bridge fields. Use the defaults unless the module actually selects a bridge:
-
-```c
-module_ctx->module_bridge_name = MODULE_DEFAULT;
-module_ctx->module_bridge_type = MODULE_DEFAULT;
-```
-
-Current in-tree modules already contain these assignments. External modules need the same update when rebuilt against the current `module_ctx_t`.
+A module that does not select a bridge leaves `module_bridge_name` and `module_bridge_type` unassigned in `module_init()`, and hashcat gives both their defaults. Only a module that selects a bridge assigns them.
 
 ## Plugin integration and bridge registration
 
@@ -28,9 +21,9 @@ static const char *BRIDGE_NAME = "scrypt_jane";
   * `BRIDGE_TYPE_REPLACE_LOOP`: replace `RUN_LOOP` with the bridge
   * `BRIDGE_TYPE_REPLACE_LOOP2`: replace `RUN_LOOP2` with the bridge
 
-hashcat loads the bridge dynamically and uses it for any declared invocation.
+Hashcat loads the bridge dynamically and uses it for any declared invocation.
 
-Bridges are active only for `ATTACK_EXEC_OUTSIDE_KERNEL` modes. An inside-kernel, or "fast hash", mode ignores them. A hybrid therefore needs an outside-kernel implementation of the mode.
+Bridges are active only for `ATTACK_EXEC_OUTSIDE_KERNEL` modes. An inside-kernel mode, or "fast hash" mode, ignores them. A hybrid therefore needs an outside-kernel implementation of the mode.
 
 The following outline shows the main stages hashcat executes for a batch of candidates:
 
@@ -73,15 +66,15 @@ ATTACK_EXEC_OUTSIDE_KERNEL:
 - `CALL_*` denotes a module hook executed on the host CPU. Hooks remain supported alongside bridges.
 - `SALT_REPEATS` lets an algorithm reuse storage across salt-specific passes. Scrypt with `p > 1`, for example, can reuse its V and XY buffers while storing intermediate B values.
 - `ITER_REPEATS` divides a long iteration count into watchdog-safe kernel launches. A 10,000-round operation may run as ten launches of 1,000 rounds.
-- `BRIDGE_*` denotes a bridge callback. hashcat copies the module-defined `tmps[]` buffer, called bridge material, to the host before the callback and returns it to the device afterward.
+- `BRIDGE_*` denotes a bridge callback. Hashcat copies the module-defined `tmps[]` buffer, called bridge material, to the host before the callback and returns it to the device afterward.
 - `LOOP2` and `ITER2_REPEATS` support algorithms with a second long-running iterative component.
 
-The bridge developer is responsible for interpreting `tmps[]` exactly as the surrounding kernels do. hashcat performs the transfers, but it does not transform the data. If a bridge replaces scrypt's SMix loop, for example, it must accept the B state produced by the init kernel and return the form expected by the comp kernel. The structure, field representation and number of work items must all agree.
+The bridge developer is responsible for interpreting `tmps[]` exactly as the surrounding kernels do. Hashcat performs the transfers, but it does not transform the data. If a bridge replaces scrypt's SMix loop, for example, it must accept the B state produced by the init kernel and return the form expected by the comp kernel. The structure, field representation and number of work items must all agree.
 
 Two additional flags affect that contract:
 
 * `BRIDGE_TYPE_UPDATE_SELFTEST` lets the bridge replace the module's self-test hash and password. Generic language bridges use this when the loaded script supplies its own test.
-* `BRIDGE_TYPE_LOOP_CHUNKED` indicates that `launch_loop()` honours `kernel_param.loop_pos` and `loop_cnt`. Set it only when the bridge can preserve candidate state across chunks. Without it, hashcat hands the bridge the complete iteration range in one call.
+* `BRIDGE_TYPE_LOOP_CHUNKED` indicates that `launch_loop()` honors `kernel_param.loop_pos` and `loop_cnt`. Set it only when the bridge can preserve candidate state across chunks. Without it, hashcat hands the bridge the complete iteration range in one call.
 
 Two sets of flags were removed without direct replacements: `BRIDGE_TYPE_MATCH_TUNINGS` and the nine flags from `BRIDGE_TYPE_FORCE_WORKITEMS_001` through `BRIDGE_TYPE_FORCE_WORKITEMS_256`. A bridge using the old symbols no longer compiles. Remove them from `BRIDGE_TYPE` and use the work-item callbacks described below.
 
@@ -89,9 +82,9 @@ Tuning no longer requires an opt-in flag. For every bridge, hashcat sizes launch
 
 The reported count is not necessarily the launch size. When a bridge declares `BRIDGE_TYPE_REPLACE_LOOP`, autotune times the bridge itself and picks the size, from one work-item multiple up to that maximum, at which one launch fills its time budget. The bridge therefore does not need to predict an ideal value, and a slow unit gets short launches. A `BRIDGE_TYPE_LAUNCH_LOOP` bridge runs after the loop kernel, and autotune times that kernel instead, so its launches follow the maximum. Option `-n` sets the size directly and is clamped to the same range.
 
-Mandatory callback `get_workitem_multiple()` reports the granularity at which a unit computes. Return `1` when processing N candidates costs N units of work, as it does for one thread handling a batch sequentially. Return the internal width when the unit processes candidates in parallel waves, as an accelerator with many cores behind one unit would.
+The mandatory callback `get_workitem_multiple()` reports the granularity at which a unit computes. Return `1` when processing N candidates costs N units of work, as it does for one thread handling a batch sequentially. Return the internal width when the unit processes candidates in parallel waves, as an accelerator with many cores behind one unit would.
 
-hashcat rounds every launch size down to a whole multiple of this value. A unit with a wave width of W remains occupied for `ceil(N / W)` waves, so a partial wave consumes capacity without processing useful candidates. A larger but misaligned batch can therefore have worse throughput and latency than a smaller aligned batch.
+Hashcat rounds every launch size down to a whole multiple of this value. A unit with a wave width of W remains occupied for `ceil(N / W)` waves, so a partial wave consumes capacity without processing useful candidates. A larger but misaligned batch can therefore have worse throughput and latency than a smaller aligned batch.
 
 The multiple describes the unit's computational width, not a convenient DMA or buffer size. Reporting a transfer granularity can produce valid launches while silently reducing throughput whenever it is not divisible by the actual width.
 
@@ -114,14 +107,14 @@ Callbacks read them from `hashcat_ctx->user_options->bridge_parameter1` through 
 
 ## Virtual backend devices
 
-Virtual backend devices can also be used without a bridge, but they were introduced so bridge units with different speeds or ideal batch sizes can run asynchronously. hashcat partitions a physical backend device into virtual devices and links each one to a bridge unit. Two options control that mapping:
+Virtual backend devices can also be used without a bridge, but they were introduced so bridge units with different speeds or ideal batch sizes can run asynchronously. Hashcat partitions a physical backend device into virtual devices and links each one to a bridge unit. Two options control that mapping:
 
 * Use `-Y` to define how many virtual backend devices to create.
 * Use `-R` to bind the virtual devices to a physical backend device.
 
-When a bridge is active, its unit count overrides the value supplied with `-Y`. Without a bridge, the user can set `-Y` directly. Option `-R` works in both cases and defaults to device `1`.
+When a bridge is active, its unit count overrides the value supplied with `-Y`. Without a bridge, the user can set `-Y` directly. The option `-R` works in both cases and defaults to device `1`.
 
-Because each virtual backend device represents one bridge unit, **option `-d` selects bridge units**. Command `-d 2` runs only unit 2, while `-d 1,3` runs units 1 and 3. hashcat rejects an unknown unit number in the same way it rejects an unknown compute device. This selection is independent of `-R`, which chooses the physical device that generates candidates.
+Because each virtual backend device represents one bridge unit, **option `-d` selects bridge units**. Command `-d 2` runs only unit 2, while `-d 1,3` runs units 1 and 3. Hashcat rejects an unknown unit number in the same way it rejects an unknown compute device. This selection is independent of `-R`, which chooses the physical device that generates candidates.
 
 The numbering is shared, so `-d N`, `Speed.#NN`, `Hardware.Mon.#NN` and the watchdog's `bridge unit #N` all refer to the same unit. A unit retains its index when other units are filtered out, so `-d 3` always selects unit 3 rather than the third surviving unit. This behavior requires no bridge-specific implementation.
 
@@ -150,7 +143,7 @@ At startup, hashcat resolves the plugin path as follows:
 
 ### Bridge initializer
 
-A bridge exports only `bridge_init()`. The initializer records the interface it was built against and fills the callback table. Assign `BRIDGE_DEFAULT` to callbacks the bridge does not implement. Do not leave the older required-defined fields as null pointers.
+A bridge exports only `bridge_init()`. The initializer records the interface it was built against and fills the callback table. Assign the callbacks the bridge implements and leave the others unassigned. Hashcat gives each of them its default after `bridge_init()` returns, the same one that an explicit `BRIDGE_DEFAULT` selects.
 
 ```c
 void bridge_init (bridge_ctx_t *bridge_ctx)
@@ -164,31 +157,7 @@ void bridge_init (bridge_ctx_t *bridge_ctx)
   bridge_ctx->get_unit_info         = get_unit_info;
   bridge_ctx->get_workitem_count    = get_workitem_count;
   bridge_ctx->get_workitem_multiple = get_workitem_multiple;
-  bridge_ctx->get_unit_class        = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_member_count = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_member_info  = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_tuning       = BRIDGE_DEFAULT;
-
-  bridge_ctx->thread_init    = BRIDGE_DEFAULT;
-  bridge_ctx->thread_term    = BRIDGE_DEFAULT;
-  bridge_ctx->salt_prepare   = BRIDGE_DEFAULT;
-  bridge_ctx->salt_destroy   = BRIDGE_DEFAULT;
-  bridge_ctx->launch_loop    = launch_loop;
-  bridge_ctx->launch_loop2   = BRIDGE_DEFAULT;
-  bridge_ctx->st_update_hash = BRIDGE_DEFAULT;
-  bridge_ctx->st_update_pass = BRIDGE_DEFAULT;
-
-  bridge_ctx->get_unit_temperature           = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_temperature_str       = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_temperature_abort     = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_temperature_unwatched = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_fanspeed              = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_utilization           = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_corespeed             = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_memoryspeed           = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_buslanes              = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_buslanes_str          = BRIDGE_DEFAULT;
-  bridge_ctx->get_unit_power                 = BRIDGE_DEFAULT;
+  bridge_ctx->launch_loop           = launch_loop;
 }
 ```
 
@@ -243,13 +212,13 @@ get_workitem_count
 get_workitem_multiple
 ```
 
-In addition, every loop named by the module's `BRIDGE_TYPE` must be implemented: `launch_loop` for a launch or replacement of `LOOP`, and `launch_loop2` for `LOOP2`. Other callbacks use `BRIDGE_DEFAULT` when they are not needed.
+In addition, every loop named by the module's `BRIDGE_TYPE` must be implemented: `launch_loop` for a launch or replacement of `LOOP`, and `launch_loop2` for `LOOP2`. Other callbacks are left unassigned when they are not needed.
 
 Callback `get_workitem_multiple` is mandatory in the current interface. An older bridge is normally refused first by the `bridge_context_size` check with "bridge context size is invalid. Old template?". Rebuild it against the current headers and update the initializer.
 
 ### Function roles
 
-- Callback `platform_init` runs at startup and returns a context pointer. It can load libraries, connect to remote endpoints or initialize hardware APIs. Structure member `hashcat_ctx->folder_config` gives access to hashcat's resolved paths (`cache_dir`, `profile_dir`, `shared_dir`, ...), which already account for whether hashcat is running installed or from an unpacked directory. Use these instead of building paths yourself, otherwise a portable install will write to the wrong place, and a file you ship beside the binary will not be found once the same build is installed.
+- Callback `platform_init` runs at startup and returns a context pointer. It can load libraries, connect to remote endpoints or initialize hardware APIs. Structure member `hashcat_ctx->folder_config` gives access to hashcat's resolved paths (`cache_dir`, `profile_dir`, `shared_dir`, ...), which already account for whether hashcat is running installed or from an unpacked directory. Use these instead of building paths yourself. Otherwise, a portable install will write to the wrong place, and a file you ship beside the binary will not be found once the same build is installed.
 - Callback `platform_term` performs final cleanup and frees context data allocated during initialization.
 - Callback `get_unit_count` returns the number of available units. For example, return `2` when two FPGAs are detected.
 - Callback `get_unit_info` returns a human-readable unit description, such as `Python v3.13.3`.
@@ -257,8 +226,8 @@ Callback `get_workitem_multiple` is mandatory in the current interface. An older
 - Callback `get_workitem_multiple` returns the computational granularity of the unit. Return `1` when processing N candidates costs N units of work, as it does for one thread handling a batch sequentially. Return the internal width for parallel waves so hashcat never supplies a partial wave.
 - Optional callback `get_unit_class` identifies the type of unit so hashcat can determine which units are interchangeable. See the section below.
 - Optional callbacks `get_unit_member_count` and `get_unit_member_info` describe the hardware members combined into one unit. Implement both or neither.
-- Optional callback `get_unit_tuning` returns a fixed `kernel_accel` and `kernel_loops` for one unit. It is the bridge's counterpart to a module's extra tuning db block, for a bridge that knows what its hardware costs per launch. A unit with an answer is not autotuned: hashcat launches nothing to measure it and skips the warm up launches. It receives the time budget autotune would have used, and `kernel_accel` counts the unit's own waves. Return `false` to have the unit autotuned. Values given with `-n` or `-u` win over the callback.
-- Optional callback `thread_init` performs per-thread setup, such as creating a Python interpreter. hashcat calls it on every thread that drives a unit: the self-test, the cracking thread and, for a `BRIDGE_TYPE_REPLACE_LOOP` bridge, autotune.
+- Optional callback `get_unit_tuning` returns a fixed `kernel_accel` and `kernel_loops` for one unit. It is the bridge's counterpart to a module's extra tuning db block, for a bridge that knows what its hardware costs per launch. A unit with an answer is not autotuned: hashcat launches nothing to measure it and skips the warm-up launches. It receives the time budget autotune would have used, and `kernel_accel` counts the unit's own waves. Return `false` to have the unit autotuned. Values given with `-n` or `-u` win over the callback.
+- Optional callback `thread_init` performs per-thread setup, such as creating a Python interpreter. Hashcat calls it on every thread that drives a unit: the self-test, the cracking thread and, for a `BRIDGE_TYPE_REPLACE_LOOP` bridge, autotune.
 - Optional callback `thread_term` performs per-thread cleanup.
 - Callback `salt_prepare` runs once after the hashes are loaded and can preprocess salt or esalt data for the complete hash set.
 - Callback `salt_destroy` releases data allocated by `salt_prepare`.
@@ -271,7 +240,7 @@ Callback `get_workitem_multiple` is mandatory in the current interface. An older
 
 Optional callback `get_unit_class` returns the same string for any two units that should share tuning values.
 
-hashcat aligns `-n`, `-u` and `-T` across devices of the same type so identical devices do not use visibly different batch sizes. For ordinary devices, the backend supplies that identity.
+Hashcat aligns `-n`, `-u` and `-T` across devices of the same type so identical devices do not use visibly different batch sizes. For ordinary devices, the backend supplies that identity.
 
 A bridge cannot use the backend identity because every unit is represented by a virtual device cloned from the same physical device. The backend therefore reports the same identity even when the bridge units differ. Only the bridge can classify them correctly.
 
@@ -288,13 +257,13 @@ Return the unit type, never the individual instance:
 
 **Do not include a device path, serial number or index.** Unlike the class callback, `get_unit_info` deliberately identifies an individual device so users can distinguish otherwise identical units.
 
-When the callback is left as `BRIDGE_DEFAULT`, hashcat compares `get_unit_info` instead. That is correct when your units really are identical, which is the normal case for a bridge whose units are CPU threads and whose info strings are all the same string. You need `get_unit_class` only when your info string names the individual unit.
+When the bridge leaves the callback unassigned, hashcat compares `get_unit_info` instead. That is correct when your units really are identical, which is the normal case for a bridge whose units are CPU threads and whose info strings are all the same string. You need `get_unit_class` only when your info string names the individual unit.
 
 Units that cannot be described do not compare as equal. If a bridge returns `NULL`, hashcat leaves their tunings independent instead of assuming that unidentified units are interchangeable.
 
 ### Units made of several members
 
-A bridge may combine several hardware components into one scheduling unit. Implement both `get_unit_member_count` and `get_unit_member_info` so the startup and `--backend-info` displays can show what that unit contains. A bridge whose units are individual devices leaves both callbacks at `BRIDGE_DEFAULT`.
+A bridge may combine several hardware components into one scheduling unit. Implement both `get_unit_member_count` and `get_unit_member_info` so the startup and `--backend-info` displays can show what that unit contains. A bridge whose units are individual devices leaves both callbacks unassigned.
 
 ```c
 int   get_unit_member_count (hashcat_ctx_t *hashcat_ctx, void *platform_context, const int unit_idx);
@@ -305,7 +274,7 @@ Member indices start at zero and must match any numbering used elsewhere by the 
 
 ### Reporting sensors
 
-All sensor callbacks are optional. Implement those supported by the hardware and leave the rest as `BRIDGE_DEFAULT`.
+All sensor callbacks are optional. Implement those supported by the hardware and leave the rest unassigned.
 
 ```c
   int  (*get_unit_temperature)           (hashcat_ctx_t *, void *, const int);
@@ -325,8 +294,8 @@ Implementing any primary sensor callback, or `get_unit_temperature_str`, makes t
 
 - Return a negative value when no reading is available. The status line then shows `Temp: N/A` instead of omitting a field displayed for neighboring units.
 - Callback `get_unit_temperature_str` supports a single hardware unit with several sensors, such as a board containing four dies. Write the complete field, for example `Temp: 34/36/34/37c`, so all readings appear on one line. Callback `get_unit_temperature` should still return the highest temperature because the abort watchdog must act on the hottest component.
-- Callback `get_unit_temperature_abort` reports the safe limit for the component, which may differ from the 90 C GPU default. hashcat applies the lower of this value and the user's `--hwmon-temp-abort` setting. A value of zero means that the unit specifies no limit.
-- A unit that reports no temperature cannot be monitored by the watchdog. hashcat reports this condition instead of displaying an unenforceable threshold. For a grouped unit, `get_unit_temperature_unwatched` returns the number of members without a sensor. Return zero when every member is covered.
+- Callback `get_unit_temperature_abort` reports the safe limit for the component, which may differ from the 90 C GPU default. Hashcat applies the lower of this value and the user's `--hwmon-temp-abort` setting. A value of zero means that the unit specifies no limit.
+- A unit that reports no temperature cannot be monitored by the watchdog. Hashcat reports this condition instead of displaying an unenforceable threshold. For a grouped unit, `get_unit_temperature_unwatched` returns the number of members without a sensor. Return zero when every member is covered.
 - Callback `get_unit_buslanes_str` describes a connection that cannot be expressed as a PCIe lane count, such as USB. Write the complete field including its label, for example `USB: 480Mb/s`. Return false to fall back first to `get_unit_buslanes` and then to `Bus: N/A`.
 
 ### Watchdog and status output identifies units

@@ -9,7 +9,7 @@ import hashlib
 
 from Crypto.Cipher import AES
 
-from lib.test_helpers import random_number, random_bytes
+from lib.test_helpers import random_number, random_bytes, test_iteration_parameters
 
 # Apple iWork. PBKDF2-HMAC-SHA1 makes a 16 byte AES-128 key, and the blob is AES-CBC with no padding.
 # The plaintext is 32 bytes of data followed by its SHA-256, so verify decrypts, checks that pair and
@@ -18,25 +18,39 @@ from lib.test_helpers import random_number, random_bytes
 FORMAT = 1
 
 
-def module_constraints():
-  return [[0, 256], [32, 32], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [32, 32],
+      },
+      'optimized': None,
+      'combined_length': None,
+      'association_parameters': [{"hash_ver": 1}, {"hash_ver": 2}],
+    },
+    'reduced': {'parameters': {'iterations': 1000}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, hash_ver=None, file_ver=None, iterations=None, iv=None, data=None):
   is_decrypt = data is not None
 
   if not is_decrypt:
-    kind = random_number(1, 2)
+    kind = random_number(1, 2) if hash_ver is None else int(hash_ver)
 
     if kind == 1:
       hash_ver = 1
       file_ver = 2
-      iterations = 100000
+      iterations = 100000 if iterations is None else int(iterations)
       salt = salt[:32]
     else:
       hash_ver = 2
       file_ver = 1
-      iterations = 4000
+      iterations = 4000 if iterations is None else int(iterations)
       salt = salt[:16]
 
     salt = bytes.fromhex(salt)

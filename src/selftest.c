@@ -24,6 +24,7 @@ static const int aux_kern_run_selftest[AUX_KERNEL_CNT] =
   KERN_RUN_AUX4,
   KERN_RUN_AUX5,
   KERN_RUN_AUX6,
+  KERN_RUN_AUX7,
 };
 
 static int selftest_init (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, u32 *highest_pw_len)
@@ -42,6 +43,20 @@ static int selftest_init (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
 
   device_param->kernel_param.digests_cnt = 1;
   device_param->kernel_param.digests_offset_host = 0;
+
+  // the self-test buffer holds one salt, so a kernel that tests many salts in one launch walks only that one
+
+  device_param->kernel_param.salts_cnt = 1;
+
+  // and such a kernel reads the salts through the list of live salts, so stage the one entry of it
+  // from a local, leaving the session's own list untouched
+
+  if (device_param->salt_sweep == true)
+  {
+    const u32 st_salt_pos = 0;
+
+    if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, &st_salt_pos, sizeof (u32)) == -1) return -1;
+  }
 
   // password : move the known password into a fake buffer
 
@@ -386,10 +401,6 @@ static int selftest_run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *d
 
   device_param->kernel_threads = device_param->kernel_threads_min;
 
-  const double spin_damp_sav = device_param->spin_damp;
-
-  device_param->spin_damp = 0;
-
   if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
   {
     if (is_opti_kernel_no_pcfg (hashcat_ctx) == true)
@@ -707,6 +718,38 @@ static int selftest_run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *d
       }
     }
 
+    if (hashconfig->kern_bits & KERN_BIT_INIT3)
+    {
+      if (run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT3, 0, 1, false, 0, false) == -1) return -1;
+    }
+
+    for (u32 salt_repeat = 0; salt_repeat <= salt_repeats; salt_repeat++)
+    {
+      device_param->kernel_param.salt_repeat = salt_repeat;
+
+      if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
+      {
+        if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3P, 0, 1, false, 0, false) == -1) return -1;
+      }
+
+      if (hashconfig->kern_bits & KERN_BIT_LOOP3)
+      {
+        const u32 iter3 = salt_buf->salt_iter3;
+
+        for (u32 loop_pos = 0; loop_pos < iter3; loop_pos += loop_step)
+        {
+          u32 loop_left = iter3 - loop_pos;
+
+          loop_left = MIN (loop_left, loop_step);
+
+          device_param->kernel_param.loop_pos = loop_pos;
+          device_param->kernel_param.loop_cnt = loop_left;
+
+          if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3, 0, 1, false, 0, false) == -1) return -1;
+        }
+      }
+    }
+
     if (hashconfig->opts_type & OPTS_TYPE_DEEP_COMP_KERNEL)
     {
       device_param->kernel_param.loop_pos = 0;
@@ -725,8 +768,6 @@ static int selftest_run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *d
       if (run_kernel (hashcat_ctx, device_param, KERN_RUN_3, 0, 1, false, 0, false) == -1) return -1;
     }
   }
-
-  device_param->spin_damp = spin_damp_sav;
 
   device_param->kernel_threads = kernel_threads_sav;
 
@@ -780,6 +821,16 @@ static int selftest_cleanup (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
   device_param->kernel_param.digests_offset_host  = 0;
   device_param->kernel_param.combs_mode           = 0;
   device_param->kernel_param.salt_repeat          = 0;
+  // the count the attack runs with: the live salts when this device sweeps, the whole list otherwise
+
+  device_param->kernel_param.salts_cnt            = device_param->sweep_live_cnt;
+
+  // the self-test overwrote the head of the sweep list with its one entry, so put the live list back
+
+  if (device_param->salt_sweep == true)
+  {
+    if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, device_param->sweep_buf_host, (u64) device_param->sweep_live_cnt * sizeof (u32)) == -1) return -1;
+  }
 
   device_param->kernel_params[15] = hc_dev_kern_arg (device_param, HC_DEV_BUF_DIGESTS_BUF);
   device_param->kernel_params[17] = hc_dev_kern_arg (device_param, HC_DEV_BUF_SALT_BUFS);

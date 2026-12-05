@@ -1726,6 +1726,98 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 
 #endif
 
+// A compared word that comes from one earlier step alone, as word 0 of
+// xor (pad (md5_bin (pass), 32), wperm (sha256_bin (pass), 8, 8, 8, 8, 0, 1, 2, 3)) does, lets a
+// candidate leave after that step: word RECIPE_GATE_W of step RECIPE_GATE_STEP, under the mask
+// RECIPE_GATE_M, is compared word RECIPE_GATE_D. See recipe_gate () in src/recipe.c. Only a salt
+// with a single digest has one word to compare, so the others run every step. A candidate that
+// leaves gets that word as its result, which differs from the digest's in every lane.
+
+#ifdef RECIPE_GATE
+
+#define RECIPE_GATE_BIND(S,SALT)                                                        \
+{                                                                                       \
+  (S)->gate_on = ((SALT).digests_cnt == 1) ? 1 : 0;                                     \
+  (S)->gate    = digests_buf[(SALT).digests_offset].digest_buf[RECIPE_GATE_D];          \
+}
+
+#define RECIPE_STATE_GATE     u32 gate; u32 gate_on;
+#define RECIPE_GATE_COPY(D,S) (D).gate = (S)->gate; (D).gate_on = (S)->gate_on;
+
+// The scalar kernels do not include inc_simd.h, and their words are scalar.
+
+#ifdef MATCHES_NONE_VS
+#define RECIPE_GATE_MISS(V,G)   MATCHES_NONE_VS ((V), (G))
+#else
+#define RECIPE_GATE_MISS(V,G)   ((V) != (G))
+#endif
+
+#define RECIPE_GATE_MISS_S(V,G) ((V) != (G))
+
+#define RECIPE_GATE_CHK(K,HS,T)                                                         \
+if (((K) == RECIPE_GATE_STEP) && (st->gate_on == 1))                                    \
+{                                                                                       \
+  const T gv = outs[((K) * 32) + RECIPE_GATE_W] & RECIPE_GATE_M;                        \
+                                                                                        \
+  if (RECIPE_GATE_MISS##HS (gv, st->gate))                                              \
+  {                                                                                     \
+    for (u32 i = 0; i < 4; i++) r[i] = 0;                                               \
+                                                                                        \
+    r[RECIPE_GATE_D] = gv;                                                              \
+                                                                                        \
+    return;                                                                             \
+  }                                                                                     \
+}
+
+#else
+
+#define RECIPE_GATE_BIND(S,SALT)
+#define RECIPE_STATE_GATE
+#define RECIPE_GATE_COPY(D,S)
+
+#endif
+
+// A wide step part holds the output of an earlier step. src/recipe.c accepts utf16le of such an
+// output only when it is ASCII, as hex and base64 text are. Such a part needs none of the UTF-8
+// scan and decoder that the scalar utf16le updates carry for pass, salt and the fields. A second
+// copy of them only makes the kernel slower. RECIPE_WSTEP therefore widens the bytes itself and
+// hashes them with the plain update U, 32 bytes at a time. The vector utf16le updates have
+// neither, so RECIPE_WSTEP_vector keeps W.
+
+#define RECIPE_WSTEP(U,W,SRC,LEN)                                                         \
+{                                                                                         \
+  PRIVATE_AS const u32 *ws_src = (SRC);                                                   \
+                                                                                          \
+  const int ws_len = (LEN);                                                               \
+                                                                                          \
+  for (int ws_pos = 0; ws_pos < ws_len; ws_pos += 32)                                     \
+  {                                                                                       \
+    const int ws_idx = ws_pos / 4;                                                        \
+    const int ws_cnt = ((ws_len - ws_pos) >= 32) ? 32 : (ws_len - ws_pos);                \
+                                                                                          \
+    u32 ws_a[4];                                                                          \
+    u32 ws_b[4];                                                                          \
+                                                                                          \
+    ws_a[0] = hc_bounded_word_le_S (ws_src, ws_idx + 0, ws_cnt -  0);                     \
+    ws_a[1] = hc_bounded_word_le_S (ws_src, ws_idx + 1, ws_cnt -  4);                     \
+    ws_a[2] = hc_bounded_word_le_S (ws_src, ws_idx + 2, ws_cnt -  8);                     \
+    ws_a[3] = hc_bounded_word_le_S (ws_src, ws_idx + 3, ws_cnt - 12);                     \
+    ws_b[0] = hc_bounded_word_le_S (ws_src, ws_idx + 4, ws_cnt - 16);                     \
+    ws_b[1] = hc_bounded_word_le_S (ws_src, ws_idx + 5, ws_cnt - 20);                     \
+    ws_b[2] = hc_bounded_word_le_S (ws_src, ws_idx + 6, ws_cnt - 24);                     \
+    ws_b[3] = hc_bounded_word_le_S (ws_src, ws_idx + 7, ws_cnt - 28);                     \
+                                                                                          \
+    u32 ws_w[16];                                                                         \
+                                                                                          \
+    make_utf16le_S (ws_a, ws_w + 0, ws_w +  4);                                           \
+    make_utf16le_S (ws_b, ws_w + 8, ws_w + 12);                                           \
+                                                                                          \
+    U (&ctx, ws_w, ws_cnt * 2);                                                           \
+  }                                                                                       \
+}
+
+#define RECIPE_WSTEP_vector(U,W,SRC,LEN) W (&ctx, SRC, LEN);
+
 // Feed one part into the running hash. U is the plain update and W is the UTF-16LE update. PU and
 // PB are the update and buffer for pass. SU and SB are their salt equivalents. See RECIPE_UPDP_*.
 // Part tokens are PASS, SALT, LIT0 through LIT3, STEP0 through STEP15, their UTF-16LE variants with
@@ -1733,124 +1825,125 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 // through PSTEP15 read outputs computed once per salt by recipe_prep () from the state during
 // per-candidate evaluation. XP0 through XP3 are password copies, and XS0 through XS3 are salt
 // copies stored in the state by recipe_prep ().
+// WS hashes the UTF-16LE variants of the STEP and PSTEP parts, see RECIPE_WSTEP.
 
-#define RECIPE_CALL_NONE(U,W,PU,PB,SU,SB,G,WG)
-#define RECIPE_CALL_SALT(U,W,PU,PB,SU,SB,G,WG)       SU (&ctx, SB, (int) salt_len);
+#define RECIPE_CALL_NONE(U,W,PU,PB,SU,SB,G,WG,WS)
+#define RECIPE_CALL_SALT(U,W,PU,PB,SU,SB,G,WG,WS)       SU (&ctx, SB, (int) salt_len);
 
 // In the combinator kernel the password can be the base word followed by the right word, which
 // G and WG then hash from global memory, see RECIPE_TAIL below.
 
 #ifdef RECIPE_TAIL
-#define RECIPE_CALL_PASS(U,W,PU,PB,SU,SB,G,WG)       PU (&ctx, PB, (int) pw_len); G (&ctx, tail, (int) tail_len);
-#define RECIPE_CALL_PASS16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, w, (int) pw_len); WG (&ctx, tail, (int) tail_len);
+#define RECIPE_CALL_PASS(U,W,PU,PB,SU,SB,G,WG,WS)       PU (&ctx, PB, (int) pw_len); G (&ctx, tail, (int) tail_len);
+#define RECIPE_CALL_PASS16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, w, (int) pw_len); WG (&ctx, tail, (int) tail_len);
 #else
-#define RECIPE_CALL_PASS(U,W,PU,PB,SU,SB,G,WG)       PU (&ctx, PB, (int) pw_len);
-#define RECIPE_CALL_PASS16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, w, (int) pw_len);
+#define RECIPE_CALL_PASS(U,W,PU,PB,SU,SB,G,WG,WS)       PU (&ctx, PB, (int) pw_len);
+#define RECIPE_CALL_PASS16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, w, (int) pw_len);
 #endif
-#define RECIPE_CALL_SALT16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, s, (int) salt_len);
-#define RECIPE_CALL_SALTD(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, st->sd, (int) st->sd_len);
+#define RECIPE_CALL_SALT16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, s, (int) salt_len);
+#define RECIPE_CALL_SALTD(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, st->sd, (int) st->sd_len);
 
 // SALT2, PEPPER and USER are the fields of the hash line, see RECIPE_LINE_FIELDS.
 
-#define RECIPE_CALL_SALT2(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, st->fd0, (int) st->fd0_len);
-#define RECIPE_CALL_PEPPER(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, st->fd1, (int) st->fd1_len);
-#define RECIPE_CALL_USER(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, st->fd2, (int) st->fd2_len);
-#define RECIPE_CALL_SALT2_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, st->fd0, (int) st->fd0_len);
-#define RECIPE_CALL_PEPPER_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, st->fd1, (int) st->fd1_len);
-#define RECIPE_CALL_USER_16(U,W,PU,PB,SU,SB,G,WG)    W (&ctx, st->fd2, (int) st->fd2_len);
+#define RECIPE_CALL_SALT2(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, st->fd0, (int) st->fd0_len);
+#define RECIPE_CALL_PEPPER(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, st->fd1, (int) st->fd1_len);
+#define RECIPE_CALL_USER(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, st->fd2, (int) st->fd2_len);
+#define RECIPE_CALL_SALT2_16(U,W,PU,PB,SU,SB,G,WG,WS)   W (&ctx, st->fd0, (int) st->fd0_len);
+#define RECIPE_CALL_PEPPER_16(U,W,PU,PB,SU,SB,G,WG,WS)  W (&ctx, st->fd1, (int) st->fd1_len);
+#define RECIPE_CALL_USER_16(U,W,PU,PB,SU,SB,G,WG,WS)    W (&ctx, st->fd2, (int) st->fd2_len);
 
 // VAR0 through VAR3 are the carried variables of a loop recipe, see RECIPE_LOOP.
 
-#define RECIPE_CALL_VAR0(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, vb + (0 * 64), (int) vl[0]);
-#define RECIPE_CALL_VAR1(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, vb + (1 * 64), (int) vl[1]);
-#define RECIPE_CALL_VAR2(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, vb + (2 * 64), (int) vl[2]);
-#define RECIPE_CALL_VAR3(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, vb + (3 * 64), (int) vl[3]);
-#define RECIPE_CALL_LIT0(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, lits + (0 * RECIPE_LIT_WORDS), RECIPE_L0_LEN);
-#define RECIPE_CALL_LIT1(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, lits + (1 * RECIPE_LIT_WORDS), RECIPE_L1_LEN);
-#define RECIPE_CALL_LIT2(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, lits + (2 * RECIPE_LIT_WORDS), RECIPE_L2_LEN);
-#define RECIPE_CALL_LIT3(U,W,PU,PB,SU,SB,G,WG)       U (&ctx, lits + (3 * RECIPE_LIT_WORDS), RECIPE_L3_LEN);
-#define RECIPE_CALL_STEP0(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (0 * 32), (int) out_lens[0]);
-#define RECIPE_CALL_STEP1(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (1 * 32), (int) out_lens[1]);
-#define RECIPE_CALL_STEP2(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (2 * 32), (int) out_lens[2]);
-#define RECIPE_CALL_STEP3(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (3 * 32), (int) out_lens[3]);
-#define RECIPE_CALL_STEP4(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (4 * 32), (int) out_lens[4]);
-#define RECIPE_CALL_STEP5(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (5 * 32), (int) out_lens[5]);
-#define RECIPE_CALL_STEP6(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (6 * 32), (int) out_lens[6]);
-#define RECIPE_CALL_STEP7(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (7 * 32), (int) out_lens[7]);
-#define RECIPE_CALL_STEP8(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (8 * 32), (int) out_lens[8]);
-#define RECIPE_CALL_STEP9(U,W,PU,PB,SU,SB,G,WG)      U (&ctx, outs + (9 * 32), (int) out_lens[9]);
-#define RECIPE_CALL_STEP10(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (10 * 32), (int) out_lens[10]);
-#define RECIPE_CALL_STEP11(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (11 * 32), (int) out_lens[11]);
-#define RECIPE_CALL_STEP12(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (12 * 32), (int) out_lens[12]);
-#define RECIPE_CALL_STEP13(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (13 * 32), (int) out_lens[13]);
-#define RECIPE_CALL_STEP14(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (14 * 32), (int) out_lens[14]);
-#define RECIPE_CALL_STEP15(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, outs + (15 * 32), (int) out_lens[15]);
-#define RECIPE_CALL_STEP0_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (0 * 32), (int) out_lens[0]);
-#define RECIPE_CALL_STEP1_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (1 * 32), (int) out_lens[1]);
-#define RECIPE_CALL_STEP2_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (2 * 32), (int) out_lens[2]);
-#define RECIPE_CALL_STEP3_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (3 * 32), (int) out_lens[3]);
-#define RECIPE_CALL_STEP4_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (4 * 32), (int) out_lens[4]);
-#define RECIPE_CALL_STEP5_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (5 * 32), (int) out_lens[5]);
-#define RECIPE_CALL_STEP6_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (6 * 32), (int) out_lens[6]);
-#define RECIPE_CALL_STEP7_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (7 * 32), (int) out_lens[7]);
-#define RECIPE_CALL_STEP8_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (8 * 32), (int) out_lens[8]);
-#define RECIPE_CALL_STEP9_16(U,W,PU,PB,SU,SB,G,WG)   W (&ctx, outs + (9 * 32), (int) out_lens[9]);
-#define RECIPE_CALL_STEP10_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (10 * 32), (int) out_lens[10]);
-#define RECIPE_CALL_STEP11_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (11 * 32), (int) out_lens[11]);
-#define RECIPE_CALL_STEP12_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (12 * 32), (int) out_lens[12]);
-#define RECIPE_CALL_STEP13_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (13 * 32), (int) out_lens[13]);
-#define RECIPE_CALL_STEP14_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (14 * 32), (int) out_lens[14]);
-#define RECIPE_CALL_STEP15_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, outs + (15 * 32), (int) out_lens[15]);
-#define RECIPE_CALL_PSTEP0(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (0 * 32), (int) pout_lens[0]);
-#define RECIPE_CALL_PSTEP1(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (1 * 32), (int) pout_lens[1]);
-#define RECIPE_CALL_PSTEP2(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (2 * 32), (int) pout_lens[2]);
-#define RECIPE_CALL_PSTEP3(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (3 * 32), (int) pout_lens[3]);
-#define RECIPE_CALL_PSTEP4(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (4 * 32), (int) pout_lens[4]);
-#define RECIPE_CALL_PSTEP5(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (5 * 32), (int) pout_lens[5]);
-#define RECIPE_CALL_PSTEP6(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (6 * 32), (int) pout_lens[6]);
-#define RECIPE_CALL_PSTEP7(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (7 * 32), (int) pout_lens[7]);
-#define RECIPE_CALL_PSTEP8(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (8 * 32), (int) pout_lens[8]);
-#define RECIPE_CALL_PSTEP9(U,W,PU,PB,SU,SB,G,WG)     U (&ctx, pouts + (9 * 32), (int) pout_lens[9]);
-#define RECIPE_CALL_PSTEP10(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (10 * 32), (int) pout_lens[10]);
-#define RECIPE_CALL_PSTEP11(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (11 * 32), (int) pout_lens[11]);
-#define RECIPE_CALL_PSTEP12(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (12 * 32), (int) pout_lens[12]);
-#define RECIPE_CALL_PSTEP13(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (13 * 32), (int) pout_lens[13]);
-#define RECIPE_CALL_PSTEP14(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (14 * 32), (int) pout_lens[14]);
-#define RECIPE_CALL_PSTEP15(U,W,PU,PB,SU,SB,G,WG)    U (&ctx, pouts + (15 * 32), (int) pout_lens[15]);
-#define RECIPE_CALL_PSTEP0_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (0 * 32), (int) pout_lens[0]);
-#define RECIPE_CALL_PSTEP1_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (1 * 32), (int) pout_lens[1]);
-#define RECIPE_CALL_PSTEP2_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (2 * 32), (int) pout_lens[2]);
-#define RECIPE_CALL_PSTEP3_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (3 * 32), (int) pout_lens[3]);
-#define RECIPE_CALL_PSTEP4_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (4 * 32), (int) pout_lens[4]);
-#define RECIPE_CALL_PSTEP5_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (5 * 32), (int) pout_lens[5]);
-#define RECIPE_CALL_PSTEP6_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (6 * 32), (int) pout_lens[6]);
-#define RECIPE_CALL_PSTEP7_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (7 * 32), (int) pout_lens[7]);
-#define RECIPE_CALL_PSTEP8_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (8 * 32), (int) pout_lens[8]);
-#define RECIPE_CALL_PSTEP9_16(U,W,PU,PB,SU,SB,G,WG)  W (&ctx, pouts + (9 * 32), (int) pout_lens[9]);
-#define RECIPE_CALL_PSTEP10_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (10 * 32), (int) pout_lens[10]);
-#define RECIPE_CALL_PSTEP11_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (11 * 32), (int) pout_lens[11]);
-#define RECIPE_CALL_PSTEP12_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (12 * 32), (int) pout_lens[12]);
-#define RECIPE_CALL_PSTEP13_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (13 * 32), (int) pout_lens[13]);
-#define RECIPE_CALL_PSTEP14_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (14 * 32), (int) pout_lens[14]);
-#define RECIPE_CALL_PSTEP15_16(U,W,PU,PB,SU,SB,G,WG) W (&ctx, pouts + (15 * 32), (int) pout_lens[15]);
-#define RECIPE_CALL_XP0(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, xb0, (int) xl0);
-#define RECIPE_CALL_XP1(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, xb1, (int) xl1);
-#define RECIPE_CALL_XP2(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, xb2, (int) xl2);
-#define RECIPE_CALL_XP3(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, xb3, (int) xl3);
-#define RECIPE_CALL_XP0_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, xb0, (int) xl0);
-#define RECIPE_CALL_XP1_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, xb1, (int) xl1);
-#define RECIPE_CALL_XP2_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, xb2, (int) xl2);
-#define RECIPE_CALL_XP3_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, xb3, (int) xl3);
-#define RECIPE_CALL_XS0(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, st->xb0, (int) st->xl0);
-#define RECIPE_CALL_XS1(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, st->xb1, (int) st->xl1);
-#define RECIPE_CALL_XS2(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, st->xb2, (int) st->xl2);
-#define RECIPE_CALL_XS3(U,W,PU,PB,SU,SB,G,WG)        U (&ctx, st->xb3, (int) st->xl3);
-#define RECIPE_CALL_XS0_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, st->xb0, (int) st->xl0);
-#define RECIPE_CALL_XS1_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, st->xb1, (int) st->xl1);
-#define RECIPE_CALL_XS2_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, st->xb2, (int) st->xl2);
-#define RECIPE_CALL_XS3_16(U,W,PU,PB,SU,SB,G,WG)     W (&ctx, st->xb3, (int) st->xl3);
+#define RECIPE_CALL_VAR0(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, vb + (0 * 64), (int) vl[0]);
+#define RECIPE_CALL_VAR1(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, vb + (1 * 64), (int) vl[1]);
+#define RECIPE_CALL_VAR2(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, vb + (2 * 64), (int) vl[2]);
+#define RECIPE_CALL_VAR3(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, vb + (3 * 64), (int) vl[3]);
+#define RECIPE_CALL_LIT0(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, lits + (0 * RECIPE_LIT_WORDS), RECIPE_L0_LEN);
+#define RECIPE_CALL_LIT1(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, lits + (1 * RECIPE_LIT_WORDS), RECIPE_L1_LEN);
+#define RECIPE_CALL_LIT2(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, lits + (2 * RECIPE_LIT_WORDS), RECIPE_L2_LEN);
+#define RECIPE_CALL_LIT3(U,W,PU,PB,SU,SB,G,WG,WS)       U (&ctx, lits + (3 * RECIPE_LIT_WORDS), RECIPE_L3_LEN);
+#define RECIPE_CALL_STEP0(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (0 * 32), (int) out_lens[0]);
+#define RECIPE_CALL_STEP1(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (1 * 32), (int) out_lens[1]);
+#define RECIPE_CALL_STEP2(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (2 * 32), (int) out_lens[2]);
+#define RECIPE_CALL_STEP3(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (3 * 32), (int) out_lens[3]);
+#define RECIPE_CALL_STEP4(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (4 * 32), (int) out_lens[4]);
+#define RECIPE_CALL_STEP5(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (5 * 32), (int) out_lens[5]);
+#define RECIPE_CALL_STEP6(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (6 * 32), (int) out_lens[6]);
+#define RECIPE_CALL_STEP7(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (7 * 32), (int) out_lens[7]);
+#define RECIPE_CALL_STEP8(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (8 * 32), (int) out_lens[8]);
+#define RECIPE_CALL_STEP9(U,W,PU,PB,SU,SB,G,WG,WS)      U (&ctx, outs + (9 * 32), (int) out_lens[9]);
+#define RECIPE_CALL_STEP10(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (10 * 32), (int) out_lens[10]);
+#define RECIPE_CALL_STEP11(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (11 * 32), (int) out_lens[11]);
+#define RECIPE_CALL_STEP12(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (12 * 32), (int) out_lens[12]);
+#define RECIPE_CALL_STEP13(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (13 * 32), (int) out_lens[13]);
+#define RECIPE_CALL_STEP14(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (14 * 32), (int) out_lens[14]);
+#define RECIPE_CALL_STEP15(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, outs + (15 * 32), (int) out_lens[15]);
+#define RECIPE_CALL_STEP0_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (0 * 32), (int) out_lens[0])
+#define RECIPE_CALL_STEP1_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (1 * 32), (int) out_lens[1])
+#define RECIPE_CALL_STEP2_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (2 * 32), (int) out_lens[2])
+#define RECIPE_CALL_STEP3_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (3 * 32), (int) out_lens[3])
+#define RECIPE_CALL_STEP4_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (4 * 32), (int) out_lens[4])
+#define RECIPE_CALL_STEP5_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (5 * 32), (int) out_lens[5])
+#define RECIPE_CALL_STEP6_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (6 * 32), (int) out_lens[6])
+#define RECIPE_CALL_STEP7_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (7 * 32), (int) out_lens[7])
+#define RECIPE_CALL_STEP8_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (8 * 32), (int) out_lens[8])
+#define RECIPE_CALL_STEP9_16(U,W,PU,PB,SU,SB,G,WG,WS)   WS (U, W, outs + (9 * 32), (int) out_lens[9])
+#define RECIPE_CALL_STEP10_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (10 * 32), (int) out_lens[10])
+#define RECIPE_CALL_STEP11_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (11 * 32), (int) out_lens[11])
+#define RECIPE_CALL_STEP12_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (12 * 32), (int) out_lens[12])
+#define RECIPE_CALL_STEP13_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (13 * 32), (int) out_lens[13])
+#define RECIPE_CALL_STEP14_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (14 * 32), (int) out_lens[14])
+#define RECIPE_CALL_STEP15_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, outs + (15 * 32), (int) out_lens[15])
+#define RECIPE_CALL_PSTEP0(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (0 * 32), (int) pout_lens[0]);
+#define RECIPE_CALL_PSTEP1(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (1 * 32), (int) pout_lens[1]);
+#define RECIPE_CALL_PSTEP2(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (2 * 32), (int) pout_lens[2]);
+#define RECIPE_CALL_PSTEP3(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (3 * 32), (int) pout_lens[3]);
+#define RECIPE_CALL_PSTEP4(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (4 * 32), (int) pout_lens[4]);
+#define RECIPE_CALL_PSTEP5(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (5 * 32), (int) pout_lens[5]);
+#define RECIPE_CALL_PSTEP6(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (6 * 32), (int) pout_lens[6]);
+#define RECIPE_CALL_PSTEP7(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (7 * 32), (int) pout_lens[7]);
+#define RECIPE_CALL_PSTEP8(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (8 * 32), (int) pout_lens[8]);
+#define RECIPE_CALL_PSTEP9(U,W,PU,PB,SU,SB,G,WG,WS)     U (&ctx, pouts + (9 * 32), (int) pout_lens[9]);
+#define RECIPE_CALL_PSTEP10(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (10 * 32), (int) pout_lens[10]);
+#define RECIPE_CALL_PSTEP11(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (11 * 32), (int) pout_lens[11]);
+#define RECIPE_CALL_PSTEP12(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (12 * 32), (int) pout_lens[12]);
+#define RECIPE_CALL_PSTEP13(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (13 * 32), (int) pout_lens[13]);
+#define RECIPE_CALL_PSTEP14(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (14 * 32), (int) pout_lens[14]);
+#define RECIPE_CALL_PSTEP15(U,W,PU,PB,SU,SB,G,WG,WS)    U (&ctx, pouts + (15 * 32), (int) pout_lens[15]);
+#define RECIPE_CALL_PSTEP0_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (0 * 32), (int) pout_lens[0])
+#define RECIPE_CALL_PSTEP1_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (1 * 32), (int) pout_lens[1])
+#define RECIPE_CALL_PSTEP2_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (2 * 32), (int) pout_lens[2])
+#define RECIPE_CALL_PSTEP3_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (3 * 32), (int) pout_lens[3])
+#define RECIPE_CALL_PSTEP4_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (4 * 32), (int) pout_lens[4])
+#define RECIPE_CALL_PSTEP5_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (5 * 32), (int) pout_lens[5])
+#define RECIPE_CALL_PSTEP6_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (6 * 32), (int) pout_lens[6])
+#define RECIPE_CALL_PSTEP7_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (7 * 32), (int) pout_lens[7])
+#define RECIPE_CALL_PSTEP8_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (8 * 32), (int) pout_lens[8])
+#define RECIPE_CALL_PSTEP9_16(U,W,PU,PB,SU,SB,G,WG,WS)  WS (U, W, pouts + (9 * 32), (int) pout_lens[9])
+#define RECIPE_CALL_PSTEP10_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (10 * 32), (int) pout_lens[10])
+#define RECIPE_CALL_PSTEP11_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (11 * 32), (int) pout_lens[11])
+#define RECIPE_CALL_PSTEP12_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (12 * 32), (int) pout_lens[12])
+#define RECIPE_CALL_PSTEP13_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (13 * 32), (int) pout_lens[13])
+#define RECIPE_CALL_PSTEP14_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (14 * 32), (int) pout_lens[14])
+#define RECIPE_CALL_PSTEP15_16(U,W,PU,PB,SU,SB,G,WG,WS) WS (U, W, pouts + (15 * 32), (int) pout_lens[15])
+#define RECIPE_CALL_XP0(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, xb0, (int) xl0);
+#define RECIPE_CALL_XP1(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, xb1, (int) xl1);
+#define RECIPE_CALL_XP2(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, xb2, (int) xl2);
+#define RECIPE_CALL_XP3(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, xb3, (int) xl3);
+#define RECIPE_CALL_XP0_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, xb0, (int) xl0);
+#define RECIPE_CALL_XP1_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, xb1, (int) xl1);
+#define RECIPE_CALL_XP2_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, xb2, (int) xl2);
+#define RECIPE_CALL_XP3_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, xb3, (int) xl3);
+#define RECIPE_CALL_XS0(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, st->xb0, (int) st->xl0);
+#define RECIPE_CALL_XS1(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, st->xb1, (int) st->xl1);
+#define RECIPE_CALL_XS2(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, st->xb2, (int) st->xl2);
+#define RECIPE_CALL_XS3(U,W,PU,PB,SU,SB,G,WG,WS)        U (&ctx, st->xb3, (int) st->xl3);
+#define RECIPE_CALL_XS0_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, st->xb0, (int) st->xl0);
+#define RECIPE_CALL_XS1_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, st->xb1, (int) st->xl1);
+#define RECIPE_CALL_XS2_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, st->xb2, (int) st->xl2);
+#define RECIPE_CALL_XS3_16(U,W,PU,PB,SU,SB,G,WG,WS)     W (&ctx, st->xb3, (int) st->xl3);
 
-#define RECIPE_PART3(TOK,F,X)  RECIPE_CALL_##TOK (RECIPE_UPD_##F (X), RECIPE_UPDW_##F (X), RECIPE_UPDP_##F (X), RECIPE_PBUF_##F, RECIPE_UPDS_##F (X), RECIPE_SBUF_##F, RECIPE_UPDG_##F, RECIPE_UPDWG_##F)
+#define RECIPE_PART3(TOK,F,X)  RECIPE_CALL_##TOK (RECIPE_UPD_##F (X), RECIPE_UPDW_##F (X), RECIPE_UPDP_##F (X), RECIPE_PBUF_##F, RECIPE_UPDS_##F (X), RECIPE_SBUF_##F, RECIPE_UPDG_##F, RECIPE_UPDWG_##F, RECIPE_WSTEP##X)
 #define RECIPE_PART2(TOK,F,X)  RECIPE_PART3 (TOK, F, X)
 #define RECIPE_PART(K,I,F,X)   RECIPE_PART2 (RECIPE_S##K##_P##I, F, X)
 
@@ -4075,7 +4168,7 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_UPDS_tiger(X) tiger_update##X
 #define RECIPE_SBUF_tiger    s
 #define RECIPE_CTX_tiger(X)  tiger_ctx##X##_t
-#define RECIPE_INIT_tiger(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER);
+#define RECIPE_INIT_tiger(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER, 3);
 #define RECIPE_HASH_tiger(X,HS,INIT,FEED) RECIPE_HASH_TIGER (X, HS, INIT, FEED)
 #define RECIPE_KS_tiger(HS,V)  (V)
 #define RECIPE_RAW_tiger       RECIPE_RAWG
@@ -4092,7 +4185,7 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_UPDS_tiger128(X) tiger_update##X
 #define RECIPE_SBUF_tiger128    s
 #define RECIPE_CTX_tiger128(X)  tiger_ctx##X##_t
-#define RECIPE_INIT_tiger128(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER);
+#define RECIPE_INIT_tiger128(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER, 3);
 #define RECIPE_HASH_tiger128(X,HS,INIT,FEED) RECIPE_HASH_TIGER (X, HS, INIT, FEED)
 #define RECIPE_KS_tiger128(HS,V)  (V)
 #define RECIPE_RAW_tiger128       RECIPE_RAWG
@@ -4109,7 +4202,7 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_UPDS_tiger160(X) tiger_update##X
 #define RECIPE_SBUF_tiger160    s
 #define RECIPE_CTX_tiger160(X)  tiger_ctx##X##_t
-#define RECIPE_INIT_tiger160(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER);
+#define RECIPE_INIT_tiger160(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER, 3);
 #define RECIPE_HASH_tiger160(X,HS,INIT,FEED) RECIPE_HASH_TIGER (X, HS, INIT, FEED)
 #define RECIPE_KS_tiger160(HS,V)  (V)
 #define RECIPE_RAW_tiger160       RECIPE_RAWG
@@ -4126,11 +4219,30 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_UPDS_tiger2(X) tiger_update##X
 #define RECIPE_SBUF_tiger2    s
 #define RECIPE_CTX_tiger2(X)  tiger_ctx##X##_t
-#define RECIPE_INIT_tiger2(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER2);
+#define RECIPE_INIT_tiger2(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER2, 3);
 #define RECIPE_HASH_tiger2(X,HS,INIT,FEED) RECIPE_HASH_TIGER (X, HS, INIT, FEED)
 #define RECIPE_KS_tiger2(HS,V)  (V)
 #define RECIPE_RAW_tiger2       RECIPE_RAWG
 #define RECIPE_PAD_tiger2       RECIPE_PADG
+
+// tiger192_4 is Tiger with 4 passes, what PHP calls tiger192,4.
+
+#define RECIPE_LEN_tiger192_4    24
+#define RECIPE_BLOCK_tiger192_4  64
+#define RECIPE_UPD_tiger192_4(X)  tiger_update##X
+#define RECIPE_UPDW_tiger192_4(X) tiger_update##X##_utf16le
+#define RECIPE_UPDG_tiger192_4    tiger_update_global
+#define RECIPE_UPDWG_tiger192_4   tiger_update_global_utf16le
+#define RECIPE_UPDP_tiger192_4(X) tiger_update##X
+#define RECIPE_PBUF_tiger192_4    w
+#define RECIPE_UPDS_tiger192_4(X) tiger_update##X
+#define RECIPE_SBUF_tiger192_4    s
+#define RECIPE_CTX_tiger192_4(X)  tiger_ctx##X##_t
+#define RECIPE_INIT_tiger192_4(X) tiger_init##X (&ctx, st->tiger, TIGER_PAD_TIGER, 4);
+#define RECIPE_HASH_tiger192_4(X,HS,INIT,FEED) RECIPE_HASH_TIGER (X, HS, INIT, FEED)
+#define RECIPE_KS_tiger192_4(HS,V)  (V)
+#define RECIPE_RAW_tiger192_4       RECIPE_RAWG
+#define RECIPE_PAD_tiger192_4       RECIPE_PADG
 
 // tth is the Tiger tree hash of one leaf, whose init sets the 0x00 prefix. It has no HMAC form.
 
@@ -4455,6 +4567,109 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
   raw[1] = hc_swap32##HS (ctx.nr2);                                   \
 }
 
+// xxh64 and xxh32 use inc_hash_xxhash.cl, see RECIPE_XXHASH. They take bytes in memory order and
+// write the digest big endian, as the canonical form of xxHash does. A call without a seed starts
+// from seed 0, and a call with one is a SEED step, see RECIPE_STEP_SEED. They have no HMAC form and
+// no utf16le update.
+
+// The type of a seed, so that a call without one can pass 0 in the word type of its context.
+
+#define RECIPE_XXH64_T        u64
+#define RECIPE_XXH64_T_vector u64x
+#define RECIPE_XXH32_T        u32
+#define RECIPE_XXH32_T_vector u32x
+
+#define RECIPE_LEN_xxh64    8
+#define RECIPE_BLOCK_xxh64  32
+#define RECIPE_UPD_xxh64(X)  xxh64_update##X
+#define RECIPE_UPDW_xxh64(X) recipe_no_utf16_xxhash
+#define RECIPE_UPDG_xxh64    xxh64_update_global
+#define RECIPE_UPDWG_xxh64   recipe_no_utf16_xxhash
+#define RECIPE_UPDP_xxh64(X) xxh64_update##X
+#define RECIPE_PBUF_xxh64    w
+#define RECIPE_UPDS_xxh64(X) xxh64_update##X
+#define RECIPE_SBUF_xxh64    s
+#define RECIPE_CTX_xxh64(X)  xxh64_ctx##X##_t
+#define RECIPE_INIT_xxh64(X) xxh64_init##X (&ctx, (RECIPE_XXH64_T##X) 0);
+#define RECIPE_KS_xxh64(HS,V)  (V)
+
+#define RECIPE_HASH_xxh64(X,HS,INIT,FEED)                             \
+{                                                                     \
+  xxh64_ctx##X##_t ctx;                                               \
+                                                                      \
+  INIT                                                                \
+                                                                      \
+  FEED                                                                \
+                                                                      \
+  xxh64_final##X (&ctx);                                              \
+                                                                      \
+  raw[0] = hc_swap32##HS (h32_from_64##HS (ctx.h));                   \
+  raw[1] = hc_swap32##HS (l32_from_64##HS (ctx.h));                   \
+}
+
+#define RECIPE_LEN_xxh32    4
+#define RECIPE_BLOCK_xxh32  16
+#define RECIPE_UPD_xxh32(X)  xxh32_update##X
+#define RECIPE_UPDW_xxh32(X) recipe_no_utf16_xxhash
+#define RECIPE_UPDG_xxh32    xxh32_update_global
+#define RECIPE_UPDWG_xxh32   recipe_no_utf16_xxhash
+#define RECIPE_UPDP_xxh32(X) xxh32_update##X
+#define RECIPE_PBUF_xxh32    w
+#define RECIPE_UPDS_xxh32(X) xxh32_update##X
+#define RECIPE_SBUF_xxh32    s
+#define RECIPE_CTX_xxh32(X)  xxh32_ctx##X##_t
+#define RECIPE_INIT_xxh32(X) xxh32_init##X (&ctx, (RECIPE_XXH32_T##X) 0);
+#define RECIPE_KS_xxh32(HS,V)  (V)
+
+#define RECIPE_HASH_xxh32(X,HS,INIT,FEED)                             \
+{                                                                     \
+  xxh32_ctx##X##_t ctx;                                               \
+                                                                      \
+  INIT                                                                \
+                                                                      \
+  FEED                                                                \
+                                                                      \
+  xxh32_final##X (&ctx);                                              \
+                                                                      \
+  raw[0] = hc_swap32##HS (ctx.h);                                     \
+}
+
+// lookup8 uses inc_hash_lookup8.cl, see RECIPE_LOOKUP8. It takes bytes in memory order and writes
+// the hash big endian, the way its 64 bit value prints in hex. A call without a level starts from
+// level 0, and a call with one is a SEED step, see RECIPE_STEP_SEED. It has no HMAC form and no
+// utf16le update.
+
+#define RECIPE_LOOKUP8_T        u64
+#define RECIPE_LOOKUP8_T_vector u64x
+
+#define RECIPE_LEN_lookup8    8
+#define RECIPE_BLOCK_lookup8  24
+#define RECIPE_UPD_lookup8(X)  lookup8_update##X
+#define RECIPE_UPDW_lookup8(X) recipe_no_utf16_lookup8
+#define RECIPE_UPDG_lookup8    lookup8_update_global
+#define RECIPE_UPDWG_lookup8   recipe_no_utf16_lookup8
+#define RECIPE_UPDP_lookup8(X) lookup8_update##X
+#define RECIPE_PBUF_lookup8    w
+#define RECIPE_UPDS_lookup8(X) lookup8_update##X
+#define RECIPE_SBUF_lookup8    s
+#define RECIPE_CTX_lookup8(X)  lookup8_ctx##X##_t
+#define RECIPE_INIT_lookup8(X) lookup8_init##X (&ctx, (RECIPE_LOOKUP8_T##X) 0);
+#define RECIPE_KS_lookup8(HS,V)  (V)
+
+#define RECIPE_HASH_lookup8(X,HS,INIT,FEED)                           \
+{                                                                     \
+  lookup8_ctx##X##_t ctx;                                             \
+                                                                      \
+  INIT                                                                \
+                                                                      \
+  FEED                                                                \
+                                                                      \
+  lookup8_final##X (&ctx);                                            \
+                                                                      \
+  raw[0] = hc_swap32##HS (h32_from_64##HS (ctx.c));                   \
+  raw[1] = hc_swap32##HS (l32_from_64##HS (ctx.c));                   \
+}
+
 // lm and mdc2 use inc_hash_lm.cl and inc_hash_mdc2.cl with the DES tables, see RECIPE_DES. Both
 // take bytes in memory order and return little endian words. They have no hmac_ form: lm keeps only
 // 14 bytes of its input, and the block of mdc2 is shorter than its digest.
@@ -4681,6 +4896,67 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_KLEN2(X) RECIPE_KLEN_##X
 #define RECIPE_KLEN(X)  RECIPE_KLEN2 (X)
 
+// A SEED step is a call such as xxh64 (pass, salt). Its key part holds the seed, read as a big
+// endian number from its first 8 bytes, or 4 for xxh32, the way the hex of the seed reads. A
+// shorter key gives a smaller number. The step then hashes its parts as a HASH step does.
+
+#if defined (RECIPE_XXHASH) || defined (RECIPE_LOOKUP8)
+
+DECLSPEC u64 recipe_seed64_S (PRIVATE_AS const u32 *buf, const u32 len)
+{
+  u64 seed = 0;
+
+  const u32 cnt = (len < 8) ? len : 8;
+
+  for (u32 i = 0; i < cnt; i++) seed = (seed << 8) | ((buf[i / 4] >> ((i & 3) * 8)) & 0xff);
+
+  return seed;
+}
+
+DECLSPEC u32 recipe_seed32_S (PRIVATE_AS const u32 *buf, const u32 len)
+{
+  u32 seed = 0;
+
+  const u32 cnt = (len < 4) ? len : 4;
+
+  for (u32 i = 0; i < cnt; i++) seed = (seed << 8) | ((buf[i / 4] >> ((i & 3) * 8)) & 0xff);
+
+  return seed;
+}
+
+DECLSPEC u64x recipe_seed64 (PRIVATE_AS const u32x *buf, const u32 len)
+{
+  u64x seed = 0;
+
+  const u32 cnt = (len < 8) ? len : 8;
+
+  for (u32 i = 0; i < cnt; i++) seed = (seed << 8) | hl32_to_64 (make_u32x (0), (buf[i / 4] >> ((i & 3) * 8)) & 0xff);
+
+  return seed;
+}
+
+DECLSPEC u32x recipe_seed32 (PRIVATE_AS const u32x *buf, const u32 len)
+{
+  u32x seed = 0;
+
+  const u32 cnt = (len < 4) ? len : 4;
+
+  for (u32 i = 0; i < cnt; i++) seed = (seed << 8) | ((buf[i / 4] >> ((i & 3) * 8)) & 0xff);
+
+  return seed;
+}
+
+#endif
+
+#define RECIPE_SEED_xxh64(X,HS,KEY) xxh64_init##X (&ctx, recipe_seed64##HS (RECIPE_KBUF (KEY), (u32) RECIPE_KLEN (KEY)));
+#define RECIPE_SEED_xxh32(X,HS,KEY) xxh32_init##X (&ctx, recipe_seed32##HS (RECIPE_KBUF (KEY), (u32) RECIPE_KLEN (KEY)));
+#define RECIPE_SEED_lookup8(X,HS,KEY) lookup8_init##X (&ctx, recipe_seed64##HS (RECIPE_KBUF (KEY), (u32) RECIPE_KLEN (KEY)));
+
+#define RECIPE_SEED3(F,X,HS,KEY) RECIPE_SEED_##F (X, HS, KEY)
+#define RECIPE_SEED2(F,X,HS,KEY) RECIPE_SEED3 (F, X, HS, KEY)
+
+#define RECIPE_STEP_SEED(F,K,X,HS,T,INIT) RECIPE_STEP_HASHF (F, K, X, HS, T, RECIPE_SEED2 (F, X, HS, RECIPE_S##K##_KEY), RECIPE_FEED (K, F, X))
+
 // XOR the HMAC key block with the pad, then feed it as one block of register words through the
 // family's block update, as the hash includes' HMAC helpers do. KS converts little endian key
 // words to the order required by that block update.
@@ -4847,6 +5123,7 @@ DECLSPEC u32 recipe_salt_decode (PRIVATE_AS u32 *out, GLOBAL_AS const u32 *in, c
 #define RECIPE_KW_tiger128(HS,R,I,LEN)    (R)[I]
 #define RECIPE_KW_tiger160(HS,R,I,LEN)    (R)[I]
 #define RECIPE_KW_tiger2(HS,R,I,LEN)      (R)[I]
+#define RECIPE_KW_tiger192_4(HS,R,I,LEN)  (R)[I]
 #define RECIPE_KW_tth(HS,R,I,LEN)         (R)[I]
 #define RECIPE_KW_hav128(HS,R,I,LEN)      (R)[I]
 #define RECIPE_KW_hav128_4(HS,R,I,LEN)    (R)[I]
@@ -5857,6 +6134,7 @@ DECLSPEC int recipe_utf16le_S (PRIVATE_AS const u32 *src, const int len, PRIVATE
 #define RECIPE_EVB3(B,P,D,F,K,X,HS,T) RECIPE_EVB_##B (P, D, F, K, X, HS, T)
 #define RECIPE_EVB2(B,P,D,F,K,X,HS,T) RECIPE_EVB3 (B, P, D, F, K, X, HS, T)
 #define RECIPE_EVB(K,X,HS,T)          RECIPE_EVB2 (RECIPE_S##K##_BW, RECIPE_S##K##_PH, RECIPE_S##K##_KIND, RECIPE_S##K##_FN, K, X, HS, T)
+#define RECIPE_EVBG(K,X,HS,T)         RECIPE_EVB (K, X, HS, T) RECIPE_GATE_CHK (K, HS, T)
 
 #define RECIPE_BFLD_0(F,K)
 #define RECIPE_BFLD_1(F,K)  RECIPE_CTX_##F ( ) bc##K;
@@ -5957,6 +6235,7 @@ DECLSPEC int recipe_utf16le_S (PRIVATE_AS const u32 *src, const int len, PRIVATE
   RECIPE_STATE_SB (T)              \
   RECIPE_STATE_SD (T)              \
   RECIPE_STATE_FDS (T)             \
+  RECIPE_STATE_GATE                \
   RECIPE_XFLDS (T)
 
 typedef struct recipe_state_vector
@@ -6138,6 +6417,7 @@ typedef struct recipe_state_scalar
 #define RECIPE_NAT_tiger128(HS)        RECIPE_NAT_LE    ( 4, HS)
 #define RECIPE_NAT_tiger160(HS)        RECIPE_NAT_LE    ( 5, HS)
 #define RECIPE_NAT_tiger2(HS)          RECIPE_NAT_LE    ( 6, HS)
+#define RECIPE_NAT_tiger192_4(HS)      RECIPE_NAT_LE    ( 6, HS)
 #define RECIPE_NAT_tth(HS)             RECIPE_NAT_LE    ( 6, HS)
 #define RECIPE_NAT_sne128(HS)          RECIPE_NAT_LE    ( 4, HS)
 #define RECIPE_NAT_sne256(HS)          RECIPE_NAT_LE    ( 8, HS)
@@ -6220,6 +6500,9 @@ typedef struct recipe_state_scalar
 #define RECIPE_NAT_ripemd(HS)          RECIPE_NAT_LE    ( 4, HS)
 #define RECIPE_NAT_wrl0(HS)            RECIPE_NAT_LE    (16, HS)
 #define RECIPE_NAT_wrl1(HS)            RECIPE_NAT_LE    (16, HS)
+#define RECIPE_NAT_xxh64(HS)           RECIPE_NAT_BE64  ( 2, HS)
+#define RECIPE_NAT_xxh32(HS)           RECIPE_NAT_BE    ( 1, HS)
+#define RECIPE_NAT_lookup8(HS)         RECIPE_NAT_BE64  ( 2, HS)
 
 // The result of xor, and or or belongs to no family and keeps its bytes in memory order. It can be
 // up to 64 bytes long, and its step zeroes raw past its length.
@@ -6337,7 +6620,12 @@ typedef struct recipe_state_scalar
 // 16-word r buffer. The pouts array holds the outputs recipe_prep () computed, and outs holds the
 // candidate's outputs.
 
+#ifdef RECIPE_GATE
+#define RECIPE_EVG(K,X,HS,T)  RECIPE_EV (K, X, HS, T) RECIPE_GATE_CHK (K, HS, T)
+#define RECIPE_EVAL(X,HS,T,M) RECIPE_EVALR (X, HS, T, M, RECIPE_EVG)
+#else
 #define RECIPE_EVAL(X,HS,T,M) RECIPE_EVALR (X, HS, T, M, RECIPE_EV)
+#endif
 
 #define RECIPE_EVALR(X,HS,T,M,R) RECIPE_EVALS (X, HS, T, M, R, RECIPE_ROOT (HS))
 
@@ -6527,7 +6815,11 @@ DECLSPEC RECIPE_INLINE void recipe_base (PRIVATE_AS const recipe_state_t *st, PR
 
 DECLSPEC RECIPE_INLINE void recipe_eval_base (PRIVATE_AS const recipe_state_t *st, PRIVATE_AS const recipe_base_t *bst, PRIVATE_AS const u32 *w, const u32 pw_len, GLOBAL_AS const u32 *tail, const u32 tail_len, PRIVATE_AS const u32 *s, const u32 salt_len, PRIVATE_AS u32 *r)
 {
+  #ifdef RECIPE_GATE
+  RECIPE_EVALR ( , _S, u32, , RECIPE_EVBG)
+  #else
   RECIPE_EVALR ( , _S, u32, , RECIPE_EVB)
+  #endif
 }
 
 #define RECIPE_BASE(B,ST,W,LEN)                          recipe_base_t B; recipe_base (ST, &B, W, LEN);
@@ -6552,6 +6844,539 @@ DECLSPEC RECIPE_INLINE void recipe_eval (PRIVATE_AS const recipe_state_t *st, PR
 
 #define RECIPE_BASE(B,ST,W,LEN)
 #define RECIPE_EVAL_BASE(ST,B,W,LEN,T,TLEN,S,SLEN,R)     RECIPE_EVAL_TAIL (ST, W, LEN, T, TLEN, S, SLEN, R)
+
+#endif
+
+// src/recipe.c sets RECIPE_OB for a recipe of one plain hash over the password, alone (1), after a
+// salt (2) or before one (3), in a family whose context after whole blocks is its chaining value.
+// RECIPE_OB_WIDE marks a utf16le password, RECIPE_OB_WORDS is the block's length in words and
+// RECIPE_OB_CAP the most bytes it holds ahead of the 0x80 byte and the length.
+//
+// A candidate that fits is laid out as that one block and run through the family's transform. The
+// update and the final keep the context's block buffer in local memory on nvcc, and the block here
+// stays in registers. A longer candidate, and a utf16le one that is not all ASCII, returns false and
+// takes recipe_eval () as before. The device engine, straight, combinator and mask kernels call
+// these, the mask kernel only at VECT_SIZE 1.
+//
+// The block is built in groups of four words, the shape the append and shift helpers take, and
+// every copy is written out. nvcc leaves a loop over a block array rolled in a kernel this size, and
+// the array then lives in local memory for every candidate, which cost NTLM half its speed.
+
+#ifdef RECIPE_OB
+
+#define RECIPE_OB_TBE3(F) RECIPE_TBE_##F
+#define RECIPE_OB_TBE2(F) RECIPE_OB_TBE3 (F)
+#define RECIPE_OB_TBE     RECIPE_OB_TBE2 (RECIPE_S0_FN)
+
+#define RECIPE_OB_HASH3(F,B,LEN)  \
+{                                 \
+  RECIPE_CTX_##F () ctx;          \
+                                  \
+  RECIPE_INIT_##F ()              \
+                                  \
+  RECIPE_TLW_##F (B, 1, LEN)      \
+                                  \
+  RECIPE_TXS_##F (, B, ctx.h)     \
+                                  \
+  RECIPE_TRAW_##F (_S)            \
+}
+
+#define RECIPE_OB_HASH2(F,B,LEN) RECIPE_OB_HASH3 (F, B, LEN)
+#define RECIPE_OB_HASH(B,LEN)    RECIPE_OB_HASH2 (RECIPE_S0_FN, B, LEN)
+
+// Group G from words O to O + 3 of W, with a word at or past N read as zero.
+
+#define RECIPE_OB_GET4(G,W,O,N)                 \
+{                                               \
+  G[0] = (((O) + 0) < (N)) ? W[(O) + 0] : 0;    \
+  G[1] = (((O) + 1) < (N)) ? W[(O) + 1] : 0;    \
+  G[2] = (((O) + 2) < (N)) ? W[(O) + 2] : 0;    \
+  G[3] = (((O) + 3) < (N)) ? W[(O) + 3] : 0;    \
+}
+
+#define RECIPE_OB_PUT4(B,O,G)  \
+{                              \
+  B[(O) + 0] = G[0];           \
+  B[(O) + 1] = G[1];           \
+  B[(O) + 2] = G[2];           \
+  B[(O) + 3] = G[3];           \
+}
+
+#define RECIPE_OB_OR4(G,X)  \
+{                           \
+  G[0] |= X[0];             \
+  G[1] |= X[1];             \
+  G[2] |= X[2];             \
+  G[3] |= X[3];             \
+}
+
+#define RECIPE_OB_SWAP4(G)          \
+{                                   \
+  G[0] = hc_swap32_S (G[0]);        \
+  G[1] = hc_swap32_S (G[1]);        \
+  G[2] = hc_swap32_S (G[2]);        \
+  G[3] = hc_swap32_S (G[3]);        \
+}
+
+// A shift of a block up by offset bytes, as switch_buffer_by_offset_le_S () does it, but without a
+// branch. The words move by offset / 4 in select stages of 1, 2, 4, 8 and 16 words, and then every
+// word takes its bytes across the word below by offset % 4. When the offset is the candidate's own
+// length, which differs between the threads of a warp, the library's switch took a utf16le
+// password in the combinator kernel from 49 to 8 GH/s on an RTX 4090. Each stage goes from the top
+// word down, so that every word is read before it is written. The masked index only matters in the
+// branch that the constant condition removes, and the funnel ignores its last argument, which only
+// gives both forms the arity of RECIPE_OB_DOWN16.
+
+#define RECIPE_OB_BSW(X,M,K,S,Q) X[K] = (((Q) & (S)) != 0) ? (((K) >= (S)) ? X[((K) - (S)) & (M)] : 0) : X[K];
+#define RECIPE_OB_BAW(X,M,K,O,Z) X[K] = hc_bytealign_S ((((K) > 0) ? X[((K) - 1) & (M)] : 0), X[K], O);
+
+#define RECIPE_OB_DOWN16(F,X,M,A,B) \
+  F (X, M, 15, A, B) \
+  F (X, M, 14, A, B) \
+  F (X, M, 13, A, B) \
+  F (X, M, 12, A, B) \
+  F (X, M, 11, A, B) \
+  F (X, M, 10, A, B) \
+  F (X, M,  9, A, B) \
+  F (X, M,  8, A, B) \
+  F (X, M,  7, A, B) \
+  F (X, M,  6, A, B) \
+  F (X, M,  5, A, B) \
+  F (X, M,  4, A, B) \
+  F (X, M,  3, A, B) \
+  F (X, M,  2, A, B) \
+  F (X, M,  1, A, B) \
+  F (X, M,  0, A, B)
+
+#define RECIPE_OB_DOWN32(F,X,M,A,B) \
+  F (X, M, 31, A, B) \
+  F (X, M, 30, A, B) \
+  F (X, M, 29, A, B) \
+  F (X, M, 28, A, B) \
+  F (X, M, 27, A, B) \
+  F (X, M, 26, A, B) \
+  F (X, M, 25, A, B) \
+  F (X, M, 24, A, B) \
+  F (X, M, 23, A, B) \
+  F (X, M, 22, A, B) \
+  F (X, M, 21, A, B) \
+  F (X, M, 20, A, B) \
+  F (X, M, 19, A, B) \
+  F (X, M, 18, A, B) \
+  F (X, M, 17, A, B) \
+  F (X, M, 16, A, B) \
+  RECIPE_OB_DOWN16 (F, X, M, A, B)
+
+DECLSPEC RECIPE_INLINE void recipe_ob_shift (PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, const u32 offset)
+{
+  const u32 q = offset / 4;
+
+  u32 x[16];
+
+  RECIPE_OB_PUT4 (x,  0, w0)
+  RECIPE_OB_PUT4 (x,  4, w1)
+  RECIPE_OB_PUT4 (x,  8, w2)
+  RECIPE_OB_PUT4 (x, 12, w3)
+
+  RECIPE_OB_DOWN16 (RECIPE_OB_BSW, x, 15, 1, q)
+  RECIPE_OB_DOWN16 (RECIPE_OB_BSW, x, 15, 2, q)
+  RECIPE_OB_DOWN16 (RECIPE_OB_BSW, x, 15, 4, q)
+  RECIPE_OB_DOWN16 (RECIPE_OB_BSW, x, 15, 8, q)
+
+  RECIPE_OB_DOWN16 (RECIPE_OB_BAW, x, 15, offset, 0)
+
+  RECIPE_OB_GET4 (w0, x,  0, 16)
+  RECIPE_OB_GET4 (w1, x,  4, 16)
+  RECIPE_OB_GET4 (w2, x,  8, 16)
+  RECIPE_OB_GET4 (w3, x, 12, 16)
+}
+
+DECLSPEC RECIPE_INLINE void recipe_ob_shift_8x4 (PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, PRIVATE_AS u32 *w4, PRIVATE_AS u32 *w5, PRIVATE_AS u32 *w6, PRIVATE_AS u32 *w7, const u32 offset)
+{
+  const u32 q = offset / 4;
+
+  u32 x[32];
+
+  RECIPE_OB_PUT4 (x,  0, w0)
+  RECIPE_OB_PUT4 (x,  4, w1)
+  RECIPE_OB_PUT4 (x,  8, w2)
+  RECIPE_OB_PUT4 (x, 12, w3)
+  RECIPE_OB_PUT4 (x, 16, w4)
+  RECIPE_OB_PUT4 (x, 20, w5)
+  RECIPE_OB_PUT4 (x, 24, w6)
+  RECIPE_OB_PUT4 (x, 28, w7)
+
+  RECIPE_OB_DOWN32 (RECIPE_OB_BSW, x, 31,  1, q)
+  RECIPE_OB_DOWN32 (RECIPE_OB_BSW, x, 31,  2, q)
+  RECIPE_OB_DOWN32 (RECIPE_OB_BSW, x, 31,  4, q)
+  RECIPE_OB_DOWN32 (RECIPE_OB_BSW, x, 31,  8, q)
+  RECIPE_OB_DOWN32 (RECIPE_OB_BSW, x, 31, 16, q)
+
+  RECIPE_OB_DOWN32 (RECIPE_OB_BAW, x, 31, offset, 0)
+
+  RECIPE_OB_GET4 (w0, x,  0, 32)
+  RECIPE_OB_GET4 (w1, x,  4, 32)
+  RECIPE_OB_GET4 (w2, x,  8, 32)
+  RECIPE_OB_GET4 (w3, x, 12, 32)
+  RECIPE_OB_GET4 (w4, x, 16, 32)
+  RECIPE_OB_GET4 (w5, x, 20, 32)
+  RECIPE_OB_GET4 (w6, x, 24, 32)
+  RECIPE_OB_GET4 (w7, x, 28, 32)
+}
+
+// The salt's own bytes in memory order, zero past salt_len. It is the same for every candidate of
+// the salt, so the kernel prepares it once per salt.
+
+DECLSPEC void recipe_ob_prep (PRIVATE_AS u32 *t, PRIVATE_AS const u32 *s, const u32 salt_len)
+{
+  for (u32 i = 0; i < RECIPE_OB_WORDS; i++)
+  {
+    const u32 pos  = i * 4;
+    const u32 have = (salt_len > pos) ? (salt_len - pos) : 0;
+
+    const u32 mask = (have >= 4) ? 0xffffffff : ((1u << (have * 8)) - 1);
+
+    t[i] = s[i] & mask;
+  }
+}
+
+// Whether a password of pw_len bytes fits one block with the salt, and, for a utf16le password,
+// whether the groups hold only ASCII. A byte above 0x7f starts a UTF-8 sequence, which
+// recipe_eval () decodes. Both are decided before the password moves, so that nothing after the
+// shift branches on the data.
+
+#if RECIPE_OB_WIDE == 1
+#define RECIPE_OB_PASS_LEN(L) ((L) * 2)
+#else
+#define RECIPE_OB_PASS_LEN(L) (L)
+#endif
+
+#if RECIPE_OB == 1
+#define RECIPE_OB_FITS(L,SL) (RECIPE_OB_PASS_LEN (L) <= RECIPE_OB_CAP)
+#else
+#define RECIPE_OB_FITS(L,SL) ((RECIPE_OB_PASS_LEN (L) + (SL)) <= RECIPE_OB_CAP)
+#endif
+
+#define RECIPE_OB_HIGH8(A,B) ((A)[0] | (A)[1] | (A)[2] | (A)[3] | (B)[0] | (B)[1] | (B)[2] | (B)[3])
+
+// The block for a password in the groups w0 to w3, and w4 to w7 for a 128 byte block, zero past
+// pw_len. t is the salt from recipe_ob_prep (). The result goes to r as recipe_eval () leaves it.
+// The callers fill the groups, never an array, see the note on loops above. A 64 byte block leaves
+// w4 to w7 alone.
+
+DECLSPEC RECIPE_INLINE void recipe_ob_block (MAYBE_UNUSED PRIVATE_AS const u32 *t, PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, MAYBE_UNUSED PRIVATE_AS u32 *w4, MAYBE_UNUSED PRIVATE_AS u32 *w5, MAYBE_UNUSED PRIVATE_AS u32 *w6, MAYBE_UNUSED PRIVATE_AS u32 *w7, const u32 pw_len, MAYBE_UNUSED const u32 salt_len, PRIVATE_AS u32 *r)
+{
+  #if RECIPE_OB_WIDE == 1
+  const u32 pass_len = pw_len * 2;
+  #else
+  const u32 pass_len = pw_len;
+  #endif
+
+  #if RECIPE_OB == 1
+  const u32 need = pass_len;
+  #else
+  const u32 need = pass_len + salt_len;
+  #endif
+
+  #if RECIPE_OB_WIDE == 1
+
+  // The password is widened in place from the last group down, as the optimized kernels do it.
+
+  #if RECIPE_OB_WORDS == 32
+
+  // The password alone takes its 0x80 byte ahead of the widening, which moves it to twice the
+  // offset.
+
+  #if RECIPE_OB == 1
+  append_0x80_4x4_S (w0, w1, w2, w3, pw_len);
+  #endif
+
+  make_utf16le_S (w3, w6, w7);
+  make_utf16le_S (w2, w4, w5);
+  make_utf16le_S (w1, w2, w3);
+  make_utf16le_S (w0, w0, w1);
+
+  #else
+
+  #if RECIPE_OB == 1
+  append_0x80_2x4_S (w0, w1, pw_len);
+  #endif
+
+  make_utf16le_S (w1, w2, w3);
+  make_utf16le_S (w0, w0, w1);
+
+  #endif
+
+  #endif
+
+  #if RECIPE_OB > 1
+
+  u32 s0[4];
+  u32 s1[4];
+  u32 s2[4];
+  u32 s3[4];
+
+  RECIPE_OB_GET4 (s0, t,  0, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s1, t,  4, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s2, t,  8, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s3, t, 12, RECIPE_OB_WORDS)
+
+  #if RECIPE_OB_WORDS == 32
+  u32 s4[4];
+  u32 s5[4];
+  u32 s6[4];
+  u32 s7[4];
+
+  RECIPE_OB_GET4 (s4, t, 16, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s5, t, 20, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s6, t, 24, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (s7, t, 28, RECIPE_OB_WORDS)
+  #endif
+
+  // The second part moves behind the first. With the password after the salt that is the salt's
+  // length, the same for every candidate, and with the salt after the password it is the
+  // password's. What passes the end of the block is nothing, by the check above. A shift by the
+  // password's length takes recipe_ob_shift () for a utf16le password. The library's switch is
+  // the faster one for the others.
+
+  #if RECIPE_OB == 2
+
+  #if RECIPE_OB_WORDS == 32
+  switch_buffer_by_offset_8x4_le_S (w0, w1, w2, w3, w4, w5, w6, w7, salt_len);
+  #else
+  switch_buffer_by_offset_le_S (w0, w1, w2, w3, salt_len);
+  #endif
+
+  #else
+
+  #if RECIPE_OB_WORDS == 32
+  #if RECIPE_OB_WIDE == 1
+  recipe_ob_shift_8x4 (s0, s1, s2, s3, s4, s5, s6, s7, pass_len);
+  #else
+  switch_buffer_by_offset_8x4_le_S (s0, s1, s2, s3, s4, s5, s6, s7, pass_len);
+  #endif
+  #else
+  #if RECIPE_OB_WIDE == 1
+  recipe_ob_shift (s0, s1, s2, s3, pass_len);
+  #else
+  switch_buffer_by_offset_le_S (s0, s1, s2, s3, pass_len);
+  #endif
+  #endif
+
+  #endif
+
+  RECIPE_OB_OR4 (w0, s0)
+  RECIPE_OB_OR4 (w1, s1)
+  RECIPE_OB_OR4 (w2, s2)
+  RECIPE_OB_OR4 (w3, s3)
+
+  #if RECIPE_OB_WORDS == 32
+  RECIPE_OB_OR4 (w4, s4)
+  RECIPE_OB_OR4 (w5, s5)
+  RECIPE_OB_OR4 (w6, s6)
+  RECIPE_OB_OR4 (w7, s7)
+  #endif
+
+  #endif
+
+  // Every layout but the wide password alone, which took its 0x80 byte above.
+
+  #if (RECIPE_OB > 1) || (RECIPE_OB_WIDE == 0)
+
+  #if RECIPE_OB_WORDS == 32
+  append_0x80_8x4_S (w0, w1, w2, w3, w4, w5, w6, w7, need);
+  #else
+  append_0x80_4x4_S (w0, w1, w2, w3, need);
+  #endif
+
+  #endif
+
+  #if RECIPE_OB_TBE == 1
+
+  RECIPE_OB_SWAP4 (w0)
+  RECIPE_OB_SWAP4 (w1)
+  RECIPE_OB_SWAP4 (w2)
+  RECIPE_OB_SWAP4 (w3)
+
+  #if RECIPE_OB_WORDS == 32
+  RECIPE_OB_SWAP4 (w4)
+  RECIPE_OB_SWAP4 (w5)
+  RECIPE_OB_SWAP4 (w6)
+  RECIPE_OB_SWAP4 (w7)
+  #endif
+
+  #endif
+
+  u32 b[RECIPE_OB_WORDS];
+
+  RECIPE_OB_PUT4 (b,  0, w0)
+  RECIPE_OB_PUT4 (b,  4, w1)
+  RECIPE_OB_PUT4 (b,  8, w2)
+  RECIPE_OB_PUT4 (b, 12, w3)
+
+  #if RECIPE_OB_WORDS == 32
+  RECIPE_OB_PUT4 (b, 16, w4)
+  RECIPE_OB_PUT4 (b, 20, w5)
+  RECIPE_OB_PUT4 (b, 24, w6)
+  RECIPE_OB_PUT4 (b, 28, w7)
+  #endif
+
+  u32 raw[16];
+
+  RECIPE_OB_HASH (b, need)
+
+  RECIPE_ROOT (_S)
+}
+
+// t is the salt from recipe_ob_prep (), w the candidate, zero past pw_len, and w_cnt its words. A
+// utf16le password takes at most half the block, which is 16 words of the array at most, and the
+// array always has that many.
+
+DECLSPEC RECIPE_INLINE bool recipe_ob_eval (MAYBE_UNUSED PRIVATE_AS const u32 *t, PRIVATE_AS const u32 *w, MAYBE_UNUSED const u32 w_cnt, const u32 pw_len, MAYBE_UNUSED const u32 salt_len, PRIVATE_AS u32 *r)
+{
+  if (RECIPE_OB_FITS (pw_len, salt_len) == false) return false;
+
+  u32 w0[4];
+  u32 w1[4];
+  u32 w2[4];
+  u32 w3[4];
+  u32 w4[4];
+  u32 w5[4];
+  u32 w6[4];
+  u32 w7[4];
+
+  #if RECIPE_OB_WIDE == 1
+
+  RECIPE_OB_GET4 (w0, w, 0, 16)
+  RECIPE_OB_GET4 (w1, w, 4, 16)
+
+  u32 high = RECIPE_OB_HIGH8 (w0, w1);
+
+  #if RECIPE_OB_WORDS == 32
+  RECIPE_OB_GET4 (w2, w,  8, 16)
+  RECIPE_OB_GET4 (w3, w, 12, 16)
+
+  high |= RECIPE_OB_HIGH8 (w2, w3);
+  #endif
+
+  if ((high & 0x80808080) != 0) return false;
+
+  #else
+
+  RECIPE_OB_GET4 (w0, w,  0, w_cnt)
+  RECIPE_OB_GET4 (w1, w,  4, w_cnt)
+  RECIPE_OB_GET4 (w2, w,  8, w_cnt)
+  RECIPE_OB_GET4 (w3, w, 12, w_cnt)
+
+  #if RECIPE_OB_WORDS == 32
+  RECIPE_OB_GET4 (w4, w, 16, w_cnt)
+  RECIPE_OB_GET4 (w5, w, 20, w_cnt)
+  RECIPE_OB_GET4 (w6, w, 24, w_cnt)
+  RECIPE_OB_GET4 (w7, w, 28, w_cnt)
+  #endif
+
+  #endif
+
+  recipe_ob_block (t, w0, w1, w2, w3, w4, w5, w6, w7, pw_len, salt_len, r);
+
+  return true;
+}
+
+// The combinator kernel's candidate is w, zero past pw_len, followed by the right word in global
+// memory, zero past tail_len. A pair that fits one block is joined in the groups.
+
+DECLSPEC RECIPE_INLINE bool recipe_ob_eval_tail (MAYBE_UNUSED PRIVATE_AS const u32 *t, PRIVATE_AS const u32 *w, const u32 pw_len, GLOBAL_AS const u32 *tail, const u32 tail_len, MAYBE_UNUSED const u32 salt_len, PRIVATE_AS u32 *r)
+{
+  const u32 len = pw_len + tail_len;
+
+  if (RECIPE_OB_FITS (len, salt_len) == false) return false;
+
+  u32 c0[4];
+  u32 c1[4];
+  u32 c2[4];
+  u32 c3[4];
+  u32 c4[4];
+  u32 c5[4];
+  u32 c6[4];
+  u32 c7[4];
+
+  RECIPE_OB_GET4 (c0, tail,  0, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c1, tail,  4, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c2, tail,  8, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c3, tail, 12, RECIPE_OB_WORDS)
+
+  u32 b0[4];
+  u32 b1[4];
+  u32 b2[4];
+  u32 b3[4];
+
+  RECIPE_OB_GET4 (b0, w,  0, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b1, w,  4, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b2, w,  8, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b3, w, 12, RECIPE_OB_WORDS)
+
+  // Both words are checked for bytes above 0x7f before the right word moves behind w by w's
+  // length, with the same choice of shift as recipe_ob_block () makes for the salt.
+
+  #if RECIPE_OB_WIDE == 1
+
+  u32 high = RECIPE_OB_HIGH8 (b0, b1) | RECIPE_OB_HIGH8 (c0, c1);
+
+  #if RECIPE_OB_WORDS == 32
+  high |= RECIPE_OB_HIGH8 (b2, b3) | RECIPE_OB_HIGH8 (c2, c3);
+  #endif
+
+  if ((high & 0x80808080) != 0) return false;
+
+  #endif
+
+  #if RECIPE_OB_WORDS == 32
+
+  RECIPE_OB_GET4 (c4, tail, 16, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c5, tail, 20, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c6, tail, 24, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (c7, tail, 28, RECIPE_OB_WORDS)
+
+  u32 b4[4];
+  u32 b5[4];
+  u32 b6[4];
+  u32 b7[4];
+
+  RECIPE_OB_GET4 (b4, w, 16, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b5, w, 20, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b6, w, 24, RECIPE_OB_WORDS)
+  RECIPE_OB_GET4 (b7, w, 28, RECIPE_OB_WORDS)
+
+  #if RECIPE_OB_WIDE == 1
+  recipe_ob_shift_8x4 (c0, c1, c2, c3, c4, c5, c6, c7, pw_len);
+  #else
+  switch_buffer_by_offset_8x4_le_S (c0, c1, c2, c3, c4, c5, c6, c7, pw_len);
+  #endif
+
+  RECIPE_OB_OR4 (c4, b4)
+  RECIPE_OB_OR4 (c5, b5)
+  RECIPE_OB_OR4 (c6, b6)
+  RECIPE_OB_OR4 (c7, b7)
+
+  #else
+
+  #if RECIPE_OB_WIDE == 1
+  recipe_ob_shift (c0, c1, c2, c3, pw_len);
+  #else
+  switch_buffer_by_offset_le_S (c0, c1, c2, c3, pw_len);
+  #endif
+
+  #endif
+
+  RECIPE_OB_OR4 (c0, b0)
+  RECIPE_OB_OR4 (c1, b1)
+  RECIPE_OB_OR4 (c2, b2)
+  RECIPE_OB_OR4 (c3, b3)
+
+  recipe_ob_block (t, c0, c1, c2, c3, c4, c5, c6, c7, len, salt_len, r);
+
+  return true;
+}
 
 #endif
 
@@ -6585,6 +7410,7 @@ DECLSPEC void recipe_eval_lanes (PRIVATE_AS const recipe_state_t *st, PRIVATE_AS
   RECIPE_FUGUE_COPY (sts, st)
   RECIPE_GROESTL_COPY (sts, st)
   RECIPE_WRL01_COPY (sts, st)
+  RECIPE_GATE_COPY (sts, st)
 
   #ifdef RECIPE_SALT_DEC
   for (u32 i = 0; i < 64; i++) sts.sd[i] = 0;

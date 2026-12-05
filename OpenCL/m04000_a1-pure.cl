@@ -102,6 +102,12 @@
 #ifdef RECIPE_MYSQL323
 #include M2S(INCLUDE_PATH/inc_hash_mysql323.cl)
 #endif
+#ifdef RECIPE_XXHASH
+#include M2S(INCLUDE_PATH/inc_hash_xxhash.cl)
+#endif
+#ifdef RECIPE_LOOKUP8
+#include M2S(INCLUDE_PATH/inc_hash_lookup8.cl)
+#endif
 #ifdef RECIPE_DES
 #include M2S(INCLUDE_PATH/inc_cipher_des.cl)
 #endif
@@ -152,6 +158,14 @@
 #include M2S(INCLUDE_PATH/inc_recipe.cl)
 #endif
 
+// A recipe with the salt ahead of the password keeps recipe_eval_base (), which takes in the salt
+// and the base word once per work item and appends only the right word. The one block path builds
+// the whole block for every candidate and is slower there.
+
+#if defined RECIPE_OB && (RECIPE_OB != 2)
+#define RECIPE_OB_A1
+#endif
+
 // A session runs one of these 2 kernels: m04000_sxx for a single hash, or m04000_mxx otherwise.
 // hashcat selects it with RECIPE_SXX_ONLY or RECIPE_MXX_ONLY, so the unused kernel is not built.
 
@@ -200,8 +214,20 @@ KERNEL_FQ KERNEL_FA void m04000_mxx (KERN_ATTR_BASIC ())
 
   RECIPE_SALTD_BIND (&st, salt_bufs[SALT_POS_HOST])
   RECIPE_FIELDS_BIND (&st, salt_bufs[SALT_POS_HOST])
+  RECIPE_GATE_BIND (&st, salt_bufs[SALT_POS_HOST])
 
   recipe_prep (&st, s, salt_len);
+
+  // A candidate that fits one block of the recipe's hash is hashed as that block, see RECIPE_OB in
+  // inc_recipe.cl.
+
+  #if defined RECIPE_OB_A1 && (RECIPE_OB > 1)
+  u32 ob_salt[RECIPE_OB_WORDS];
+
+  recipe_ob_prep (ob_salt, s, salt_len);
+  #elif defined RECIPE_OB_A1
+  PRIVATE_AS const u32 *ob_salt = s;
+  #endif
 
   // Hash the base word once per work item, see recipe_base ().
 
@@ -223,7 +249,13 @@ KERNEL_FQ KERNEL_FA void m04000_mxx (KERN_ATTR_BASIC ())
 
     if ((split == true) && (COMBS_IS_MIDDLE == 0))
     {
-      RECIPE_EVAL_BASE (&st, &bst, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
+      #ifdef RECIPE_OB_A1
+      const bool ob = recipe_ob_eval_tail (ob_salt, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, salt_len, r);
+      #else
+      const bool ob = false;
+      #endif
+
+      if (ob == false) RECIPE_EVAL_BASE (&st, &bst, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
     }
     else
     {
@@ -258,7 +290,17 @@ KERNEL_FQ KERNEL_FA void m04000_mxx (KERN_ATTR_BASIC ())
 
       if (split == false) c_len = recipe_append_global (c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len);
 
-      RECIPE_EVAL_TAIL (&st, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
+      // Under RECIPE_TAIL the right word is still separate from c.
+
+      #if defined RECIPE_OB_A1 && defined RECIPE_TAIL
+      const bool ob = recipe_ob_eval_tail (ob_salt, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, salt_len, r);
+      #elif defined RECIPE_OB_A1
+      const bool ob = recipe_ob_eval (ob_salt, c, 64, c_len, salt_len, r);
+      #else
+      const bool ob = false;
+      #endif
+
+      if (ob == false) RECIPE_EVAL_TAIL (&st, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
     }
 
     const u32 r0 = r[DGST_R0];
@@ -329,8 +371,20 @@ KERNEL_FQ KERNEL_FA void m04000_sxx (KERN_ATTR_BASIC ())
 
   RECIPE_SALTD_BIND (&st, salt_bufs[SALT_POS_HOST])
   RECIPE_FIELDS_BIND (&st, salt_bufs[SALT_POS_HOST])
+  RECIPE_GATE_BIND (&st, salt_bufs[SALT_POS_HOST])
 
   recipe_prep (&st, s, salt_len);
+
+  // A candidate that fits one block of the recipe's hash is hashed as that block, see RECIPE_OB in
+  // inc_recipe.cl.
+
+  #if defined RECIPE_OB_A1 && (RECIPE_OB > 1)
+  u32 ob_salt[RECIPE_OB_WORDS];
+
+  recipe_ob_prep (ob_salt, s, salt_len);
+  #elif defined RECIPE_OB_A1
+  PRIVATE_AS const u32 *ob_salt = s;
+  #endif
 
   // Hash the base word once per work item, see recipe_base ().
 
@@ -352,7 +406,13 @@ KERNEL_FQ KERNEL_FA void m04000_sxx (KERN_ATTR_BASIC ())
 
     if ((split == true) && (COMBS_IS_MIDDLE == 0))
     {
-      RECIPE_EVAL_BASE (&st, &bst, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
+      #ifdef RECIPE_OB_A1
+      const bool ob = recipe_ob_eval_tail (ob_salt, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, salt_len, r);
+      #else
+      const bool ob = false;
+      #endif
+
+      if (ob == false) RECIPE_EVAL_BASE (&st, &bst, w, pw_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
     }
     else
     {
@@ -387,7 +447,17 @@ KERNEL_FQ KERNEL_FA void m04000_sxx (KERN_ATTR_BASIC ())
 
       if (split == false) c_len = recipe_append_global (c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len);
 
-      RECIPE_EVAL_TAIL (&st, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
+      // Under RECIPE_TAIL the right word is still separate from c.
+
+      #if defined RECIPE_OB_A1 && defined RECIPE_TAIL
+      const bool ob = recipe_ob_eval_tail (ob_salt, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, salt_len, r);
+      #elif defined RECIPE_OB_A1
+      const bool ob = recipe_ob_eval (ob_salt, c, 64, c_len, salt_len, r);
+      #else
+      const bool ob = false;
+      #endif
+
+      if (ob == false) RECIPE_EVAL_TAIL (&st, c, c_len, COMBS_POST (il_pos).i, COMBS_POST (il_pos).pw_len, s, salt_len, r);
     }
 
     const u32 r0 = r[DGST_R0];

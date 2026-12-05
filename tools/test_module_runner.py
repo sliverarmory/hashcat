@@ -16,10 +16,13 @@
 
 import glob
 import importlib
+import json
 import os
 import random
 import re
 import sys
+
+import test_iterations
 
 # Checked before any test module is imported, since an older python fails inside one with an error
 # that does not name the interpreter.
@@ -268,23 +271,31 @@ def usage_exit():
 
   sys.stderr.write(
     "\nUsage:\n"
-    " {0} edge        <mode> [attack-type] [optimized]\n"
+    " {0} edge        <mode> [attack-type] [optimized] [--association-groups]\n"
     " {0} single      <mode> [length]\n"
     " {0} spare       <mode> [length]\n"
     " {0} password    <mode> [length]\n"
     " {0} passthrough <mode> [iter]\n"
     " {0} potthrough  <mode> [iter]\n"
     " {0} verify      <mode> <hashfile> <cracksfile> <outfile>\n"
+    " {0} selftest_hash <mode>\n"
     "\n".format(name))
 
   sys.exit(1)
 
 
-def load_module(mode):
+def load_module(mode, missing_dependency_rc=1):
+  # Load an oracle with a distinct missing-dependency exit code for self-test fallback.
   name = "m%05d" % mode
 
   try:
     return importlib.import_module(name)
+  except ModuleNotFoundError as exc:
+    sys.stderr.write("Could not load test module: %s.py\n%s\n" % (name, exc))
+
+    # Only absent optional packages permit fallback. Broken internal imports must fail.
+    optional_packages = {"Crypto", "cryptography", "argon2", "gostcrypto"}
+    sys.exit(missing_dependency_rc if exc.name in optional_packages else 1)
   except Exception as exc:
     sys.exit("Could not load test module: %s.py\n%s" % (name, exc))
 
@@ -295,21 +306,54 @@ def constraints(mod):
   # copies the constraints across and rewrites IS_OPTIMIZED to match, so a -O run on a mode with
   # no optimized kernel silently reports on the pure one.
   #
-  # Applicability is decided by the word pairs, slots 0 and 2. Slots 1 and 3 are the salt, where
-  # [-1, -1] keeps its own meaning of "this mode has no salt".
+  # A missing family means no kernel. Missing salt bounds mean no supplied salt is needed.
 
-  pairs = mod.module_constraints()
+  bounds = mod.module_test_properties()["constraints"]
+  family = bounds["optimized" if IS_OPTIMIZED else "pure"]
 
-  word = list(pairs[2] if IS_OPTIMIZED else pairs[0])
-  salt = list(pairs[3] if IS_OPTIMIZED else pairs[1])
-  comb = list(pairs[4])
-
-  if word[0] == -1 and word[1] == -1:
+  if family is None:
     sys.stderr.write("no %s kernel for this mode\n" % ("optimized" if IS_OPTIMIZED else "pure"))
 
     sys.exit(2)
 
+  word = list(family["password_length"])
+  salt = list(family["salt_length"] or [-1, -1])
+  comb = list(bounds["combined_length"] or [-1, -1])
+
   return word, salt, comb
+
+
+def comb_weights(comb):
+  # The combined bound is [min, max] over the password and salt lengths added up, or [min, max,
+  # word weight, salt weight] for a kernel that spends more than one byte of its block on each
+  # character of one of them, as a UTF-16 optimized kernel does for the password.
+
+  if len(comb) > 2:
+    return comb[2], comb[3]
+
+  return 1, 1
+
+
+def comb_length(comb, word_len, salt_len):
+  word_weight, salt_weight = comb_weights(comb)
+
+  return (word_weight * word_len) + (salt_weight * salt_len)
+
+
+def comb_fit_word(comb, comb_max, salt_len):
+  # the longest password that fits beside salt_len
+
+  word_weight, salt_weight = comb_weights(comb)
+
+  return (comb_max - (salt_weight * salt_len)) // word_weight
+
+
+def comb_fit_salt(comb, comb_max, word_len):
+  # the longest salt that fits beside word_len
+
+  word_weight, salt_weight = comb_weights(comb)
+
+  return (comb_max - (word_weight * word_len)) // salt_weight
 
 
 def length_pool(len_min, len_max, descending):
@@ -345,7 +389,7 @@ def word_lengths(word, salt, comb):
 
   if IS_OPTIMIZED:
     if comb[0] != -1 and salt[0] == salt[1] and salt[0] != -1:
-      len_max -= salt[0]
+      len_max = min(len_max, comb_fit_word(comb, comb[1], salt[0]))
 
     if len_min != len_max:
       len_max = min(len_max, 31)
@@ -381,23 +425,19 @@ def edge_constraints(mod, optimized):
   # module, and it counts an empty vector list as an error, so refusing here would report a mode
   # as broken for having nothing to say about a kernel it does not have.
 
-  pairs = [list(pair) for pair in mod.module_constraints()]
+  bounds = mod.module_test_properties()["constraints"]
+  family = bounds["optimized" if optimized else "pure"]
+  if family is None:
+    family = bounds["pure" if optimized else "optimized"]
 
-  if pairs[0] == [-1, -1]:
-    pairs[0] = list(pairs[2])
-    pairs[1] = list(pairs[3])
-  elif pairs[2] == [-1, -1]:
-    pairs[2] = list(pairs[0])
-    pairs[3] = list(pairs[1])
-
-  word = pairs[2] if optimized else pairs[0]
-  salt = pairs[3] if optimized else pairs[1]
-  comb = pairs[4] if optimized else [-1, -1]
+  word = list(family["password_length"]) if family is not None else [-1, -1]
+  salt = list(family["salt_length"] or [-1, -1]) if family is not None else [-1, -1]
+  comb = list(bounds["combined_length"] or [-1, -1]) if optimized else [-1, -1]
 
   return word, salt, comb
 
 
-def edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii_ok):
+def edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii_ok, parameters=None, group=None):
   while True:
     word = random_non_ascii_string(word_len, non_ascii_ok)
     salt = random_numeric_string(salt_len)
@@ -405,7 +445,7 @@ def edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii
     if hasattr(mod, "module_get_random_password"):
       word = mod.module_get_random_password(word)
 
-    digest = mod.module_generate_hash(word, salt)
+    digest = test_iterations.generate_iteration_hash(mod, word, salt, **(parameters or {}))
 
     # m30901 answers with a hash of one length and nothing else is usable, so a short one is drawn
     # again rather than passed on
@@ -423,12 +463,16 @@ def edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii
   # unbalance the quoting around it. Hex contains neither, so a field stays separable whatever the
   # module puts in it, and the consumer decodes rather than parses.
 
-  sys.stdout.write("%d,%d,%d,%d,%d,%s,%s,%s\n" % (
-    mode, attack_type, 1 if optimized else 0, word_len, salt_len,
-    word.hex(), salt.encode("ascii").hex(), digest.encode("utf-8").hex()))
+  line = (f"{mode},{attack_type},{1 if optimized else 0},{word_len},{salt_len},"
+          f"{word.hex()},{salt.encode('ascii').hex()},{digest.encode('utf-8').hex()}")
+
+  if group is not None:
+    line += f",{group}"
+
+  sys.stdout.write(line + "\n")
 
 
-def edge(mod, mode, attack_type, optimized):
+def edge(mod, mode, attack_type, optimized, association_groups=False):
   if attack_type not in (0, 1, 3, 4, 6, 7, 8, 9, 12):
     return -1
 
@@ -457,8 +501,22 @@ def edge(mod, mode, attack_type, optimized):
   if attack_type == 4 and word_min == 0:
     word_min = 1
 
+  groups = None
+
+  if association_groups and attack_type == 9:
+    declared = mod.module_test_properties()["constraints"].get("association_parameters")
+
+    if declared:
+      # A tuple is an inclusive range. Pick once so every vector in the group uses the same value.
+      groups = [{key: random_number(*value) if isinstance(value, tuple) else value
+                 for key, value in parameters.items()} for parameters in declared]
+
   def emit(word_len, salt_len):
-    edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii_ok)
+    if groups is None:
+      edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii_ok)
+    else:
+      for group, parameters in enumerate(groups):
+        edge_format(mod, mode, word_len, salt_len, attack_type, optimized, non_ascii_ok, parameters, group)
 
   # word_min, salt_min / word_min, salt_max / word_max, salt_min / word_max, salt_max
 
@@ -473,11 +531,11 @@ def edge(mod, mode, attack_type, optimized):
         if optimized:
           salt_len = min(salt_len, 51)
 
-          if comb_max != -1 and (word_min + salt_len) > comb_max:
-            off = word_min + salt_len - comb_max
+          if comb_max != -1 and comb_length(comb, word_min, salt_len) > comb_max:
+            fit = comb_fit_salt(comb, comb_max, word_min)
 
-            if salt_len > off:
-              salt_len -= off
+            if fit > 0:
+              salt_len = fit
 
         emit(word_min, salt_len)
     elif salt_min != -1:
@@ -497,11 +555,11 @@ def edge(mod, mode, attack_type, optimized):
     word_len = word_max
     salt_len = salt_max
 
-    if optimized and comb_max != -1 and (word_len + salt_len) > comb_max:
-      off = word_len + salt_len - comb_max
+    if optimized and comb_max != -1 and comb_length(comb, word_len, salt_len) > comb_max:
+      fit = comb_fit_word(comb, comb_max, salt_len)
 
-      if word_len > off:
-        word_len = max(word_len - off, word_min)
+      if fit > 0:
+        word_len = max(fit, word_min)
 
     emit(word_len, salt_len)
 
@@ -516,16 +574,16 @@ def edge(mod, mode, attack_type, optimized):
     if optimized:
       comb_max_cur = comb_max if comb_max != -1 else 55
 
-      if (word_len + salt_len) > comb_max_cur:
-        off = word_len + salt_len - comb_max_cur
+      if comb_length(comb, word_len, salt_len) > comb_max_cur:
+        fit = comb_fit_word(comb, comb_max_cur, salt_len)
 
-        if word_len <= off:
+        if fit <= 0:
           sys.stdout.write("ERROR with MODE %d, WORD %d, SALT %d, MAX %d"
                            % (mode, word_len, salt_len, comb_max_cur))
 
           sys.exit(1)
 
-        word_len -= off
+        word_len = fit
 
     emit(word_len, salt_len)
 
@@ -540,21 +598,19 @@ def edge(mod, mode, attack_type, optimized):
 
       salt_len = min(salt_len, 51)
 
-      if (word_len + salt_len) > comb_max_cur:
-        off = word_len + salt_len - comb_max_cur
-
+      if comb_length(comb, word_len, salt_len) > comb_max_cur:
         if last_word_len == word_len:
-          word_len -= off
+          word_len = comb_fit_word(comb, comb_max_cur, salt_len)
 
           if word_len < word_min:
-            salt_len -= word_min - word_len
-            word_len  = word_min
+            salt_len = comb_fit_salt(comb, comb_max_cur, word_min)
+            word_len = word_min
         else:
-          salt_len -= off
+          salt_len = comb_fit_salt(comb, comb_max_cur, word_len)
 
           if salt_len < salt_min:
-            word_len -= salt_min - salt_len
-            salt_len  = salt_min
+            word_len = comb_fit_word(comb, comb_max_cur, salt_min)
+            salt_len = salt_min
 
     emit(word_len, salt_len)
 
@@ -620,7 +676,7 @@ def single(mod, mode, length, spare=False):
         salt_len = max(db_salt)
 
     if IS_OPTIMIZED and comb[0] != -1:
-      if not comb[0] <= word_len + salt_len <= comb[1]:
+      if not comb[0] <= comb_length(comb, word_len, salt_len) <= comb[1]:
         continue
 
     candidate = (make_word(mod, word_len), random_numeric_string(salt_len))
@@ -660,7 +716,7 @@ def single(mod, mode, length, spare=False):
           continue
 
         if IS_OPTIMIZED and comb[0] != -1:
-          if not comb[0] <= lens[i] + len(candidate[1]) <= comb[1]:
+          if not comb[0] <= comb_length(comb, lens[i], len(candidate[1])) <= comb[1]:
             continue
 
         found = (lead, i, candidate)
@@ -698,7 +754,7 @@ def single(mod, mode, length, spare=False):
 
         test_helpers.set_rand_state(replay[group])
 
-    digest = mod.module_generate_hash(word_bytes, salt_str, None)
+    digest = test_iterations.generate_iteration_hash(mod, word_bytes, salt_str)
 
     if resume is not None:
       test_helpers.set_rand_state(resume)
@@ -740,10 +796,10 @@ def passthrough(mod, iterations, with_plain):
       salt_len = salt[0] if salt[0] == salt[1] else random_number(salt[0], salt[1])
 
     if IS_OPTIMIZED and comb[0] != -1:
-      if not comb[0] <= len(word_bytes) + salt_len <= comb[1]:
+      if not comb[0] <= comb_length(comb, len(word_bytes), salt_len) <= comb[1]:
         continue
 
-    digest = mod.module_generate_hash(word_bytes, random_numeric_string(salt_len), iterations)
+    digest = test_iterations.generate_iteration_hash(mod, word_bytes, random_numeric_string(salt_len), iterations)
 
     if digest is None:
       continue
@@ -797,13 +853,23 @@ def main():
 
   kind, mode = argv[0], argv[1]
 
-  if kind not in ("edge", "single", "spare", "password", "passthrough", "potthrough", "verify"):
+  if kind not in ("edge", "single", "spare", "password", "passthrough", "potthrough", "verify", "selftest_hash"):
     usage_exit()
 
   if not mode.isdigit():
     sys.exit("Mode must be a number\n")
 
   mode = int(mode)
+
+  try:
+    selected_env = test_iterations.iteration_environment(mode)
+  except ValueError as exc:
+    sys.exit(str(exc))
+
+  for name in (test_iterations.ITERATION_RUNTIME_ENV,):
+    os.environ.pop(name, None)
+    if name in selected_env:
+      os.environ[name] = selected_env[name]
 
   # tools/test.sh exports IS_OPTIMIZED, but tools/test_edge.sh hands the same flag to the edge
   # subcommand as an argument instead. A module reads the variable when it is imported, so the
@@ -816,9 +882,9 @@ def main():
 
     IS_OPTIMIZED = argv[3] != "0"
 
-  mod = load_module(mode)
+  mod = load_module(mode, missing_dependency_rc=3 if kind == "selftest_hash" else 1)
 
-  for hook in ("module_constraints", "module_generate_hash", "module_verify_hash"):
+  for hook in ("module_test_properties", "module_generate_hash", "module_verify_hash"):
     if not hasattr(mod, hook):
       sys.exit("Module function '%s' not found\n" % hook)
 
@@ -827,9 +893,9 @@ def main():
   # The module is loaded again because a module can read IS_OPTIMIZED when it is imported.
 
   if (kind != "edge") and ("IS_OPTIMIZED" in os.environ) == False:
-    pairs = mod.module_constraints()
+    bounds = mod.module_test_properties()["constraints"]
 
-    if (pairs[2][0] == -1) and (pairs[2][1] == -1) and (pairs[0][0] != -1):
+    if bounds["optimized"] is None and bounds["pure"] is not None:
       os.environ["IS_OPTIMIZED"] = "0"
 
       IS_OPTIMIZED = False
@@ -839,6 +905,31 @@ def main():
   global NON_ASCII_OK
 
   NON_ASCII_OK = non_ascii_supported(mode, mod)
+
+  if kind == "selftest_hash":
+    word_range, salt_range, comb = constraints(mod)
+    length = max(word_range[0], min(7, word_range[1]))
+    salt_length = max(0, max(salt_range[0], min(8, salt_range[1])))
+    # for ST_HASH we generate a password that's always the same
+    word = b"A" * length
+    salt = "1" * salt_length
+
+    if hasattr(mod, "module_get_random_password"):
+      word = mod.module_get_random_password(word)
+
+    digest = test_iterations.generate_iteration_hash(mod, word, salt)
+
+    if digest is None:
+      sys.exit("could not generate a reduced-iteration vector")
+
+    checked = mod.module_verify_hash(digest.encode("utf-8") + b":" + word)
+
+    if checked != (digest, word):
+      sys.exit("reduced-iteration vector did not round trip")
+
+    print(json.dumps({"hash": digest, "password_hex": word.hex()}))
+
+    return
 
   if kind == "verify":
     if len(argv) != 5:
@@ -855,7 +946,7 @@ def main():
     if not attack_type.isdigit() or optimized not in ("0", "1"):
       usage_exit()
 
-    sys.exit(0 if edge(mod, mode, int(attack_type), optimized == "1") == 0 else 1)
+    sys.exit(0 if edge(mod, mode, int(attack_type), optimized == "1", "--association-groups" in argv[4:]) == 0 else 1)
 
   extra = argv[2] if len(argv) > 2 else None
 

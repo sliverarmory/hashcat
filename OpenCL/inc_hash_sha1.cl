@@ -354,6 +354,93 @@ DECLSPEC void sha1_init (PRIVATE_AS sha1_ctx_t *ctx)
   ctx->len = 0;
 }
 
+#if defined IS_CUDA || defined IS_HIP
+
+DECLSPEC void sha1_update_64 (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, const int len)
+{
+  if (len == 0) return;
+
+  const int pos = ctx->len & 63;
+
+  ctx->len += len;
+
+  u32 c0[4] = { 0 };
+  u32 c1[4] = { 0 };
+  u32 c2[4] = { 0 };
+  u32 c3[4] = { 0 };
+
+  if (pos == 0)
+  {
+    ctx->w0[0] = w0[0];
+    ctx->w0[1] = w0[1];
+    ctx->w0[2] = w0[2];
+    ctx->w0[3] = w0[3];
+    ctx->w1[0] = w1[0];
+    ctx->w1[1] = w1[1];
+    ctx->w1[2] = w1[2];
+    ctx->w1[3] = w1[3];
+    ctx->w2[0] = w2[0];
+    ctx->w2[1] = w2[1];
+    ctx->w2[2] = w2[2];
+    ctx->w2[3] = w2[3];
+    ctx->w3[0] = w3[0];
+    ctx->w3[1] = w3[1];
+    ctx->w3[2] = w3[2];
+    ctx->w3[3] = w3[3];
+  }
+  else
+  {
+    if ((pos + len) < 64)
+    {
+      switch_buffer_by_offset_be_S (w0, w1, w2, w3, pos);
+    }
+    else
+    {
+      switch_buffer_by_offset_carry_be_S (w0, w1, w2, w3, c0, c1, c2, c3, pos);
+    }
+
+    ctx->w0[0] |= w0[0];
+    ctx->w0[1] |= w0[1];
+    ctx->w0[2] |= w0[2];
+    ctx->w0[3] |= w0[3];
+    ctx->w1[0] |= w1[0];
+    ctx->w1[1] |= w1[1];
+    ctx->w1[2] |= w1[2];
+    ctx->w1[3] |= w1[3];
+    ctx->w2[0] |= w2[0];
+    ctx->w2[1] |= w2[1];
+    ctx->w2[2] |= w2[2];
+    ctx->w2[3] |= w2[3];
+    ctx->w3[0] |= w3[0];
+    ctx->w3[1] |= w3[1];
+    ctx->w3[2] |= w3[2];
+    ctx->w3[3] |= w3[3];
+  }
+
+  if ((pos + len) < 64) return;
+
+  sha1_transform (ctx->w0, ctx->w1, ctx->w2, ctx->w3, ctx->h);
+
+  ctx->w0[0] = c0[0];
+  ctx->w0[1] = c0[1];
+  ctx->w0[2] = c0[2];
+  ctx->w0[3] = c0[3];
+  ctx->w1[0] = c1[0];
+  ctx->w1[1] = c1[1];
+  ctx->w1[2] = c1[2];
+  ctx->w1[3] = c1[3];
+  ctx->w2[0] = c2[0];
+  ctx->w2[1] = c2[1];
+  ctx->w2[2] = c2[2];
+  ctx->w2[3] = c2[3];
+  ctx->w3[0] = c3[0];
+  ctx->w3[1] = c3[1];
+  ctx->w3[2] = c3[2];
+  ctx->w3[3] = c3[3];
+}
+
+#else
+
 DECLSPEC void sha1_update_64 (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, const int len)
 {
   if (len == 0) return;
@@ -474,6 +561,8 @@ DECLSPEC void sha1_update_64 (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS u32 *w0, PR
   }
 }
 
+#endif
+
 DECLSPEC void sha1_update (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS const u32 *w, const int len)
 {
   u32 w0[4];
@@ -543,6 +632,64 @@ DECLSPEC void sha1_update (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS const u32 *w, 
   w3[1] = t[13];
   w3[2] = t[14];
   w3[3] = t[15];
+
+  sha1_update_64 (ctx, w0, w1, w2, w3, len - pos1);
+}
+
+// sha1_update () for a caller whose buffer is zero padded to the end of the 64 byte block that len ends
+// in. Every read is then a plain load. A kernel that passes the same buffer on every round of a loop,
+// such as a salt, or the password of a slow hash, gets those loads out of the loop. The bounded reads
+// of sha1_update () stay inside it, because each one is conditional, and the kernel pays for all of
+// them on every round.
+
+DECLSPEC void sha1_update_padded (PRIVATE_AS sha1_ctx_t *ctx, PRIVATE_AS const u32 *w, const int len)
+{
+  u32 w0[4];
+  u32 w1[4];
+  u32 w2[4];
+  u32 w3[4];
+
+  int pos1;
+  int pos4;
+
+  for (pos1 = 0, pos4 = 0; pos1 < len - 64; pos1 += 64, pos4 += 16)
+  {
+    w0[0] = w[pos4 +  0];
+    w0[1] = w[pos4 +  1];
+    w0[2] = w[pos4 +  2];
+    w0[3] = w[pos4 +  3];
+    w1[0] = w[pos4 +  4];
+    w1[1] = w[pos4 +  5];
+    w1[2] = w[pos4 +  6];
+    w1[3] = w[pos4 +  7];
+    w2[0] = w[pos4 +  8];
+    w2[1] = w[pos4 +  9];
+    w2[2] = w[pos4 + 10];
+    w2[3] = w[pos4 + 11];
+    w3[0] = w[pos4 + 12];
+    w3[1] = w[pos4 + 13];
+    w3[2] = w[pos4 + 14];
+    w3[3] = w[pos4 + 15];
+
+    sha1_update_64 (ctx, w0, w1, w2, w3, 64);
+  }
+
+  w0[0] = w[pos4 +  0];
+  w0[1] = w[pos4 +  1];
+  w0[2] = w[pos4 +  2];
+  w0[3] = w[pos4 +  3];
+  w1[0] = w[pos4 +  4];
+  w1[1] = w[pos4 +  5];
+  w1[2] = w[pos4 +  6];
+  w1[3] = w[pos4 +  7];
+  w2[0] = w[pos4 +  8];
+  w2[1] = w[pos4 +  9];
+  w2[2] = w[pos4 + 10];
+  w2[3] = w[pos4 + 11];
+  w3[0] = w[pos4 + 12];
+  w3[1] = w[pos4 + 13];
+  w3[2] = w[pos4 + 14];
+  w3[3] = w[pos4 + 15];
 
   sha1_update_64 (ctx, w0, w1, w2, w3, len - pos1);
 }

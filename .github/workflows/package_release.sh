@@ -48,7 +48,7 @@ trap 'rm -rf "$stage_root"' EXIT
 
 mkdir -p "$stage"
 
-for directory in bridges charsets docs extra feeds tables masks modules OpenCL pcfg rules tunings; do
+for directory in bridges charsets docs extra feeds tables masks modules OpenCL pcfg rules tokensets tunings; do
   if [ ! -d "$directory" ]; then
     echo "! required release directory is missing: $directory"
     exit 1
@@ -149,10 +149,11 @@ case "$platform_arch" in
     ;;
   windows_amd64)
     test -f hashcat.exe
-    test -f hashcat.dll
+    cores=(hashcat-*.dll)
+    test "${#cores[@]}" -eq 1
     file hashcat.exe | tee "$stage_root/binary-format.txt"
     grep -q 'PE32+ executable.*x86-64' "$stage_root/binary-format.txt"
-    cp hashcat.exe hashcat.dll "$stage/"
+    cp hashcat.exe "${cores[0]}" "$stage/"
     find "$stage/modules" "$stage/bridges" "$stage/feeds" -type f -name '*.so' -delete
     rm "$stage"/example[0-9]*.sh
 

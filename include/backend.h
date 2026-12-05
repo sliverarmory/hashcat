@@ -9,6 +9,26 @@
 #include <stdio.h>
 #include <errno.h>
 
+#define BACKEND_HOST_MEM_RESERVE (512ULL * 1024 * 1024)
+
+// Every kernel source and cache path is built into a buffer of this size. The generators below and
+// the places that check the result both read it from here, because a caller that assumed a
+// different size could not tell a path that fit from one that was cut to fit.
+//
+// It was 256, which a long install path overran. A cut path is not always a failure: a cache file
+// written and read under the same cut name works, and hashcat installed 225 characters deep ran
+// perfectly well that way. What a cut cache name costs is the tail of device_name_chksum, which is
+// what tells one device and one set of build options from another, so two different builds can come
+// to share a cache entry. The call sites reject paths that exceed the buffer.
+
+#define KERNEL_PATH_SZ HCBUFSIZ_SMALL
+
+// How many live salts a sweep launch takes before any launch has been timed. autotune grows the group
+// from here, see autotune_sweep_group (), and the attack then sizes it from its own launches, see
+// salt_sweep_launch ().
+
+#define SWEEP_GROUP_FIRST 1024
+
 static const char CL_VENDOR_AMD1[]              = "Advanced Micro Devices, Inc.";
 static const char CL_VENDOR_AMD2[]              = "AuthenticAMD";
 static const char CL_VENDOR_AMD_USE_INTEL[]     = "GenuineIntel";
@@ -57,6 +77,8 @@ int  backend_session_update_combinator      (hashcat_ctx_t *hashcat_ctx);
 int  backend_session_update_mp              (hashcat_ctx_t *hashcat_ctx);
 int  backend_session_update_mp_rl           (hashcat_ctx_t *hashcat_ctx, const u32 css_cnt_l, const u32 css_cnt_r);
 
+bool kernel_path_fits (hashcat_ctx_t *hashcat_ctx, const char *path);
+
 void generate_source_kernel_filename        (const bool slow_candidates, const u32 attack_exec, const u32 attack_kern, const u32 kern_type, const u32 opti_type, char *shared_dir, char *source_file);
 void generate_cached_kernel_filename        (const bool slow_candidates, const u32 attack_exec, const u32 attack_kern, const u32 kern_type, const u32 opti_type, char *cache_dir, const char *device_name_chksum, char *cached_file, bool is_metal);
 void generate_source_kernel_shared_filename (char *shared_dir, char *source_file);
@@ -77,10 +99,9 @@ int gidd_to_pw_t                            (hashcat_ctx_t *hashcat_ctx, hc_devi
 int gidd_to_pw_t_host                       (const hc_device_param_t *device_param, const u64 gidd, pw_t *pw);
 
 u64 gidvid_to_feed_pos                      (const hc_device_param_t *device_param, const u64 gidvid);
+u128 gidvid_to_word_pos                     (const hc_device_param_t *device_param, const u64 gidvid);
 
 bool is_opti_kernel_no_pcfg                 (const hashcat_ctx_t *hashcat_ctx);
-
-int choose_kernel                           (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u32 fast_iteration, const u32 salt_pos, const bool is_autotune);
 
 // The device primitives. Each of these is the one place a backend is chosen for the operation it
 // names, so code above them works in slots and sizes rather than in four runtimes.
@@ -103,6 +124,9 @@ int run_kernel_bzero                        (hashcat_ctx_t *hashcat_ctx, hc_devi
 int run_kernel_memset32                     (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, hc_dev_mem_t mem, const u64 offset, const u32 value, const u64 size);
 
 int run_kernel                              (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 kern_run, const u64 pws_pos, const u64 num, const u32 event_update, const u32 iteration, const bool is_autotune);
+bool run_kernels_wanted                     (hashcat_ctx_t *hashcat_ctx);
+u32  salts_in_turn                          (const hashcat_ctx_t *hashcat_ctx);
+hc_dev_kern_t run_kernel_slot               (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const u32 kern_run);
 int run_bridge_loop                         (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 salt_pos, const u64 pws_cnt, const u32 loop_pos, const u32 loop_cnt, const u32 event_update);
 int run_kernel_mp                           (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 kern_run, const u64 num);
 int run_kernel_tm                           (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param);
@@ -110,7 +134,7 @@ int run_kernel_amp                          (hashcat_ctx_t *hashcat_ctx, hc_devi
 int run_kernel_decompress                   (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 num);
 int run_copy                                (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_cnt);
 int pcfg_seed_cells                         (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param);
-int run_cracker                             (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_pos, const u64 pws_cnt);
+int run_cracker                             (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u128 pws_pos, const u64 pws_cnt);
 
 HC_THREAD_FUNC hook12_thread (void *p);
 HC_THREAD_FUNC hook23_thread (void *p);

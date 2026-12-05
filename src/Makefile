@@ -27,8 +27,8 @@
 ##
 
 DEBUG                   := 0
-PRODUCTION              := 1
-PRODUCTION_VERSION      := v8.0.0
+PRODUCTION              := 0
+PRODUCTION_VERSION      := v8.1.0
 MACOS_UNIVERSAL_BINARY  ?= 0
 ENABLE_LTO              ?= 0
 ENABLE_CUBIN            ?= 1
@@ -110,7 +110,7 @@ endif
 ##
 ## So the .so name is given to a single platform per run and the goal decides. The .dll name needs no
 ## decision, a host that can cross compile never calls a .dll its own, and that answers the core
-## library too: hashcat.dll can only have come from the WIN platform.
+## library too: its DLL can only have come from the WIN platform.
 
 PLATFORMS               := NATIVE
 
@@ -188,9 +188,9 @@ endif
 ## Do not modify
 ##
 
-MODULE_INTERFACE_VERSION := 800
-BRIDGE_INTERFACE_VERSION := 800
-FEEDS_INTERFACE_VERSION  := 800
+MODULE_INTERFACE_VERSION := 820
+BRIDGE_INTERFACE_VERSION := 820
+FEEDS_INTERFACE_VERSION  := 820
 
 ##
 ## Toolchains
@@ -327,9 +327,11 @@ INSTALL_FOLDER          ?= $(PREFIX)/bin
 SHARED_ROOT_FOLDER      ?= $(PREFIX)/share
 SHARED_FOLDER           ?= $(SHARED_ROOT_FOLDER)/hashcat
 DOCUMENT_FOLDER         ?= $(SHARED_ROOT_FOLDER)/doc/hashcat
+MANUAL_FOLDER           ?= $(SHARED_ROOT_FOLDER)/man/man1
 LIBRARY_FOLDER          ?= $(PREFIX)/lib
 LIBRARY_DEV_ROOT_FOLDER ?= $(PREFIX)/include
 LIBRARY_DEV_FOLDER      ?= $(LIBRARY_DEV_ROOT_FOLDER)/hashcat
+PLUGINS_FOLDER          ?= $(LIBRARY_FOLDER)/hashcat
 
 ##
 ## Dependencies paths
@@ -346,40 +348,46 @@ DEPS_SSE2NEON           := deps/sse2neon
 ##
 ## Filenames for library and frontend
 ##
-## The soname carries the major version alone, so a plugin or a program built against any release of
-## a major keeps working with every later release of that major. Under the full version it named a
-## different library every point release, which would have broken every prebuilt plugin four times a
-## year for a core that had not changed shape. What the plugins really depend on is narrower than the
-## whole library and moves faster, and that is expressed by the version node the export contract puts
-## them in rather than by the file name.
+## The library is named after the version of HC_API, the interface a program that embeds the core
+## calls, and not after the release. The name moves when that interface changes, in a signature or in
+## the layout of a struct that crosses it, and only then. A program keeps working with every release
+## that ships the library name it was built against, and a program built against an interface that
+## has moved since does not load this library at all, rather than loading it and reading structs laid
+## out differently from its own. HASHCAT_LIBRARY_VERSION is raised by hand, to the release that changes
+## HC_API, because nothing in the build can tell whether a release did.
 ##
-## A DLL carries no version in its name at all. Windows resolves an import by the file name written
-## into the importer, so a name that moves is a name nothing finds, and there is no soname to say
-## otherwise. hashcat.dll therefore sits beside hashcat.exe and is found with nothing set in the
-## environment, which is the whole reason the package is laid out that way.
+## The DLL carries the version as well, so this is the same on all three platforms. Windows resolves
+## an import by the file name written into the importer, and a DLL that kept one name would be loaded
+## by a program built against any interface it ever had. It sits beside hashcat.exe and is found with
+## nothing set in the environment, which is the whole reason the package is laid out that way.
+##
+## What a plugin calls is narrower than the whole library and moves faster, so a plugin is also held
+## to MODULE_INTERFACE_VERSION, by the name of a symbol it requires rather than by the file name.
 ##
 
+HASHCAT_LIBRARY_VERSION := 8.2
+
 HASHCAT_FRONTEND        := hashcat
-HASHCAT_LIBRARY_NATIVE  := libhashcat.so.$(VERSION_MAJOR)
-HASHCAT_LIBRARY_LINUX   := libhashcat.so.$(VERSION_MAJOR)
-HASHCAT_LIBRARY_WIN     := hashcat.dll
+HASHCAT_LIBRARY_NATIVE  := libhashcat.so.$(HASHCAT_LIBRARY_VERSION)
+HASHCAT_LIBRARY_LINUX   := libhashcat.so.$(HASHCAT_LIBRARY_VERSION)
+HASHCAT_LIBRARY_WIN     := hashcat-$(HASHCAT_LIBRARY_VERSION).dll
 
 ## What a linker resolves -lhashcat against. The runtime needs only the versioned file, because that
 ## is the name written into everything that links it, but a plugin built out of tree names the library
 ## with -l and the linker looks for the unversioned one. So the developer install adds it as a link
-## beside the library. PE has none: a plugin there names hashcat.dll and the import table records it.
+## beside the library. PE has none: a plugin there names the DLL and the import table records it.
 
 HASHCAT_LIBRARY_DEV_ELF   := libhashcat.so
 HASHCAT_LIBRARY_DEV_MACHO := libhashcat.dylib
 HASHCAT_LIBRARY_DEV_PE    :=
 
 ifeq ($(UNAME),Darwin)
-HASHCAT_LIBRARY_NATIVE  := libhashcat.$(VERSION_MAJOR).dylib
+HASHCAT_LIBRARY_NATIVE  := libhashcat.$(HASHCAT_LIBRARY_VERSION).dylib
 endif # Darwin
 
 ifeq ($(UNAME),CYGWIN)
 HASHCAT_FRONTEND        := hashcat.exe
-HASHCAT_LIBRARY_NATIVE  := hashcat.dll
+HASHCAT_LIBRARY_NATIVE  := hashcat-$(HASHCAT_LIBRARY_VERSION).dll
 RESOURCE_NATIVE         := obj/hashcat.res.NATIVE.o
 LIBRARY_RESOURCE_NATIVE := obj/hashcat_lib.res.NATIVE.o
 PLUGIN_RESOURCE_NATIVE  := obj/hashcat_plugin.res.NATIVE.o
@@ -387,7 +395,7 @@ endif # CYGWIN
 
 ifeq ($(UNAME),MSYS2)
 HASHCAT_FRONTEND        := hashcat.exe
-HASHCAT_LIBRARY_NATIVE  := hashcat.dll
+HASHCAT_LIBRARY_NATIVE  := hashcat-$(HASHCAT_LIBRARY_VERSION).dll
 RESOURCE_NATIVE         := obj/hashcat.res.NATIVE.o
 LIBRARY_RESOURCE_NATIVE := obj/hashcat_lib.res.NATIVE.o
 PLUGIN_RESOURCE_NATIVE  := obj/hashcat_plugin.res.NATIVE.o
@@ -614,7 +622,7 @@ CFLAGS                  += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
 # UBSAN_OPTIONS=halt_on_error=1 when that is what you actually want.
 # The sanitizer must reach the link too, otherwise every target that links the
 # C++ deps (deps/unrar) fails with undefined __asan_* references. CFLAGS is not
-# enough for the shared-library layout: libhashcat.so.8, the module plugins and
+# enough for the shared-library layout: the core library, the module plugins and
 # the feed plugins are all separate link steps.
 LFLAGS                  += -fsanitize=$(SANITIZE)
 endif
@@ -771,6 +779,8 @@ LFLAGS_NATIVE           := $(LFLAGS)
 LFLAGS_NATIVE           += -lpsapi
 LFLAGS_NATIVE           += -lws2_32
 LFLAGS_NATIVE           += -lpowrprof
+LFLAGS_NATIVE           += -lshell32
+LFLAGS_NATIVE           += -lole32
 LFLAGS_NATIVE           += $(LFLAGS_WIN_STACK)
 
 # Every library that is not part of Windows goes INTO the binary that needs it, because no runtime
@@ -812,7 +822,8 @@ CFLAGS_PIC_NATIVE       := -fpic
 ## HC_PLUGIN_ABI_VERSION is on the core's line and on every plugin's line, and says which plugin
 ## interface the artifact was built against. The core defines the one name that carries the number
 ## and every plugin holds a reference to it, so a plugin built against an interface that has moved is
-## refused by the loader by name. The frontend is given neither and takes no part in it.
+## refused before it is loaded, see hc_dlplugin_abi (). The frontend is given neither and takes no
+## part in it.
 
 CFLAGS_ABI              := -DHC_PLUGIN_ABI_VERSION=$(MODULE_INTERFACE_VERSION)
 
@@ -892,6 +903,7 @@ LFLAGS_WIN              := $(filter-out $(LFLAGS_HOST_ONLY),$(LFLAGS))
 LFLAGS_WIN              += -lpsapi
 LFLAGS_WIN              += -lws2_32
 LFLAGS_WIN              += -lpowrprof
+LFLAGS_WIN              += -lshell32
 
 ifeq ($(CC_WIN_CLANG),0)
 LFLAGS_WIN              += -static
@@ -1094,7 +1106,7 @@ $(foreach P,$(PLATFORMS),$(eval LFLAGS_$(P) += $(REPRO_LFLAGS_$(FORMAT_$(P)))))
 ## Two things are true of a built plugin and both are enforced rather than documented. It exports
 ## exactly one name, its entry point, because everything else is hidden. And it holds a reference to
 ## a name carrying the plugin interface version it was compiled against, so a plugin built for an
-## older hashcat is refused by the loader with a message saying which version it wanted, instead of
+## older hashcat is refused with a message saying which version it wanted, instead of
 ## loading and then misbehaving.
 ##
 ## You do not need this tree to build a plugin. make install_library_dev installs the headers the
@@ -1130,6 +1142,13 @@ $(foreach P,$(PLATFORMS),$(eval CFLAGS_PLUGIN_$(P) := $(filter-out $(CFLAGS_HOST
 
 $(foreach P,$(PLATFORMS),$(eval CFLAGS_PLUGIN_$(P) += -fvisibility=hidden))
 
+# A hook is private to the module that defines it, so the compiler reports one that is defined and
+# never registered. Nothing declares a hook ahead of its definition any more, which leaves the
+# assignment in module_init () as the only place its signature is checked, so that has to fail the
+# build rather than warn.
+
+$(foreach P,$(PLATFORMS),$(eval CFLAGS_PLUGIN_$(P) += -Werror=incompatible-pointer-types))
+
 ##
 ## Flags a vendored dependency needs, per platform
 ##
@@ -1149,6 +1168,13 @@ $(foreach P,$(PLATFORMS),$(eval CFLAGS_PLUGIN_$(P) += -fvisibility=hidden))
 ifeq ($(MAINTAINER_MODE),0)
 SIMD_LINUX              := -mavx2
 SIMD_WIN                := -mavx2
+
+# on an ARM host the LINUX compiler builds for ARM, the same assumption the sse2neon flags above make,
+# and -mavx2 is an x86 option it refuses. NEON is part of the aarch64 baseline and needs no flag.
+
+ifeq ($(IS_ARM),1)
+SIMD_LINUX              :=
+endif
 
 ifneq ($(MCPU),)
 # the same core the frontend is built for, or the three bridges below would be the one part of the
@@ -1180,8 +1206,8 @@ endif
 ## here asks the person running hashcat to set an environment variable.
 ##
 ## Windows says none of this and wants none of it. The loader searches the directory of the
-## executable, hashcat.exe imports hashcat.dll, so the library is in the process before the first
-## plugin is loaded and every plugin resolves it from there by name.
+## executable, hashcat.exe imports the library's DLL, so the library is in the process before the
+## first plugin is loaded and every plugin resolves it from there by name.
 ##
 ## A plugin that reaches for something the library does not carry is a link error here. Without this
 ## it links, and the first the user hears of it is "undefined symbol" when the plugin is dlopened, in
@@ -1249,14 +1275,14 @@ EMU_OBJS_ALL            += emu_inc_rp_common emu_inc_rp emu_inc_rp_optimized
 EMU_OBJS_ALL            += emu_inc_hash_md4 emu_inc_hash_md5 emu_inc_hash_ripemd160 emu_inc_hash_sha1 emu_inc_hash_sha256 emu_inc_hash_sha384 emu_inc_hash_sha512 emu_inc_hash_streebog256 emu_inc_hash_streebog512 emu_inc_ecc_secp256k1 emu_inc_bignum_2048
 EMU_OBJS_ALL            += emu_inc_hash_blake2b emu_inc_hash_blake2s emu_inc_hash_sm3 emu_inc_hash_whirlpool emu_inc_hash_sha3 emu_inc_hash_gost94 emu_inc_hash_ripemd320 emu_inc_hash_mysql323 emu_inc_hash_haval emu_inc_hash_tiger emu_inc_hash_ripemd128 emu_inc_hash_ripemd256 emu_inc_hash_md2 emu_inc_hash_sha0 emu_inc_hash_snefru emu_inc_hash_skein512 emu_inc_hash_panama emu_inc_hash_lm emu_inc_hash_mdc2
 EMU_OBJS_ALL            += emu_inc_hash_blake emu_inc_hash_bmw emu_inc_hash_cubehash emu_inc_hash_echo emu_inc_hash_fugue emu_inc_hash_groestl emu_inc_hash_hamsi emu_inc_hash_jh emu_inc_hash_luffa emu_inc_hash_shabal emu_inc_hash_shavite emu_inc_hash_simd
-EMU_OBJS_ALL            += emu_inc_hash_has160 emu_inc_hash_edonr emu_inc_hash_md6 emu_inc_hash_radiogatun emu_inc_hash_ripemd emu_inc_hash_whirlpool01
+EMU_OBJS_ALL            += emu_inc_hash_has160 emu_inc_hash_edonr emu_inc_hash_md6 emu_inc_hash_radiogatun emu_inc_hash_ripemd emu_inc_hash_whirlpool01 emu_inc_hash_xxhash emu_inc_hash_lookup8
 EMU_OBJS_ALL            += emu_inc_cipher_aes emu_inc_cipher_camellia emu_inc_cipher_des emu_inc_cipher_kuznyechik emu_inc_cipher_serpent emu_inc_cipher_twofish
 EMU_OBJS_ALL            += emu_inc_hash_base58
 
 # the escape's walk over the packed pool, so the host reports what the device matched from one source
 EMU_OBJS_ALL            += emu_inc_pcfg emu_inc_pcfg_omen
 
-OBJS_ALL                := affinity autotune backend benchmark bitmap bitops bridges combinator common convert cpt cpu_crc32 cpu_features debugfile dispatch dynamicx dynloader event ext_ADL ext_cuda ext_hip ext_nvml ext_nvrtc ext_hiprtc ext_OpenCL ext_openssl ext_sysfs_amdgpu ext_sysfs_intelgpu ext_sysfs_cpu ext_iconv ext_lzma ext_zlib ext_zstd feed filehandling folder hashcat hashes hlfmt hwmon induct interface json keyboard_layout locking logfile loopback memchr memory module_options module_options_cache module_options_value monitor mpsp outfile_check outfile parser path paw64 pidfile plugin_abi potfile pubkey pwpipe recipe restore rp rp_cpu selftest slow_candidates shared status status_rc stdout straight generic system terminal thread timer tuningdb usage user_options user_options_table wordlist $(EMU_OBJS_ALL)
+OBJS_ALL                := affinity autotune backend benchmark bitmap bitops bridges combinator common convert cpt cpu_crc32 cpu_features debugfile dispatch dynamicx dynloader event ext_ADL ext_cuda ext_hip ext_nvml ext_nvrtc ext_hiprtc ext_OpenCL ext_openssl ext_sysfs_amdgpu ext_sysfs_intelgpu ext_sysfs_cpu ext_iconv ext_lzma ext_zlib ext_zstd feed filehandling folder hashcat hashes hlfmt hwmon induct interface json keyboard_layout locking logfile loopback memchr memory module_options module_options_cache module_options_value monitor mpsp outfile_check outfile parser path paw64 pidfile plugin_abi potfile pubkey pwpipe recipe restore rp rp_cpu secp256k1_comb selftest slow_candidates shared status status_rc stdout straight generic system terminal thread timer tuningdb usage user_options user_options_table wordlist $(EMU_OBJS_ALL)
 
 ifeq ($(ENABLE_BRAIN),1)
 OBJS_ALL                += brain
@@ -1435,13 +1461,19 @@ obj/api.c: $(API_HEADER_ROOTS)
 ##
 
 ARRANGEMENT             := SHARED=$(SHARED) PLUGIN_ABI=$(MODULE_INTERFACE_VERSION) PLUGINS=$(PLUGIN_PLATFORM_so)
-ARRANGEMENT             += INSTALL_FOLDER=$(INSTALL_FOLDER) SHARED_FOLDER=$(SHARED_FOLDER) DOCUMENT_FOLDER=$(DOCUMENT_FOLDER) LIBRARY_FOLDER=$(LIBRARY_FOLDER)
+ARRANGEMENT             += INSTALL_FOLDER=$(INSTALL_FOLDER) SHARED_FOLDER=$(SHARED_FOLDER) DOCUMENT_FOLDER=$(DOCUMENT_FOLDER) LIBRARY_FOLDER=$(LIBRARY_FOLDER) PLUGINS_FOLDER=$(PLUGINS_FOLDER)
+
+# the compiler and its flags decide an object as much as any switch above does, so make DEBUG=2 or
+# CC=clang on top of an existing build rebuilds it instead of keeping the objects the last one wrote.
+# A flag may carry a quote, so the recipe below hands the text to the shell in single quotes.
+
+ARRANGEMENT             += $(foreach P,$(PLATFORMS),CC_$(P)=$(CC_$(P)) CFLAGS_$(P)=$(CFLAGS_$(P)) LFLAGS_$(P)=$(LFLAGS_$(P)))
 
 .PHONY: FORCE
 FORCE:
 
 obj/arrangement: FORCE
-	@printf '%s\n' "$(ARRANGEMENT)" | cmp -s - $@ || printf '%s\n' "$(ARRANGEMENT)" > $@
+	@printf '%s\n' '$(subst ','\'',$(ARRANGEMENT))' | cmp -s - $@ || printf '%s\n' '$(subst ','\'',$(ARRANGEMENT))' > $@
 
 ##
 ## Rules: the core
@@ -1494,7 +1526,7 @@ LIBRARY_LFLAGS_WIN      := -shared
 ifeq ($(FORMAT_NATIVE),MACHO)
 LIBRARY_LFLAGS_NATIVE   += -install_name @rpath/$(HASHCAT_LIBRARY_NATIVE)
 LIBRARY_LFLAGS_NATIVE   += -current_version $(VERSION_PURE)
-LIBRARY_LFLAGS_NATIVE   += -compatibility_version $(VERSION_MAJOR)
+LIBRARY_LFLAGS_NATIVE   += -compatibility_version $(HASHCAT_LIBRARY_VERSION)
 else ifeq ($(FORMAT_NATIVE),PE)
 ## a DLL carries no soname, it is found by the file name written into whatever imports it
 else
@@ -1542,11 +1574,12 @@ LIBRARY_LFLAGS_WIN      += $(TARGET_WIN)
 ## half: a plugin built against one plugin interface must not load against a core that has moved on.
 ##
 ## The core defines one name that carries MODULE_INTERFACE_VERSION, and every plugin holds a pointer
-## to it. Raise the number and the name changes, so every plugin built against the old one fails to
-## load and the loader says which name it could not find. This is one mechanism on all three
-## platforms. ELF could express the same thing as a version node and PE cannot, and one mechanism
-## that all of them understand is worth more than the extra sentence a version node would let ELF
-## say.
+## to it. Raise the number and the name changes, so every plugin built against the old one is
+## refused. Hashcat reads the number from the plugin file before loading it, see hc_dlplugin_abi (),
+## because an older core library left beside this one defines the old name and would let the loader
+## accept the plugin. This is one mechanism on all three platforms. ELF could express the same thing
+## as a version node and PE cannot, and one mechanism that all of them understand is worth more than
+## the extra sentence a version node would let ELF say.
 ##
 ## There is no flag for it. The pointer is in include/export.h, on the plugin's side of the same
 ## macro that names the symbol, so the link error and the load time refusal both come out of what
@@ -1573,7 +1606,7 @@ $(foreach P,$(SHARED_PLATFORMS),$(eval $(call LIBRARY_RULES,$(P))))
 ## the executable.
 
 FRONTEND_DEFINES        := -DCOMPTIME=$(COMPTIME) -DVERSION_TAG=\"$(VERSION_TAG)\"
-FRONTEND_FOLDERS        := -DINSTALL_FOLDER=\"$(INSTALL_FOLDER)\" -DSHARED_FOLDER=\"$(SHARED_FOLDER)\" -DDOCUMENT_FOLDER=\"$(DOCUMENT_FOLDER)\"
+FRONTEND_FOLDERS        := -DINSTALL_FOLDER=\"$(INSTALL_FOLDER)\" -DSHARED_FOLDER=\"$(SHARED_FOLDER)\" -DDOCUMENT_FOLDER=\"$(DOCUMENT_FOLDER)\" -DPLUGINS_FOLDER=\"$(PLUGINS_FOLDER)\"
 
 FRONTEND_DEFINES_NATIVE := $(FRONTEND_DEFINES) $(FRONTEND_FOLDERS)
 FRONTEND_DEFINES_LINUX  := $(FRONTEND_DEFINES) $(FRONTEND_FOLDERS)
@@ -1598,13 +1631,14 @@ obj/hashcat.res.WIN.o: src/hashcat.rc src/hashcat.manifest obj/arrangement
 obj/hashcat.res.NATIVE.o: src/hashcat.rc src/hashcat.manifest obj/arrangement
 	$(call resource_compile,NATIVE)
 
-## src/hashcat_dll.rc is the same version block for hashcat.dll and for every plugin DLL. One object
-## serves all the plugins, so it names no file.
+## src/hashcat_dll.rc is the same version block for the core library and for every plugin DLL. The
+## block of the library names its file, and the name is passed in from here so it cannot drift from
+## the name the library is built under. One object serves all the plugins, so it names no file.
 
 resource_dll_compile = $(WINDRES_$(1)) -I src -DHC_VERSION_NUM=$(VERSION_NUM) -DHC_VERSION_STR='\"$(VERSION_TAG)\"' $(2) src/hashcat_dll.rc -o $@
 
 obj/hashcat_lib.res.%.o: src/hashcat_dll.rc obj/arrangement
-	$(call resource_dll_compile,$*,-DHC_RC_LIBRARY)
+	$(call resource_dll_compile,$*,-DHC_RC_LIBRARY='\"$(HASHCAT_LIBRARY_$*)\"')
 
 obj/hashcat_plugin.res.%.o: src/hashcat_dll.rc obj/arrangement
 	$(call resource_dll_compile,$*,)
@@ -1694,12 +1728,19 @@ default: $(HASHCAT_FRONTEND) modules bridges feeds
 version:
 	@echo $(VERSION_TAG)
 
+# The version the core library is named after. tools/package_bin.sh and the scripts in tools/asan/
+# ask for it for the same reason, so the name they look for moves with the library.
+
+.PHONY: library_version
+library_version:
+	@echo $(HASHCAT_LIBRARY_VERSION)
+
 .PHONY: clean
 clean:
 	$(RM) -f $(HASHCAT_FRONTEND)
 	$(RM) -f $(HASHCAT_LIBRARY)
 	$(RM) -f libhashcat.so.*
-	$(RM) -f hashcat.dll
+	$(RM) -f hashcat*.dll
 	$(RM) -rf modules/*.dSYM
 	$(RM) -rf bridges/*.dSYM
 	$(RM) -rf feeds/*.dSYM
@@ -1837,12 +1878,15 @@ install_make_shared_root:
 install_docs: install_make_shared_root
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/charsets
+	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/tokensets
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/docs
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/masks
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/rules
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/tables
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/extra
 	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(DOCUMENT_FOLDER)/extra/tab_completion
+	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(MANUAL_FOLDER)
+	$(INSTALL) -m 644 docs/hashcat.1                                        $(DESTDIR)$(MANUAL_FOLDER)/
 	$(INSTALL) -m 644 example.dict                                          $(DESTDIR)$(DOCUMENT_FOLDER)/
 	$(INSTALL) -m 644 example0.hash                                         $(DESTDIR)$(DOCUMENT_FOLDER)/
 	$(INSTALL) -m 644 example400.hash                                       $(DESTDIR)$(DOCUMENT_FOLDER)/
@@ -1855,6 +1899,8 @@ install_docs: install_make_shared_root
 	$(INSTALL) -m 755 extra/tab_completion/install                          $(DESTDIR)$(DOCUMENT_FOLDER)/extra/tab_completion/
 	$(FIND) charsets/ -type d -exec $(INSTALL) -m 755 -d                    $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
 	$(FIND) charsets/ -type f -exec $(INSTALL) -m 644 {}                    $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
+	$(FIND) tokensets/ -type d -exec $(INSTALL) -m 755 -d                   $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
+	$(FIND) tokensets/ -type f -exec $(INSTALL) -m 644 {}                   $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
 	$(FIND) docs/     -type d -exec $(INSTALL) -m 755 -d                    $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
 	$(FIND) docs/     -type f -exec $(INSTALL) -m 644 {}                    $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
 	$(FIND) masks/    -type d -exec $(INSTALL) -m 755 -d                    $(DESTDIR)$(DOCUMENT_FOLDER)/{} \;
@@ -1921,9 +1967,9 @@ install_kernels: install_shared
 
 .PHONY: install_modules
 install_modules: install_shared modules
-	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(SHARED_FOLDER)/modules
-	$(FIND) modules/  -mindepth 1 -type d -execdir $(INSTALL) -m 755 -d     $(DESTDIR)$(SHARED_FOLDER)/modules/{} \;
-	$(FIND) modules/  -mindepth 1 -type f -execdir $(INSTALL) -p -m 644 {}  $(DESTDIR)$(SHARED_FOLDER)/modules/{} \;
+	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(PLUGINS_FOLDER)/modules
+	$(FIND) modules/  -mindepth 1 -type d -execdir $(INSTALL) -m 755 -d     $(DESTDIR)$(PLUGINS_FOLDER)/modules/{} \;
+	$(FIND) modules/  -mindepth 1 -type f -execdir $(INSTALL) -p -m 644 {}  $(DESTDIR)$(PLUGINS_FOLDER)/modules/{} \;
 
 .PHONY: install_module_cache
 install_module_cache: install_shared $(HASHCAT_FRONTEND) modules
@@ -1944,15 +1990,15 @@ install_python: install_shared
 
 .PHONY: install_bridges
 install_bridges: install_shared bridges
-	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(SHARED_FOLDER)/bridges
-	$(FIND) bridges/  -mindepth 1 -type d -exec $(INSTALL) -m 755 -d        $(DESTDIR)$(SHARED_FOLDER)/{} \;
-	$(FIND) bridges/  -mindepth 1 -type f -exec $(INSTALL) -m 644 {}        $(DESTDIR)$(SHARED_FOLDER)/{} \;
+	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(PLUGINS_FOLDER)/bridges
+	$(FIND) bridges/  -mindepth 1 -type d -exec $(INSTALL) -m 755 -d        $(DESTDIR)$(PLUGINS_FOLDER)/{} \;
+	$(FIND) bridges/  -mindepth 1 -type f -exec $(INSTALL) -m 644 {}        $(DESTDIR)$(PLUGINS_FOLDER)/{} \;
 
 .PHONY: install_feeds
 install_feeds: install_shared feeds
-	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(SHARED_FOLDER)/feeds
-	$(FIND) feeds/    -mindepth 1 -type d -execdir $(INSTALL) -m 755 -d     $(DESTDIR)$(SHARED_FOLDER)/feeds/{} \;
-	$(FIND) feeds/    -mindepth 1 -type f -execdir $(INSTALL) -m 644 {}     $(DESTDIR)$(SHARED_FOLDER)/feeds/{} \;
+	$(INSTALL) -m 755 -d                                                    $(DESTDIR)$(PLUGINS_FOLDER)/feeds
+	$(FIND) feeds/    -mindepth 1 -type d -execdir $(INSTALL) -m 755 -d     $(DESTDIR)$(PLUGINS_FOLDER)/feeds/{} \;
+	$(FIND) feeds/    -mindepth 1 -type f -execdir $(INSTALL) -m 644 {}     $(DESTDIR)$(PLUGINS_FOLDER)/feeds/{} \;
 
 .PHONY: install_library
 install_library: $(HASHCAT_LIBRARY)
@@ -1990,5 +2036,7 @@ uninstall:
 	$(RM) -f  $(addprefix $(DESTDIR)$(INSTALL_FOLDER)/,$(notdir ${TOOLS}))
 	$(RM) -f  $(DESTDIR)$(LIBRARY_FOLDER)/$(HASHCAT_LIBRARY)
 	$(RM) -rf $(DESTDIR)$(LIBRARY_DEV_FOLDER)
+	$(RM) -rf $(DESTDIR)$(PLUGINS_FOLDER)
 	$(RM) -rf $(DESTDIR)$(SHARED_FOLDER)
 	$(RM) -rf $(DESTDIR)$(DOCUMENT_FOLDER)
+	$(RM) -f  $(DESTDIR)$(MANUAL_FOLDER)/hashcat.1

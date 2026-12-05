@@ -8,8 +8,6 @@
 
 #include "dynloader.h"
 
-#include <stdarg.h>
-
 // What hashcat asks zlib for on behalf of a hash line, next to what it asks liblzma for in
 // ext_lzma.h. A plugin calls this instead of zlib, so zlib's own interface stays inside the core.
 //
@@ -57,6 +55,7 @@ typedef struct hc_z_stream
 
 #define HC_Z_NO_FLUSH       0
 #define HC_Z_SYNC_FLUSH     2
+#define HC_Z_FINISH         4
 
 #define HC_Z_MAX_WBITS     15
 
@@ -78,7 +77,6 @@ typedef struct hc_zlib_lib
   int         (*gzputc)    (hc_gzfile_t file, int c);
   int         (*gzgetc)    (hc_gzfile_t file);
   char       *(*gzgets)    (hc_gzfile_t file, char *buf, int len);
-  int         (*gzvprintf) (hc_gzfile_t file, const char *format, va_list ap);
   int         (*gzeof)     (hc_gzfile_t file);
   int         (*gzflush)   (hc_gzfile_t file, int flush);
   int         (*gzclose)   (hc_gzfile_t file);
@@ -101,10 +99,16 @@ void hc_zlib_shutdown (void);
 const hc_zlib_lib_t *hc_zlib       (void);
 const char          *hc_zlib_error (void);
 
+HC_PLUGIN_API bool hc_zlib_available (void);
+
 // Where to get the library on this platform, for the one message a user sees when it is missing.
 
 const char          *hc_zlib_hint  (void);
 
 HC_PLUGIN_API bool hc_inflate_raw (const unsigned char *in, const size_t in_len, unsigned char *out, const size_t out_len);
+
+HC_PLUGIN_API i32  hc_inflate_init (hc_z_stream *stream);
+HC_PLUGIN_API i32  hc_inflate_step (hc_z_stream *stream);
+HC_PLUGIN_API void hc_inflate_end  (hc_z_stream *stream);
 
 #endif // HC_EXT_ZLIB_H

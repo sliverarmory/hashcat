@@ -33,7 +33,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+
+import test_iterations
+
 
 # On Windows hashcat writes CRLF to a text mode stdout, and every parser below matches LF terminated
 # lines, so CRLF is folded to LF in whatever a run captures.
@@ -99,6 +103,7 @@ LAST_CMD = None
 # The stdin bytes of that same run, set alongside LAST_CMD. The -a 0 runs feed their candidate words
 # on stdin rather than as a wordlist file, so this is the only copy of them to save on a failure.
 LAST_STDIN = None
+LAST_ENV = None
 
 # test.sh kept a test_<ts>/ folder per run. OUTDIR is its path or None, LOGFULL the open logfull.txt
 # handle. OWN_OUTDIR is True only in the process that made the folder, so a -j child does not
@@ -109,35 +114,46 @@ LOGFULL    = None
 PROGRESS   = {}
 KEEP_TMP   = False
 
-# The count of results in the serial run that mean a test which should have cracked did not, or hit a
-# hard error. The -j and edge paths compute their own return code; the plain path had none and fell
-# off the end of main() as 0 even when every case faulted, so it is tracked here and main() exits on
-# it. A Warning (a --runtime timeout) and a Skip are not failures, so they are left out.
-ERRORS        = 0
-FAIL_VERDICTS = ("Fault", "Error", "Compare Error")
+# Runtime skips and timeouts fail. Unavailable kernel families remain expected skips.
+ERRORS = 0
+TESTS_PASSED = 0
+KERNEL_SKIPS = 0
 
 # The CPU's backend device number, cached: -1 before it is looked up, then the number or None. It
 # pins the virtual host for a bridged mode (see bridge_opts).
 CPU_BACKEND_ID = -1
 
-# A -j worker that skips on 252 (memory hit limit) only because its share of the card was too small
-# exits with MEMSKIP_RC, so run_parallel re-runs that mode with the caps removed and the coverage
-# survives. A 252 with no cap in the environment is a genuine skip and does not set this.
+# A -j worker that ran out of memory only because its share of the card was too small exits with
+# MEMSKIP_RC, so run_parallel re-runs that mode with the caps removed and the coverage survives.
+# There are two ways to run out. hashcat sizes itself against the share, decides it does not fit and
+# exits 252, or its sizing fits and the driver refuses the allocation anyway, which exits 255. Only
+# a run with a cap in the environment sets this, because without one both are genuine.
 CAPPED_MEM_SKIP = False
 MEMSKIP_RC = 90
+
+# The text hashcat prints when an allocation fails, read off its own error paths. The CUDA and HIP
+# wrappers print the driver's string, which is "out of memory" on both, and hcmalloc and the feeds
+# word their own message the same way, so the first entry covers those three. The OpenCL wrapper
+# prints the name val2cstr_cl gives the error, and the Metal one prints the size it could not get.
+ALLOC_FAILED = (b"out of memory",
+                b"CL_MEM_OBJECT_ALLOCATION_FAILURE",
+                b"CL_OUT_OF_RESOURCES",
+                b"CL_OUT_OF_HOST_MEMORY",
+                b"failed (size: ")
 
 AUTO_LOGDIR = "\0auto"     # --logdir with no argument: pick test_<ts>/
 
 # Reasons keyed by hashcat's exit code, as rc_final in hashcat.c sets it: -3 to -11 wrap to 253 to
-# 245. The 246-253 and 30 codes are runtime skips. 1 is a clean exhaust, 4 a timeout, 10 a crack
-# whose plains were not in the output, and 245, a failed self-test, is an error.
+# 245. The 246-253 and 30 codes are runtime skips apart from 250 and 251 (see runtime_skip). 1 is a
+# clean exhaust, 4 a timeout, 10 a crack whose plains were not in the output, and 245, a failed
+# self-test, is an error, as are 250 and 251.
 REASON = {
   245: "self-test failed",
   246: "autotune failure",
   247: "skipped by runtime (mixed backend errors detected)",
   248: "skipped by runtime (Invalid module_extra_buffer_size)",
-  250: "skipped by runtime (kernel create error)",
-  251: "skipped by runtime (main kernel build error)",
+  250: "kernel create error",
+  251: "main kernel build error",
   252: "skipped by runtime (memory hit limit)",
   253: "skipped by runtime (module_unstable_warning)",
   30:  "luks test files are missing",
@@ -145,6 +161,74 @@ REASON = {
   4:   "timeout reached",
   10:  "hash:plains not matched in output",
 }
+
+
+def runtime_skip(ret):
+  # Whether an exit code is a skip: hashcat left the device out for a reason that belongs to the
+  # device or the run, not to the mode. 250 and 251 are a kernel hashcat could not create or build,
+  # which is a fault of the kernel. Counted as a skip, a kernel that no longer compiles reads as a
+  # clean run.
+  if ret in (250, 251):
+    return False
+
+  skip = (ret == 30) or (246 <= ret <= 253)
+
+  return skip
+
+
+def memskip_rc(rc):
+  # A worker squeezed by its memory share asks the parent for the uncapped re-run, whatever else the
+  # run would have returned, because the re-run's result is the one that decides. main () has an exit
+  # of its own for the self-test split, so the rule lives here rather than at one of them.
+  if CAPPED_MEM_SKIP == True:
+    return MEMSKIP_RC
+
+  return rc
+
+
+def capped_run():
+  # Whether a per-worker memory cap is in force. Only the -j breadth split sets one
+  # (export_worker_mem_shares), and either cap counts: the device one rations the card, the host one
+  # rations RAM, and a worker can run out against either.
+  if os.environ.get("HASHCAT_DEVICE_MEM_LIMIT"):
+    return True
+
+  if os.environ.get("HASHCAT_HOST_MEM_LIMIT"):
+    return True
+
+  return False
+
+
+def alloc_failed(out):
+  # Whether a run died trying to allocate memory, by what it printed. CL_OUT_OF_RESOURCES is
+  # OpenCL's catch-all and is not always about memory, so this can say yes to a run that failed for
+  # another reason. That costs one re-run on the whole card, which reports the same failure again.
+  for text in ALLOC_FAILED:
+    if text in out:
+      return True
+
+  return False
+
+
+def note_capped_memskip(rc, out):
+  # A worker squeezed by the -j split rather than a mode that is broken, in either of the two ways
+  # that happens. Hashcat sizes itself against the share, decides the mode does not fit and exits
+  # 252. Or its sizing fits the share and the driver refuses the allocation all the same, which
+  # exits 255, because the share is advisory and read once at startup and cannot describe a card
+  # whose free memory moves while four workers start. Both go to the re-run on the whole card.
+  #
+  # Called where hashcat runs rather than from classify (), which the self-test and edge paths do not
+  # reach.
+  global CAPPED_MEM_SKIP
+
+  if capped_run() == False:
+    return
+
+  if rc == 252:
+    CAPPED_MEM_SKIP = True
+
+  if (rc == 255) and (alloc_failed(out) == True):
+    CAPPED_MEM_SKIP = True
 
 
 def reason_for(ret):
@@ -160,11 +244,15 @@ def reason_for(ret):
   return "hashcat error (return code %d)" % ret
 
 
-def _cmdline(cmd):
+def _cmdline(cmd, env=None):
   # One command line for the log. An edge run's argv is bytes, which str() would write as b'...' reprs,
   # and backslashreplace keeps a byte that is not valid UTF-8 writable to a text file.
+  args = list(cmd)
+  if env is not None and test_iterations.ITERATION_RUNTIME_ENV in env:
+    args.insert(0, "%s=%s" % (test_iterations.ITERATION_RUNTIME_ENV, env[test_iterations.ITERATION_RUNTIME_ENV]))
+
   return " ".join(shlex.quote(a.decode("utf-8", "backslashreplace") if isinstance(a, bytes) else str(a))
-                  for a in cmd)
+                  for a in args)
 
 
 @contextlib.contextmanager
@@ -179,9 +267,23 @@ def work_dir(prefix):
     print("[ test.py ] > scratch directory kept: %s" % path)
     logfull_append("scratch directory kept: %s" % path)
 
+  # luks1.sh and m34100.sh build their containers and hash files under these. Unset, they fall back
+  # to /tmp/out and /tmp/mnt, where nothing removes them.
+
+  saved = {name: os.environ.get(name) for name in ("HCTEST_SCRATCH_DIR", "HCTEST_MOUNT_DIR")}
+
+  os.environ["HCTEST_SCRATCH_DIR"] = os.path.join(path, "luks_out")
+  os.environ["HCTEST_MOUNT_DIR"]   = os.path.join(path, "luks_mnt")
+
   try:
     yield path
   finally:
+    for name, value in saved.items():
+      if value is None:
+        os.environ.pop(name, None)
+      else:
+        os.environ[name] = value
+
     if not KEEP_TMP:
       shutil.rmtree(path, ignore_errors=True)
 
@@ -222,11 +324,11 @@ def logfull_append(text):
         pass
 
 
-def log_output(cmd, output):
+def log_output(cmd, output, env=None):
   # test.sh wrote every run's whole hashcat output to logfull.txt under a header naming the run, so the
   # folder held the entire transcript. Match it: the cmdline as the header, then the output.
   text = output.decode("utf-8", "replace") if isinstance(output, bytes) else output
-  logfull_append("> cmdline : %s\n%s" % (_cmdline(cmd), text.rstrip("\n")))
+  logfull_append("> cmdline : %s\n%s" % (_cmdline(cmd, env), text.rstrip("\n")))
 
 
 def preserve_inputs(cmd, stdin_bytes=None):
@@ -290,19 +392,36 @@ def log_result(ret):
 
   extra = (" (inputs: %s)" % saved) if saved else ""
 
-  logfull_append("%s, cmdline : %s%s" % (reason_for(ret), _cmdline(LAST_CMD), extra))
+  logfull_append("%s, cmdline : %s%s" % (reason_for(ret), _cmdline(LAST_CMD, LAST_ENV), extra))
 
 
 def record(v):
   PROGRESS[v] = PROGRESS.get(v, 0) + 1
 
 
-def note_verdict(v):
-  # Called wherever a result verdict is decided, so the serial path can exit non-zero on a real
-  # failure the way run_parallel and run_edge already return 1.
-  if v in FAIL_VERDICTS:
-    global ERRORS
+def note_verdict(v, kernel_skip=False):
+  global ERRORS, TESTS_PASSED, KERNEL_SKIPS
+
+  if v == "Skip" and kernel_skip:
+    KERNEL_SKIPS += 1
+  elif v == "OK":
+    TESTS_PASSED += 1
+  else:
     ERRORS += 1
+
+
+def tests_status():
+  if ERRORS:
+    print("[ test.py ] > Error : %d requested test result(s) did not complete successfully" % ERRORS)
+
+    return 1
+
+  if TESTS_PASSED == 0 and KERNEL_SKIPS == 0:
+    print("[ test.py ] > Error : no tests completed successfully")
+
+    return 1
+
+  return 0
 
 
 def print_total():
@@ -450,22 +569,24 @@ def backend_ids_for(device, devices=None):
           if not want or d["type"] in want]
 
 
-def export_worker_mem_shares(args):
+def export_worker_mem_shares(args, workers):
   # Under -j each worker reads the whole card and host as free and sizes itself to it,
   # so N of them together ask for N times what exists and the later ones die on out of memory. Hand
   # each worker its own share through HASHCAT_DEVICE_MEM_LIMIT and HASHCAT_HOST_MEM_LIMIT, in MiB; the
   # child inherits the two from this process. A hashcat that predates them ignores the env, so on an
-  # older build this is a no-op rather than a break.
-  if args.jobs <= 1:
+  # older build this is a no-op rather than a break. workers is how many run at once, the smaller of
+  # -j and the number of modes, so a run of fewer modes than -j hands each a larger share, and a single
+  # worker runs uncapped.
+  if workers <= 1:
     return
 
   dev = min_device_free_mib(args.device, ids=args.backend_devices)
   if dev:
-    os.environ["HASHCAT_DEVICE_MEM_LIMIT"] = str(max(1, dev // args.jobs))
+    os.environ["HASHCAT_DEVICE_MEM_LIMIT"] = str(max(1, dev // workers))
 
   host = host_avail_mib()
   if host:
-    os.environ["HASHCAT_HOST_MEM_LIMIT"] = str(max(1, host // args.jobs))
+    os.environ["HASHCAT_HOST_MEM_LIMIT"] = str(max(1, host // workers))
 
 
 def setup_outdir(args):
@@ -498,7 +619,50 @@ def setup_outdir(args):
   # Say where only when the user named the folder. The default is silent, as test.sh was, so a run's
   # console output is the same bytes with or without the folder.
   if args.logdir:
-    print("[ test.py ] > logging to %s/ (logfull.txt, test_report.log, summary.txt)" % path)
+    print("[ test.py ] > logging to %s/ (logfull.txt, test_report.log, summary.txt, hardware.json)" % path)
+
+
+def save_run_metadata(args):
+  # Workers share the parent's inventory, so a parallel run records it only once.
+  if not OWN_OUTDIR:
+    return
+
+  host = {"system": platform.system(), "architecture": platform.machine(),
+          "processor": platform.processor(), "logical_cpus": os.cpu_count()}
+
+  try:
+    # Record the host CPU model because we have seen failures specific to certain processors.
+    with open("/proc/cpuinfo") as cpuinfo:
+      for line in cpuinfo:
+        if not line.strip():
+          break
+        field, _, value = line.partition(":")
+        if field.strip() == "model name":
+          host["processor"] = value.strip()
+        elif field.strip() == "vendor_id":
+          host["vendor"] = value.strip()
+  except OSError:
+    pass
+
+  command = [BIN, "-I", "--machine-readable"] + ISOLATION
+  metadata = {"host": host, "test_command": [sys.executable] + sys.argv,
+              "selection": {"device_types": args.device, "devices": args.backend_devices},
+              "inventory_command": command}
+
+  try:
+    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    metadata["inventory_exit_code"] = result.returncode
+    metadata["inventory_stderr"] = result.stderr.decode("utf-8", "replace")
+    try:
+      metadata["inventory"] = json.loads(result.stdout.decode("utf-8", "replace"))
+    except ValueError:
+      metadata["inventory_stdout"] = result.stdout.decode("utf-8", "replace")
+  except (OSError, subprocess.TimeoutExpired) as exc:
+    metadata["inventory_error"] = str(exc)
+
+  with open(os.path.join(OUTDIR, "hardware.json"), "w") as hardware:
+    json.dump(metadata, hardware, indent=2)
+    hardware.write("\n")
 
 
 def finalize_outputs(note):
@@ -580,18 +744,22 @@ NOCHECK_ENCODING = {16800, 16801, 22000}
 
 MASK_ONLY_MODES = {37000}
 
+# The FPGA bcrypt bridge refuses the association attack, because a board holds one salt for a whole
+# batch and -a 9 gives every candidate its own.
+
+NO_ASSOCIATION_MODES = {75000}
+
 # MIFARE Ultralight C 3DES key recovery: the key recovery is not unique, so hashcat may recover a
 # different valid 4 byte segment than the oracle used. Its crack is scored by the hash appearing in
 # the output, whatever segment was printed with it.
 
 MFULC_MODES = {37000}
 
-# The LUKS modes whose hashes are container paths, not the generator's own output. whole_word_vectors
-# leaves their -a 4 list alone (test.sh); 40023 takes its hash from another field and is excluded
-# there too.
+# The LUKS modes whose oracle prints the path of the hash file it extracted from a fresh container,
+# not the hash itself. whole_word_vectors leaves their -a 4 list alone (test.sh).
 
-LUKS_MODES = {29511, 29512, 29513, 29521, 29522, 29523, 29531, 29532, 29533, 29541, 29542, 29543,
-              34100}
+LUKS_MODES = {29511, 29512, 29513, 29514, 29521, 29522, 29523, 29524,
+              29531, 29532, 29533, 29534, 29541, 29542, 29543, 29544, 34100}
 
 # The modes test.sh runs through its self-test vector path in a normal run (test.sh SELFTEST_MODES):
 # no .pm and no .py oracle, so the ground truth is the module's own example hash read from
@@ -606,8 +774,9 @@ SELFTEST_RUNTIME = 60
 
 # Modes with no meaningful self-test crack: 2000 and 99999 are Plaintext passthrough modes (STDOUT),
 # and 14600 is LUKS, whose example hash is N/A and lives in external container files. The sweep still
-# runs them and prints their line, but does not count them as cracked or as a failure. test.sh keeps
-# the same set (selftest_vector_sweep), so the two stay comparable.
+# runs them and prints their line, but counts them as neither cracked nor missed. Only a fault on one
+# of them fails the sweep. test.sh keeps the same set (selftest_vector_sweep), so the two stay
+# comparable.
 NO_SELFTEST = {2000, 14600, 99999}
 
 # test.sh's attack order for -a all (test.sh). A slow mode only runs the attacks that
@@ -644,6 +813,13 @@ def die(msg):
   sys.exit(1)
 
 
+def refuse_run(msg):
+  atexit.unregister(finalize_outputs)
+  finalize_outputs("refused before tests")
+
+  die(msg)
+
+
 def child_flags(args, devices=True):
   # The options a -j child needs to repeat its parent's hashcat invocation. --skip-clean-cache is not
   # among them: a child never reaches the cache clean in the first place. The depth split pins each
@@ -656,6 +832,9 @@ def child_flags(args, devices=True):
 
   if args.runtime:
     flags += ["--runtime", str(args.runtime)]
+
+  if args.kernel_accel:
+    flags += ["--kernel-accel", str(args.kernel_accel)]
 
   if args.keep_tmp:
     flags.append("--keep-tmp")
@@ -679,9 +858,10 @@ def apply_run_options(args):
 
   KEEP_TMP = args.keep_tmp
 
-  for name, seconds in (("--runtime", args.runtime),
-                        ("--metal-compiler-runtime", args.metal_compiler_runtime)):
-    if seconds is not None and seconds <= 0:
+  for name, value in (("--runtime", args.runtime),
+                      ("--kernel-accel", args.kernel_accel),
+                      ("--metal-compiler-runtime", args.metal_compiler_runtime)):
+    if value is not None and value <= 0:
       die("! %s must be greater than 0" % name)
 
   # One invocation runs one path, so --runtime sets whichever of the three caps that path reads.
@@ -758,7 +938,7 @@ def require_device_type(device, ids):
   picked = backend_device_ids(ids) if ids else None
 
   if ids and picked is None:
-    die("! -d %s: hashcat takes comma separated device numbers from 1 to 255" % ids)
+    refuse_run("! -d %s: hashcat takes comma separated device numbers from 1 to 255" % ids)
 
   listed = backend_devices(device)
 
@@ -766,15 +946,15 @@ def require_device_type(device, ids):
     if picked is None or set(picked) & {d["id"] for d in listed}:
       return
 
-    die("! -d %s names no device hashcat -I lists under -D %s, so no run can start." % (ids, device))
+    refuse_run("! -d %s names no device hashcat -I lists under -D %s, so no run can start." % (ids, device))
 
   have = {d["type"] for d in backend_devices() if d["type"]}
 
   if not have:
     return
 
-  die("! -D %s selects no device on this machine, where hashcat -I lists only %s, so no run can start."
-      % (device, "/".join(sorted(have))))
+  refuse_run("! -D %s selects no device on this machine, where hashcat -I lists only %s, so no run can start."
+             % (device, "/".join(sorted(have))))
 
 
 # Modes that need hardware to run at all. Without HCFPGA_TEST=1 they are left out of every run, so a
@@ -1005,11 +1185,42 @@ def has_multi_hash(mode):
   return edge_hh(mode)["cnt_max"] == 1
 
 
+ITERATION_REPORTED = set()
+
+
+def report_iterations(mode, full_reason=None):
+  # When reduced testing is requested, print once per slow mode whether it applies and why not.
+  if not test_iterations.iteration_reduction_requested() or mode in ITERATION_REPORTED or not is_slow(mode):
+    return
+
+  ITERATION_REPORTED.add(mode)
+  kwargs = test_iterations.iteration_parameters(mode) if full_reason is None else {}
+
+  if full_reason is None and test_iterations.iteration_reduction_enabled(mode):
+    detail = ", ".join("%s=%d" % item for item in kwargs.items())
+    policy = test_iterations.runtime_iteration_policy(mode)
+    if policy:
+      unit = "scrypt N" if policy.get("scrypt") else "loop limit"
+      runtime = "%s=%d (runtime override)" % (unit, policy["limit"])
+      detail = ", ".join(part for part in (detail, runtime) if part)
+
+    print("[ test.py ] [ Type %d ] > Reduced generated-vector iterations: %s" % (mode, detail))
+  else:
+    reason = full_reason or "no supported encoded-count generator or runtime policy"
+
+    if not os.path.isfile(os.path.join(TDIR, "test_modules", "m%05d.py" % mode)):
+      reason = "no Python test module"
+
+    print("[ test.py ] [ Type %d ] > Full iterations: %s" % (mode, reason))
+
+
 def oracle_env(mode, optimized):
   # The environment of an oracle run. A multi run loads its vectors together, so the runner is told
   # what -HH says about hashes that share a salt: where they are not allowed, UNIQUE_SALT keeps it from
   # drawing one salt twice, and where they are, SHARED_SALT has some of the vectors share a salt, so
   # that the run tests it.
+
+  report_iterations(mode)
 
   env = dict(os.environ)
   env["IS_OPTIMIZED"] = "1" if optimized else "0"
@@ -1056,23 +1267,26 @@ def a4_vectors(mode, pairs, optimized):
   # least one character, so the zero length word the -a 0 vectors carry for a min-zero mode cannot be
   # written into a ruleset. Where one is present it is swapped for a spare word of length 1 and the
   # hash that goes with it. Returns the substituted pairs, or None to fall back to the -a 0 vectors,
-  # which is what an empty _a4.sh means in test.sh (no empty word, a LUKS or 40023 list, or no spare).
+  # which is what an empty _a4.sh means in test.sh (no empty word, a LUKS list, or no spare).
 
   if not pairs:
     return None
 
-  if mode in LUKS_MODES or mode == 40023:
+  if mode in LUKS_MODES:
     return None
 
-  if not any(word == b"" for word, _ in pairs):
+  # Mode 20510 removes a six-byte prefix before feeding a candidate to the grammar.
+  min_length = 7 if mode == 20510 else 1
+
+  if not any(len(word) < min_length for word, _ in pairs):
     return None
 
-  spare = oracle_spare(mode, optimized, 1)
+  spare = oracle_spare(mode, optimized, min_length)
 
-  if spare is None or spare[0] == b"":
+  if spare is None or len(spare[0]) < min_length:
     return None
 
-  return [spare if word == b"" else (word, digest) for word, digest in pairs]
+  return [spare if len(word) < min_length else (word, digest) for word, digest in pairs]
 
 
 def attacks_for(spec, mode):
@@ -1081,6 +1295,9 @@ def attacks_for(spec, mode):
   if mode in MASK_ONLY_MODES:
     return [a for a in wanted if a == 3]
 
+  if mode in NO_ASSOCIATION_MODES:
+    wanted = [a for a in wanted if a != 9]
+
   if is_slow(mode):
     wanted = [a for a in wanted if a in WHOLE_WORD]
 
@@ -1088,10 +1305,9 @@ def attacks_for(spec, mode):
 
 
 def decode_hashfile(mode, digest):
-  # test.sh/1062: the base64 decodes to the file hashcat reads. 22000/22001 are handed their
-  # line as is instead.
+  # test.sh encodes container files as base64. Optional binary modes receive their text line.
 
-  if mode in (22000, 22001):
+  if b"OPTS_TYPE_BINARY_HASHFILE_OPTIONAL" in module_source(mode):
     return (digest + "\n").encode("ascii")
 
   return base64.b64decode(digest)
@@ -1137,10 +1353,11 @@ def oracle_vectors(mode, optimized):
 def classify(rc, matched, c):
   # A hashcat run that exits 0 but whose output does not carry the pair is rewritten to code 10, then
   # the code is bucketed as test.sh's status() did: 1 exhausted, 4 --runtime, 10 not matched, the
-  # runtime-skip codes to skipped. The one deviation: test.sh sent every other
-  # code, 255 (cuMemAlloc out of memory) and a signal crash included, to not found, so a worker that
-  # never got its memory read the same as one that ran and missed the password. Those go to err
-  # instead, a hard error kept apart from a failed crack. The skip set is 246 to 253, 247 included:
+  # runtime-skip codes to skipped. There are two deviations. test.sh sent every other code, 255
+  # (cuMemAlloc out of memory) and a signal crash included, to not found, so a worker that never got
+  # its memory read the same as one that ran and missed the password. Those go to err instead, a
+  # hard error kept apart from a failed crack. And test.sh counted a kernel it could not create or
+  # build as a skip. The skip set is 246 to 253 without 250 and 251 (runtime_skip), 247 included:
   # every device skipped, though not all for the same one of those reasons.
 
   c["cnt"] += 1
@@ -1158,14 +1375,8 @@ def classify(rc, matched, c):
     c["to"] += 1
   elif ret == 10:
     c["nm"] += 1
-  elif ret == 30 or 246 <= ret <= 253:
+  elif runtime_skip(ret) == True:
     c["rs"] += 1
-
-    if ret == 252 and os.environ.get("HASHCAT_DEVICE_MEM_LIMIT"):
-      # A memory skip while a per-worker cap is in force is a property of the -j run, not the mode, so
-      # flag it for run_parallel to retry without the cap.
-      global CAPPED_MEM_SKIP
-      CAPPED_MEM_SKIP = True
   else:
     c["err"] += 1
 
@@ -1188,21 +1399,55 @@ def verdict(c):
   return "OK"
 
 
-def run_hashcat(opts, mode, target, stdin_bytes, attack=0, extra=()):
-  global LAST_CMD, LAST_STDIN
+def iteration_kernel_opts(mode, opts, generated=True):
+  # Bound warmup batches for reduced generated vectors while preserving explicit tuning.
+  accel = test_iterations.iteration_kernel_accel(mode) if generated else None
+
+  if accel is None:
+    return []
+
+  for option in opts:
+    option = os.fsdecode(option)
+
+    if option.split("=", 1)[0] in ("--kernel-accel", "-n") or (option.startswith("-n") and option[2:].isdigit()):
+      return []
+
+  flags = ["--kernel-accel", str(accel)]
+
+  if "--force" not in opts and b"--force" not in opts:
+    flags.append("--force")
+
+  return flags
+
+
+def run_hashcat(opts, mode, target, stdin_bytes, attack=0, extra=(), generated_hash=True):
+  global LAST_CMD, LAST_STDIN, LAST_ENV
 
   cmd = [BIN] + with_bridge_opts(opts, mode) + module_opts(mode) + ["-a", str(attack), "-m", str(mode), target] + list(extra)
+  tuning_opts = list(opts) + module_opts(mode) + list(extra)
+  cmd += iteration_kernel_opts(mode, tuning_opts, generated_hash)
   LAST_CMD = cmd
   LAST_STDIN = stdin_bytes
 
   # Run from the repo root, the way test.sh does, so hashcat finds OpenCL/ and caches kernels/
   # there rather than in whatever directory the manager was invoked from.
 
-  proc = subprocess.run(cmd, input=stdin_bytes, cwd=ROOT,
+  env = test_iterations.iteration_environment(mode, generated=generated_hash)
+  LAST_ENV = env
+
+  if generated_hash and test_iterations.iteration_copy_hash(mode) and "--hash-copy" not in cmd:
+    cmd.append("--hash-copy")
+
+  if generated_hash and test_iterations.iteration_disable_selftest(mode) and "--self-test-disable" not in cmd:
+    cmd.append("--self-test-disable")
+
+  proc = subprocess.run(cmd, input=stdin_bytes, cwd=ROOT, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
   out = proc.stdout + proc.stderr
-  log_output(cmd, out)
+  log_output(cmd, out, env)
+
+  note_capped_memskip(proc.returncode, out)
 
   return proc.returncode, out
 
@@ -1239,6 +1484,8 @@ def report(args, mode, target_name, width, c, attack=0):
 
 
 def report_skip(args, mode, target_name, width, reason, attack=0):
+  note_verdict("Skip")
+
   print("%s > Skip : %s" % (context(args, mode, target_name, width, attack), reason))
 
 
@@ -1556,6 +1803,9 @@ def combinator_init_params(mode):
   elif mode == 14100:
     init_min = 0
     min_offset = 3
+  elif mode == 14300:
+    init_min = 0
+    min_offset = 3
   elif mode == 14900:
     init_min = 0
     min_offset = 5
@@ -1619,7 +1869,7 @@ def combinator_single_range(mode):
 
   smin, smax = 1, 8
 
-  if mode in (14000, 14100, 14900, 15400):
+  if mode in (14000, 14100, 14300, 14900, 15400):
     smin, smax = 0, 5
   elif mode == 20510:
     smin = 2
@@ -1899,7 +2149,7 @@ def a3_single_max(mode):
   # test.sh attack_3 single (test.sh): the number of hashes a single-hash run covers. Some
   # modes cap it lower because they carry a minimum password length.
 
-  if mode in (14000, 14100, 14900, 15400):
+  if mode in (14000, 14100, 14300, 14900, 15400):
     return 1
 
   if mode in (2500, 16800, 22000):
@@ -1910,11 +2160,11 @@ def a3_single_max(mode):
 
 def a3_single_mask(mode, word, i):
   # test.sh attack_3 single mask (test.sh): the first i bytes become a '?d' run rewritten to
-  # spell them and the rest of the password trails as literals. 14000 and 14100 hand hashcat the
-  # whole password as a literal mask instead, and 20510 drops the leading groups the mode does not
-  # keep.
+  # spell them and the rest of the password trails as literals. 14000, 14100 and 14300 hand hashcat
+  # the whole password as a literal mask instead, and 20510 drops the leading groups the mode does
+  # not keep.
 
-  if mode in (14000, 14100):
+  if mode in (14000, 14100, 14300):
     return word
 
   if mode == 20510:
@@ -2189,11 +2439,11 @@ def multi_len_params(mode, attack=None):
 
   if mode == 2500:
     min_len = 7
-  elif mode in (14000, 14100, 14900, 15400):
+  elif mode in (14000, 14100, 14300, 14900, 15400, 47000, 47001):
     # The oracle makes one password length only, so every slot is pinned to it, or the hybrid multi
     # runs feed hashcat an empty hash file. The split keeps the masked part to a few bytes: the tail
     # for -a 6 and the head for -a 7.
-    fixed_len = {14000: 8, 14100: 24, 14900: 10, 15400: 32}[mode]
+    fixed_len = {14000: 8, 14100: 24, 14300: 16, 14900: 10, 15400: 32, 47000: 16, 47001: 16}[mode]
     min_len   = 3 if attack == 7 else fixed_len - 5
   elif mode == 16800:
     min_len = 7
@@ -2308,7 +2558,7 @@ def a6_single_params(mode):
 
   if mode == 2500:
     max_i = 6
-  elif mode in (14000, 14100, 14900, 15400):
+  elif mode in (14000, 14100, 14300, 14900, 15400):
     min_i, max_i = 0, 1
   elif mode == 16800:
     max_i = 6
@@ -2369,7 +2619,9 @@ def attack_6_single(r):
 
       write_dict(dict1_a6, dict1_lines + [pass_b[:a6_split]])
 
-      mask = mask_literalize(b"?d" * (len(pass_b) - a6_split), pass_b[a6_split:])
+      # Keep the full mask length, but bound the search to four variable digits per word.
+      tail = pass_b[a6_split:]
+      mask = tail[:-4].replace(b"?", b"??") + mask_literalize(b"?d" * len(tail[-4:]), tail[-4:])
 
       rc, out = run_hashcat(r.opts, r.mode, target, None, attack=6,
                             extra=hybrid_extra([dict1_a6, mask]))
@@ -2526,6 +2778,8 @@ def a7_single_params(mode):
     min_i, max_i, mask_offset = 0, 1, 4
   elif mode == 14100:
     min_i, max_i, mask_offset = 0, 1, 3
+  elif mode == 14300:
+    min_i, max_i, mask_offset = 0, 1, 3
   elif mode == 14900:
     min_i, max_i, mask_offset = 0, 1, 5
   elif mode == 15400:
@@ -2666,7 +2920,7 @@ def a7_multi_max(mode):
     max_i = 8
   elif mode == 8500:
     max_i = 8
-  elif mode in (14000, 14100, 14900, 15400, 16800, 22000):
+  elif mode in (14000, 14100, 14300, 14900, 15400, 16800, 22000):
     max_i = 5
   elif mode in (33501, 33502):
     max_i = 3
@@ -2775,7 +3029,7 @@ def attack_7(r):
 # nothing for a mask on both sides of the word to vary, and 20510 reports a plaintext that is not the
 # candidate it was given. attack_6 and attack_7 already cover these (test.sh).
 
-A12_SKIP = {14000, 14100, 14900, 15400, 20510}
+A12_SKIP = {14000, 14100, 14300, 14900, 15400, 20510}
 
 
 def a12_single_max(mode):
@@ -3086,18 +3340,23 @@ def selftest_write_hash(mode, vhash, vfmt, path):
 
 
 def container_mask_from_password(pw, where):
-  # test.sh container_mask_from_password (test.sh): the password with one digit given up as a
-  # '?d', so the run has ten candidates rather than being handed the answer, every other byte staying
-  # literal. 'first' or 'last' picks which digit; no digit means nothing to search, so hand the
-  # password back as a literal mask.
+  # Replace the first or last digit with '?d', falling back to a lowercase letter
+  # with '?l' when password contains no ASCII digit. This searches multiple candidates
+  # and keeps 'hashcat' from being interpreted as a mask filename.
 
   n = len(pw)
 
   order = range(0, n) if where == "first" else range(n - 1, -1, -1)
 
+  # Prefer a digit to keep the search to ten candidates.
   for i in order:
     if b"0" <= pw[i:i + 1] <= b"9":
       return pw[:i] + b"?d" + pw[i + 1:]
+
+  # With no digit available, use a lowercase letter for 26 candidates.
+  for i in order:
+    if b"a" <= pw[i:i + 1] <= b"z":
+      return pw[:i] + b"?l" + pw[i + 1:]
 
   return pw
 
@@ -3219,10 +3478,12 @@ def container_crack(args, opts, mode, attack, hash_file, width, label, extra, cr
   # the generic -m 14500 while the line still reports the mode selected; report_attack lets VeraCrypt
   # print "Attack 0" while running -a 3, the cosmetic label test.sh happens to use (test.sh).
   if extra is None:
+    report_skip(args, mode, "single", width, "no supported test inputs for %s" % label, attack)
+
     return None
 
   rc, _ = run_hashcat(opts + ["--backend-vector-width", str(width)], crack_mode or mode, hash_file,
-                      None, attack=attack, extra=list(extra))
+                      None, attack=attack, extra=list(extra), generated_hash=False)
   log_result(rc)
 
   e = selftest_status(rc)
@@ -3258,17 +3519,21 @@ def container_luks2(args, mode, attack, width, tmp):
 # test.sh luks_test's per-mode hash+cipher (test.sh): 29511+ each map to one hash+cipher and vary
 # only the cipher mode and key size.
 LUKS1_HASH_CIPHER = {
-  29511: ("sha1", "aes"),      29512: ("sha1", "serpent"),      29513: ("sha1", "twofish"),
-  29521: ("sha256", "aes"),    29522: ("sha256", "serpent"),    29523: ("sha256", "twofish"),
-  29531: ("sha512", "aes"),    29532: ("sha512", "serpent"),    29533: ("sha512", "twofish"),
-  29541: ("ripemd160", "aes"), 29542: ("ripemd160", "serpent"), 29543: ("ripemd160", "twofish"),
+  29511: ("sha1", "aes"),      29512: ("sha1", "serpent"),      29513: ("sha1", "twofish"), 29514: ("sha1", "blowfish"),
+  29521: ("sha256", "aes"),    29522: ("sha256", "serpent"),    29523: ("sha256", "twofish"), 29524: ("sha256", "blowfish"),
+  29531: ("sha512", "aes"),    29532: ("sha512", "serpent"),    29533: ("sha512", "twofish"), 29534: ("sha512", "blowfish"),
+  29541: ("ripemd160", "aes"), 29542: ("ripemd160", "serpent"), 29543: ("ripemd160", "twofish"), 29544: ("ripemd160", "blowfish"),
 }
 
 
-def luks_variants():
+def luks_variants(cipher=None):
   # test.sh's luksMode x luksKeySize double loop with the keysize->mode validity filter (test.sh):
   # 128 is cbc only, 512 is xts only, 256 is any.
   for lmode in ("cbc-essiv", "cbc-plain64", "xts-plain64"):
+    # XTS requires 128-bit blocks, but Blowfish has 64-bit blocks.
+    if cipher == "blowfish" and lmode == "xts-plain64":
+      continue
+
     for ksize in ("128", "256", "512"):
       if ksize == "128" and lmode == "xts-plain64":
         continue
@@ -3285,7 +3550,9 @@ def container_luks1(args, mode, attack, width, tmp):
   luks_hash, luks_cipher = LUKS1_HASH_CIPHER[mode]
   opts = base_opts(args)
 
-  for lmode, ksize in luks_variants():
+  found = False
+
+  for lmode, ksize in luks_variants(luks_cipher):
     name      = "hashcat_%s_%s_%s_%s" % (luks_hash, luks_cipher, lmode, ksize)
     container = os.path.join(LUKS_TESTS_DIR, name + ".luks")
     label     = "Luks-Mode %s-%s-%s-%s" % (luks_hash, luks_cipher, lmode, ksize)
@@ -3293,6 +3560,7 @@ def container_luks1(args, mode, attack, width, tmp):
     if not os.path.isfile(container):
       continue
 
+    found = True
     hash_file = os.path.join(tmp, name + ".hash")
 
     if not container_extract("luks2hashcat.py", container, hash_file):
@@ -3302,12 +3570,16 @@ def container_luks1(args, mode, attack, width, tmp):
     extra = build_container_extra(mode, attack, CONTAINER_PASSWORD, tmp)
     container_crack(args, opts, mode, attack, hash_file, width, label, extra)
 
+  if not found:
+    die("! no LUKS1 containers for mode %d. Run with -g to generate them." % mode)
+
 
 def container_luks_legacy(args, mode, attack, width, tmp):
   # test.sh luks_legacy_test (test.sh): 14600 accepts every hash+cipher, and takes the .luks file
   # directly, with no luks2hashcat.py extraction. That direct-file handling is the 14600-vs-29511+
   # difference.
   opts = base_opts(args)
+  found = False
 
   for luks_hash in ("sha1", "sha256", "sha512", "ripemd160"):
     for luks_cipher in ("aes", "serpent", "twofish"):
@@ -3319,8 +3591,12 @@ def container_luks_legacy(args, mode, attack, width, tmp):
         if not os.path.isfile(container):
           continue
 
+        found = True
         extra = build_container_extra(mode, attack, CONTAINER_PASSWORD, tmp)
         container_crack(args, opts, mode, attack, container, width, label, extra)
+
+  if not found:
+    die("! no LUKS1 containers for mode %d. Download the LUKS1 test fixtures." % mode)
 
 
 # TrueCrypt (62xx and 293xx). Like VeraCrypt below, the family ports as data rather than a case
@@ -3404,6 +3680,12 @@ def container_veracrypt(args, mode, width, tmp):
   # options. Invalid hash+cipher pairs have no file and are skipped, as test.sh does.
   opts = base_opts(args)
 
+  mask = CONTAINER_MASK_MID
+
+  if args.generate:
+    _, password = veracrypt_generation_parameters()
+    mask = container_mask_from_password(password, "first")
+
   s = "%05d" % mode
   hfun = VC_HASH_DIGIT.get(int(s[3]))
 
@@ -3449,7 +3731,7 @@ def container_veracrypt(args, mode, width, tmp):
         continue
 
     container_crack(args, opts + pim_opts, mode, 3, hash_arg, width, "Cipher %s" % cascade,
-                    [CONTAINER_MASK_MID], report_attack=0)
+                    [mask], report_attack=0)
 
 
 # test.sh cryptoloop_test (test.sh): 145HC, H the hash digit and C the cipher digit; every mode is
@@ -3560,6 +3842,7 @@ def gen_record(mode, kind, reason):
 
 
 def gen_skip(mode, reason):
+  note_verdict("Skip")
   gen_record(mode, "Skip", reason)
 
 
@@ -3568,10 +3851,6 @@ def gen_note(mode, reason):
 
 
 def gen_error(mode, reason):
-  # An Error is a real failure, not a tool that is merely absent: an extractor that produced no hash
-  # for a container it was handed, say. Count it as a failing verdict here, not in gen_record, so a
-  # -g run that generated nothing exits non-zero while gen_skip and gen_note (a missing tool, a note)
-  # stay out of the tally.
   note_verdict("Error")
   gen_record(mode, "Error", reason)
 
@@ -3725,6 +4004,17 @@ def vc_encryption_name(cascade):
   return "-".join(parts)
 
 
+def veracrypt_generation_parameters():
+  password = CONTAINER_PASSWORD.decode("utf-8")
+  pim = 1 if test_iterations.iteration_reduction_requested() else 0
+
+  if pim == 1:
+    # VeraCrypt permits PIM 1 only with passwords of at least 20 characters.
+    password = password.ljust(20, "0")
+
+  return pim, password.encode("utf-8")
+
+
 def veracrypt_generate(mode, vc_hash, cascade, out_file):
   # test.sh veracrypt_generate: build the volume with the veracrypt console binary, as the user. 1.26
   # dropped RIPEMD-160 for new volumes, so those need VERACRYPT_BIN pointed at a 1.25.9 or older build.
@@ -3743,11 +4033,16 @@ def veracrypt_generate(mode, vc_hash, cascade, out_file):
   if os.path.exists(out_file):
     os.remove(out_file)
 
+  pim, password = veracrypt_generation_parameters()
+
+  if pim > 0:
+    print("[ test.py ] [ Type %d ] > Generated VeraCrypt cost: PIM=%d" % (mode, pim))
+
   # 1 MiB is over VeraCrypt's minimum and keeps generation to a moment; hashcat only reads the header.
   gen_run([vbin, "--text", "--create", out_file, "--size=1M",
-           "--password=%s" % CONTAINER_PASSWORD.decode("utf-8"), "--volume-type=normal",
+           "--password=%s" % password.decode("utf-8"), "--volume-type=normal",
            "--encryption=%s" % encryption, "--hash=%s" % vc_hash, "--filesystem=none",
-           "--pim=0", "--keyfiles=", "--random-source=/dev/urandom", "--non-interactive"])
+           "--pim=%d" % pim, "--keyfiles=", "--random-source=/dev/urandom", "--non-interactive"])
 
   if not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
     if os.path.exists(out_file):
@@ -3898,9 +4193,12 @@ def luks1_generate(mode, luks_hash, luks_cipher, lmode, ksize, out_file):
   return True
 
 
+def luks2_generation_memory():
+  return 32 if test_iterations.iteration_reduction_requested() else 16384
+
+
 def luks2_generate(mode, lmode, ksize, out_file):
-  # test.sh luks2_generate: the smallest argon2id 34100 is still itself at (t=4, m=16 MiB, p=1), the
-  # shape of the container hashcat.net ships. Opening and formatting the payload needs root, as LUKS1.
+  # Opening and formatting the payload needs root, as LUKS1.
   cryptsetup = _tool("CRYPTSETUP_BIN", "cryptsetup")
 
   if not _have(cryptsetup):
@@ -3917,10 +4215,14 @@ def luks2_generate(mode, lmode, ksize, out_file):
   with open(out_file, "wb") as fh:
     fh.truncate(48 * 1024 * 1024)
 
+  memory = luks2_generation_memory()
+
+  print("[ test.py ] [ Type %d ] > Generated LUKS2 cost: t=4, m=%d KiB, p=1" % (mode, memory))
+
   rc, _ = gen_run([cryptsetup, "luksFormat", "--batch-mode", "--type", "luks2",
                    "--cipher", "aes-%s" % chain, "--key-size", ksize, "--hash", "sha256",
                    "--pbkdf", "argon2id", "--pbkdf-force-iterations", "4",
-                   "--pbkdf-memory", "16384", "--pbkdf-parallel", "1", out_file],
+                   "--pbkdf-memory", str(memory), "--pbkdf-parallel", "1", out_file],
                   stdin=CONTAINER_PASSWORD + b"\n", sudo=True)
 
   if rc != 0:
@@ -3953,7 +4255,8 @@ def generate_containers(args, mode, tmp):
     os.makedirs(LUKS2_TESTS_DIR, exist_ok=True)
 
     for lmode, ksize in luks_variants():
-      out = os.path.join(LUKS2_TESTS_DIR, "luks2-aes-argon2id-t4-m16-p1-%s-%s.img" % (lmode, ksize))
+      memory = "32KiB" if test_iterations.iteration_reduction_requested() else "16"
+      out = os.path.join(LUKS2_TESTS_DIR, "luks2-aes-argon2id-t4-m%s-p1-%s-%s.img" % (memory, lmode, ksize))
 
       if not os.path.exists(out):
         luks2_generate(mode, lmode, ksize, out)
@@ -3964,7 +4267,7 @@ def generate_containers(args, mode, tmp):
     os.makedirs(LUKS_TESTS_DIR, exist_ok=True)
     luks_hash, luks_cipher = LUKS1_HASH_CIPHER[mode]
 
-    for lmode, ksize in luks_variants():
+    for lmode, ksize in luks_variants(luks_cipher):
       name = "hashcat_%s_%s_%s_%s" % (luks_hash, luks_cipher, lmode, ksize)
       out  = os.path.join(LUKS_TESTS_DIR, name + ".luks")
 
@@ -4015,7 +4318,9 @@ def generate_containers(args, mode, tmp):
       return
 
     for cascade in VC_CASCADES.get(int(s[4]), {}).values():
-      out = os.path.join(VC_TESTS_DIR, "hashcat_%s_%s.vc" % (hfun, cascade))
+      pim, _ = veracrypt_generation_parameters()
+      suffix = "_pim%d" % pim if pim > 0 else ""
+      out = os.path.join(VC_TESTS_DIR, "hashcat_%s_%s%s.vc" % (hfun, cascade, suffix))
 
       if not os.path.exists(out):
         veracrypt_generate(mode, hfun, cascade, out)
@@ -4547,15 +4852,16 @@ MINIMAL_MODES = [0, 100, 110, 400, 500, 2600, 3000, 3200, 6211, 11600, 12500, 13
 def selftest_status(rc):
   # test.sh status() as container_run_and_report calls it (test.sh): bucket the raw hashcat
   # exit code. Unlike the oracle attacks there is no cracked-but-not-matched rewrite, because the
-  # self-test path checks the exit code alone, not the output. A code outside the known set, a crash
-  # or a failed self-test among them, is a hard error, as classify() counts it.
+  # self-test path checks the exit code alone, not the output. A code outside the known set, a crash,
+  # a failed self-test or a kernel that does not build among them, is a hard error, as classify()
+  # counts it.
 
   e = {"ce": 0, "rs": 0, "to": 0, "nf": 0, "nm": 0, "err": 0}
 
   if rc == 0:
     return e
 
-  if rc == 30 or 246 <= rc <= 253:
+  if runtime_skip(rc) == True:
     e["rs"] += 1
   elif rc == 1:
     e["nf"] += 1
@@ -4606,17 +4912,19 @@ def selftest_line(ctx, v, e):
   return line
 
 
-def selftest_context(args, mode, attack, width_label):
+def selftest_context(args, mode, attack, width_label, generated=False):
   # Like context() but for the self-test line: it always says single, carries the width as a label so
   # the sweep can pass "default", and ends with the ", self-test vector" tag container_run_and_report
   # adds (test.sh).
 
   dev = device_for(args, mode)
 
+  vector_label = "generated test vector" if generated else "self-test vector"
+
   return ("[ test.py ] [ Type %d, Attack %d, Mode single, Device-Type %s, Kernel-Type %s, "
-          "Vector-Width %s, self-test vector ]"
+          "Vector-Width %s, %s ]"
           % (mode, attack, DEVICE_LABEL.get(dev, dev),
-             "Pure" if args.pure else "Optimized", width_label))
+             "Pure" if args.pure else "Optimized", width_label, vector_label))
 
 
 def selftest_vector_test(args, opts, mode, attack, width_label, tmp):
@@ -4634,20 +4942,50 @@ def selftest_vector_test(args, opts, mode, attack, width_label, tmp):
 
   lines = []
 
+  generated_vector = False
+  full_reason = None
   vector = selftest_vector_read(mode)
 
   if vector is None:
     lines.append("[ test.py ] [ Type %d ] > Skip : no self-test vector published by --hash-info"
                  % mode)
+    note_verdict("Skip")
 
     return lines
 
   vhash, vpass, vfmt, deprecated = vector
 
+  if test_iterations.iteration_reduction_enabled(mode):
+    env = dict(os.environ)
+    env["IS_OPTIMIZED"] = "0"
+    proc = subprocess.run([sys.executable, RUNNER, "selftest_hash", str(mode)], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    if proc.returncode not in (0, 3):
+      lines.append("[ test.py ] [ Type %d ] > Error : reduced-iteration oracle failed: %s"
+                   % (mode, proc.stderr.decode("utf-8", "replace").strip()))
+      note_verdict("Error")
+
+      return lines
+
+    if proc.returncode == 3:
+      full_reason = "Python oracle dependency unavailable: %s" % proc.stderr.decode("utf-8", "replace").strip().replace("\n", " ")
+    else:
+      generated = json.loads(proc.stdout)
+      generated_vector = True
+      vhash = generated["hash"].encode("utf-8")
+      vpass = bytes.fromhex(generated["password_hex"])
+
+      if "binary file only" in vfmt:
+        vhash = decode_hashfile(mode, generated["hash"]).hex().encode("ascii")
+
+  report_iterations(mode, full_reason)
+
   hash_file = os.path.join(tmp, "%d_selftest.hash" % mode)
 
   if vfmt == "N/A":
     lines.append("[ test.py ] [ Type %d ] > Skip : mode has no example hash to crack" % mode)
+    note_verdict("Skip")
 
     return lines
 
@@ -4663,6 +5001,9 @@ def selftest_vector_test(args, opts, mode, attack, width_label, tmp):
   extra = build_container_extra(mode, attack, vpass, tmp)
 
   if extra is None:
+    lines.append("[ test.py ] [ Type %d ] > Skip : no supported attack for the self-test vector" % mode)
+    note_verdict("Skip")
+
     return lines
 
   if deprecated:
@@ -4674,14 +5015,15 @@ def selftest_vector_test(args, opts, mode, attack, width_label, tmp):
 
   extra = extra + ["--self-test-disable"]
 
-  rc, _ = run_hashcat(opts, mode, hash_file, None, attack=attack, extra=extra)
+  rc, _ = run_hashcat(opts, mode, hash_file, None, attack=attack, extra=extra,
+                      generated_hash=generated_vector)
 
   log_result(rc)
 
   e   = selftest_status(rc)
   msg = selftest_verdict(e)
 
-  lines.append(selftest_line(selftest_context(args, mode, attack, width_label), msg, e))
+  lines.append(selftest_line(selftest_context(args, mode, attack, width_label, generated_vector), msg, e))
   note_verdict(msg)
 
   return lines
@@ -4714,6 +5056,9 @@ def selftest_opts(args):
     opts.append("-O")
 
   opts += ["--runtime", str(SELFTEST_RUNTIME), "-D", args.device]
+
+  if args.kernel_accel:
+    opts += ["--kernel-accel", str(args.kernel_accel)]
 
   if args.backend_devices:
     opts += ["--backend-devices", args.backend_devices]
@@ -4803,7 +5148,7 @@ def selftest_vector_sweep(args):
   sweep_na    = ""
 
   if not args.selftest_child:
-    print("[ test.py ] > Cracking every hash-mode's own self-test vector")
+    print("[ test.py ] > Cracking one test vector per hash-mode")
 
   with work_dir("test_py_") as tmp:
     for sweep_mode in sweep_modes:
@@ -4815,13 +5160,17 @@ def selftest_vector_sweep(args):
       for line in out_lines:
         print(line)
 
+      text = "\n".join(out_lines)
+
       if sweep_mode in NO_SELFTEST:
-        sweep_na += "%d " % sweep_mode
+        if "> Fault :" in text:
+          sweep_fault += "%d " % sweep_mode
+        else:
+          sweep_na += "%d " % sweep_mode
+
         continue
 
       sweep_total += 1
-
-      text = "\n".join(out_lines)
 
       # test.sh buckets on the captured output. Its SKIPPED_LIST check for a skipped mode always
       # falls through to "did not crack", because selftest_vector_test runs in a $(...) subshell and
@@ -4842,12 +5191,28 @@ def selftest_vector_sweep(args):
   if not args.selftest_child:
     selftest_print_summary(sweep_ok, sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault)
 
-  return 1 if (sweep_bad or sweep_fault) else 0
+  rc = selftest_sweep_rc(sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault)
+
+  return rc
+
+
+def selftest_sweep_rc(sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault):
+  # A mode that did not crack, failed or hit --runtime fails the sweep. A NO_SELFTEST mode that ran
+  # without a fault has nothing to check, so it fails nothing, as a kernel skip fails nothing in
+  # tests_status. A sweep that reached no mode at all fails.
+
+  if (sweep_bad != "") or (sweep_fault != "") or (sweep_slow != ""):
+    return 1
+
+  if (sweep_total == 0) and (sweep_na == ""):
+    return 1
+
+  return 0
 
 
 def selftest_print_summary(sweep_ok, sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault):
   print("")
-  print("[ test.py ] > %d/%d hash-modes cracked their own self-test vector"
+  print("[ test.py ] > %d/%d hash-modes cracked their test vector"
         % (sweep_ok, sweep_total))
 
   if sweep_slow:
@@ -4879,6 +5244,8 @@ def run_parallel_selftest(args):
   lo, hi, all_modes = sweep_range(args.mode)
   selected = [m for m in sweep_modes if all_modes or (lo <= m <= hi)]
 
+  export_worker_mem_shares(args, min(args.jobs, len(selected)))
+
   base = [sys.executable, os.path.abspath(__file__), "-S", "--selftest-child",
           "-D", args.device]
 
@@ -4894,7 +5261,7 @@ def run_parallel_selftest(args):
     proc = subprocess.run(base + ["-m", str(mode)],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    return proc.stdout
+    return proc.returncode, proc.stdout
 
   sweep_total = 0
   sweep_ok    = 0
@@ -4903,38 +5270,88 @@ def run_parallel_selftest(args):
   sweep_bad   = ""
   sweep_fault = ""
 
-  print("[ test.py ] > Cracking every hash-mode's own self-test vector")
+  print("[ test.py ] > Cracking one test vector per hash-mode")
 
-  with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-    for mode, out in zip(selected, pool.map(run_one, selected)):
-      sys.stdout.buffer.write(out)
-      sys.stdout.buffer.flush()
+  # One mode's output printed and counted. A deferred mode goes through this after its re-run, so
+  # the counting is written once and the capped attempt is not counted at all.
 
-      if mode in NO_SELFTEST:
-        sweep_na += "%d " % mode
-        continue
+  def tally(mode, rc, out):
+    nonlocal sweep_total, sweep_ok, sweep_slow, sweep_na, sweep_bad, sweep_fault
 
-      sweep_total += 1
-      record("modes")
+    sys.stdout.buffer.write(out)
+    sys.stdout.buffer.flush()
 
-      text = out.decode("utf-8", "replace")
+    text = out.decode("utf-8", "replace")
 
-      if "> OK :" in text:
-        sweep_ok += 1
-        record("OK")
-      elif "> Warning :" in text:
-        sweep_slow += "%d " % mode
-        record("Warning")
-      elif "> Fault :" in text:
+    # A NO_SELFTEST worker exits 0 unless hashcat or the worker itself failed.
+
+    if mode in NO_SELFTEST:
+      if (rc != 0) or ("> Fault :" in text):
         sweep_fault += "%d " % mode
         record("Fault")
       else:
-        sweep_bad += "%d " % mode
-        record("not-OK")
+        sweep_na += "%d " % mode
+
+      return
+
+    sweep_total += 1
+    record("modes")
+
+    # The verdict line decides, as in the serial sweep, so a vector that did not crack is listed as
+    # one even though its worker exits 1 for it. A worker that printed no verdict, or an OK and then
+    # failed, is a fault of its own.
+
+    if "> Warning :" in text:
+      sweep_slow += "%d " % mode
+      record("Warning")
+    elif "> Fault :" in text:
+      sweep_fault += "%d " % mode
+      record("Fault")
+    elif ("> OK :" in text) and (rc == 0):
+      sweep_ok += 1
+      record("OK")
+    elif re.search(r"> (Error|Compare Error|Skip) :", text) is not None:
+      sweep_bad += "%d " % mode
+      record("not-OK")
+    else:
+      sweep_fault += "%d " % mode
+      record("Fault")
+
+  retry = []
+
+  with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    for mode, (prc, out) in zip(selected, pool.map(run_one, selected)):
+      if prc == MEMSKIP_RC:
+        # Squeezed by its share of the card. Its output is left out and the mode is re-run below,
+        # once the workers that squeezed it have finished.
+        retry.append(mode)
+
+        continue
+
+      tally(mode, prc, out)
+
+  if retry:
+    # One at a time with both shares removed, the same answer run_parallel gives. A mode that needs
+    # more than the whole card runs out again, now with nothing capping it.
+
+    nocap = {k: v for k, v in os.environ.items()
+             if k not in ("HASHCAT_DEVICE_MEM_LIMIT", "HASHCAT_HOST_MEM_LIMIT")}
+
+    print("[ test.py ] > re-running %d memory-capped skip(s) without the cap: %s"
+          % (len(retry), " ".join(str(m) for m in retry)))
+    sys.stdout.flush()
+
+    for mode in retry:
+      proc = subprocess.run(base + ["-m", str(mode)], env=nocap,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+      tally(mode, proc.returncode, proc.stdout)
 
   selftest_print_summary(sweep_ok, sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault)
 
-  return 1 if (sweep_bad or sweep_fault) else 0
+  rc = selftest_sweep_rc(sweep_total, sweep_slow, sweep_na, sweep_bad, sweep_fault)
+
+  return rc
 
 
 def widths_for(spec):
@@ -4967,6 +5384,9 @@ def base_opts(args):
     opts.append("-O")
 
   opts += ["--runtime", str(RUNTIME), "-D", args.device]
+
+  if args.kernel_accel:
+    opts += ["--kernel-accel", str(args.kernel_accel)]
 
   # -d pins the run to those backend devices: the ones the user named, or the single card the depth -j
   # split gives each worker. -D stays as the type, which a pinned device already is.
@@ -5011,13 +5431,13 @@ def run_stdout_roundtrip(args, tmp):
   if args.force:
     cmd.append("--force")
 
-  got = subprocess.run(cmd + [wfile], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-  got_lines = got.splitlines()
+  proc = subprocess.run(cmd + [wfile], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+  got_lines = proc.stdout.splitlines()
 
   cnt = len(words)
   nf  = sum(1 for i, w in enumerate(words) if i >= len(got_lines) or got_lines[i] != w)
 
-  msg = "OK" if (nf == 0 and cnt > 0) else "Error"
+  msg = "OK" if (nf == 0 and cnt > 0 and proc.returncode == 0) else "Error"
 
   print("[ test.py ] [ Type %d, STDOUT round-trip ] > %s : %d/%d not found, 0/%d not matched, "
         "0/%d timeout, 0/%d skipped" % (STDOUT_MODE, msg, nf, cnt, cnt, cnt, cnt))
@@ -5042,11 +5462,11 @@ EDGE_RUNTIME    = 270
 
 EDGE_SKIP_MODES = {2000}
 
-# 14000/14100/31500/31600 crack a plaintext other than the one the hash was made from, and
+# 14000/14100/14300/31500/31600 crack a plaintext other than the one the hash was made from, and
 # 22000/22001 write the handshake parts rather than hash and plaintext, so their outfile cannot be
 # compared to what the oracle generated (test_edge.sh SKIP_OUT_MATCH_HASH_TYPES).
 
-EDGE_SKIP_OUT_MATCH = {14000, 14100, 22000, 22001, 31500, 31600}
+EDGE_SKIP_OUT_MATCH = {14000, 14100, 14300, 22000, 22001, 31500, 31600}
 
 # 1500 prints a recovered byte above 0x7f with its top bit cleared wherever that leaves it printable
 # (module_build_plain_postprocess). DES ignores that bit, so the printed password is another spelling
@@ -5054,7 +5474,17 @@ EDGE_SKIP_OUT_MATCH = {14000, 14100, 22000, 22001, 31500, 31600}
 # rather than compared literally.
 
 # 36901 prints the diversified key rather than the five-byte candidate index.
-EDGE_VERIFY_OUT = {1500, 36901}
+
+# 37902 and 37903 fill a single 64 byte password block, so every password that shares its first 32
+# characters derives the same key and opens the same container. A mask or a hybrid attack finds one
+# of those rather than the one the oracle generated, which is a correct password either way, so the
+# outfile goes through the module's verify instead of a literal compare.
+
+# 35900 reads only as many characters of the Hashids salt as its shuffles take, one fewer than the
+# alphabet holds, so the noise words that differ only past those all produce the same hashid.
+
+# 37400 stores only one byte of the second DES block for a nine-byte password, so valid cracks can differ.
+EDGE_VERIFY_OUT = {1500, 35900, 36901, 37400, 37902, 37903}
 
 # The modes whose -HH says same-salt is "Not" allowed but that the suite runs with a shared salt
 # anyway (test_edge.sh SKIP_SAME_SALT_HASH_TYPES, the active list).
@@ -5081,7 +5511,7 @@ def edge_run(opts, mode, target, stdin_bytes, attack, extra):
   # Like run_hashcat, but every argument is bytes, because an edge hash, salt or mask can carry a
   # byte that is not valid ASCII and subprocess will not mix str and bytes in one argv.
 
-  global LAST_CMD, LAST_STDIN
+  global LAST_CMD, LAST_STDIN, LAST_ENV
 
   argv = [os.fsencode(BIN)]
   argv += [edge_as_bytes(o) for o in with_bridge_opts(opts, mode)]
@@ -5089,16 +5519,26 @@ def edge_run(opts, mode, target, stdin_bytes, attack, extra):
   argv += [b"-a", str(attack).encode("ascii"), b"-m", str(mode).encode("ascii")]
   argv += [edge_as_bytes(target)]
   argv += [edge_as_bytes(x) for x in extra]
+  argv += [edge_as_bytes(x) for x in iteration_kernel_opts(mode, argv[1:])]
 
   LAST_CMD = argv
   LAST_STDIN = stdin_bytes
 
-  proc = subprocess.run(argv, input=stdin_bytes, cwd=ROOT,
+  env = test_iterations.iteration_environment(mode)
+  LAST_ENV = env
+
+  # Preserve generated hash forms that the mode encoder cannot reproduce.
+  if test_iterations.iteration_copy_hash(mode) and b"--hash-copy" not in argv:
+    argv.append(b"--hash-copy")
+
+  proc = subprocess.run(argv, input=stdin_bytes, cwd=ROOT, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
   out = proc.stdout + proc.stderr
 
-  log_output(argv, out)
+  log_output(argv, out, env)
+
+  note_capped_memskip(proc.returncode, out)
 
   return proc.returncode, out
 
@@ -5128,6 +5568,22 @@ def edge_strip_userpw(data):
   # mode that appends a note to the plaintext line still matches. Applied per line here.
 
   return re.sub(rb"    \(user password[^\n]*", b"", data)
+
+
+def edge_hash_line(mode, dig):
+  # A LUKS_MODES oracle prints the path of a hash file. hashcat reads the hash out of that file and
+  # writes the hash, not the path, to the outfile, so the compare needs the line the file holds.
+
+  if (mode in LUKS_MODES) == False:
+    return dig
+
+  try:
+    with open(dig, "rb") as fh:
+      line = fh.read().rstrip(b"\r\n")
+  except OSError:
+    return dig
+
+  return line
 
 
 def edge_out_verifies(mode, raw, hashes, tmp):
@@ -5213,14 +5669,19 @@ def edge_build_ruleset(ruleset, context_lines):
   _w(os.path.join(ruleset, "Context", "1.txt"), b"".join(l + b"\n" for l in context_lines))
 
 
-def edge_oracle(mode, attack, optimized):
+def edge_oracle(mode, attack, optimized, association_groups=False):
   # The edge vectors for one mode, attack and kernel family, from the same engine test_edge.sh's
   # run_oracle uses. Each line is mode,attack,optimized,word_len,salt_len,word_hex,salt_hex,hash_hex;
   # the fields are hex so a comma or quote in the value never splits the line.
+  report_iterations(mode)
 
-  proc = subprocess.run([sys.executable, RUNNER, "edge", str(mode), str(attack),
-                         "1" if optimized else "0"],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+  cmd = [sys.executable, RUNNER, "edge", str(mode), str(attack), "1" if optimized else "0"]
+
+  # Association vectors are grouped on iteration count, as mixing them isn't allowed.
+  if attack == 9 and association_groups:
+    cmd.append("--association-groups")
+
+  proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
   vectors = []
 
@@ -5228,26 +5689,33 @@ def edge_oracle(mode, attack, optimized):
     if not line:
       continue
 
-    fields = line.split(b",", 7)
+    fields = line.split(b",")
 
-    if len(fields) < 8:
-      continue
+    # The ninth field is optional and names the association group.
+    if len(fields) not in (8, 9):
+      return [], 1
 
     try:
+      # Reject vectors from a different mode, attack, or kernel family.
+      if (int(fields[0]) != mode or int(fields[1]) != attack or
+          int(fields[2]) != (1 if optimized else 0)):
+        return [], 1
+
       word_len = int(fields[3])
       salt_len = int(fields[4])
-    except ValueError:
-      continue
+      group = int(fields[8]) if len(fields) == 9 else 0
 
-    # bytes.fromhex of an empty field is b"". The rstrip mirrors the way test_edge.sh reads each
-    # field through a command substitution, which strips a value's trailing newlines.
+      # bytes.fromhex of an empty field is b"". The rstrip mirrors the way test_edge.sh reads each
+      # field through a command substitution, which strips a value's trailing newlines.
 
-    word = bytes.fromhex(fields[5].decode("ascii")).rstrip(b"\n") if fields[5] else b""
-    salt = bytes.fromhex(fields[6].decode("ascii")).rstrip(b"\n") if fields[6] else b""
-    dig  = bytes.fromhex(fields[7].decode("ascii")).rstrip(b"\n") if fields[7] else b""
+      word = bytes.fromhex(fields[5].decode("ascii")).rstrip(b"\n") if fields[5] else b""
+      salt = bytes.fromhex(fields[6].decode("ascii")).rstrip(b"\n") if fields[6] else b""
+      dig  = bytes.fromhex(fields[7].decode("ascii")).rstrip(b"\n") if fields[7] else b""
+    except (ValueError, UnicodeDecodeError):
+      return [], 1
 
     vectors.append({"word_len": word_len, "salt_len": salt_len,
-                    "word": word, "salt": salt, "hash": dig})
+                    "word": word, "salt": salt, "hash": dig, "association_group": group})
 
   return vectors, proc.returncode
 
@@ -5446,7 +5914,12 @@ def edge_single_cmd(ctx, word, word_len, i, tmp):
     f2  = pfx + ".2.word"
 
     _w(f1, word[:off] + b"\n")
-    _w(f2, word[off:] + b"\n")
+
+    # dict2 gets the tail twice so it is longer than dict1 (one head): a swap-capable mode then takes
+    # dict2 as the base and assembles the candidate in BASE_RIGHT order, which the equal-length split
+    # never reaches. Both lines are the same tail, so the only candidate is still the whole word and
+    # the expected crack is unchanged; a mode that cannot swap is unaffected.
+    _w(f2, word[off:] + b"\n" + word[off:] + b"\n")
 
     return [f1, f2], None
 
@@ -5546,7 +6019,7 @@ def edge_single(ctx, width, opts, outfile, vectors, tmp):
       hash_out = target
     else:
       target   = dig
-      hash_out = dig
+      hash_out = edge_hash_line(ctx.mode, dig)
 
     extra, stdin = edge_single_cmd(ctx, word, word_len, i, tmp)
 
@@ -5560,17 +6033,14 @@ def edge_single(ctx, width, opts, outfile, vectors, tmp):
     cells += 1
 
     if rc != 0:
-      if rc == 252:
-        break
-
       errors += 1
 
       log_result(rc)
 
-      print("[ test.py edge ] !> error (%d) Type %d, Attack %d, Kernel %s, Vector %d, Test %d, single"
-            % (rc, ctx.mode, ctx.attack, ctx.ktype, width, i))
+      print("[ test.py edge ] !> error (%d) Type %d, Attack %d, Kernel %s, Vector %d, Test %d, single: %s"
+            % (rc, ctx.mode, ctx.attack, ctx.ktype, width, i, reason_for(rc)))
 
-      if rc == 250:
+      if rc in (250, 252):
         break
 
       continue
@@ -5692,7 +6162,29 @@ def edge_multi_cmd(ctx, selected, width, tmp):
   return [], None
 
 
+# Run each vector group as a separate multi-target check.
 def edge_multi(ctx, width, opts, outfile, vectors, tmp):
+  groups = {}
+
+  for vector in vectors:
+    groups.setdefault(vector.get("association_group", 0), []).append(vector)
+
+  errors = 0
+  cells = 0
+  stop = False
+
+  for group in groups.values():
+    e, c, stop = edge_multi_group(ctx, width, opts, outfile, group, tmp)
+    errors += e
+    cells += c
+
+    if stop:
+      break
+
+  return errors, cells, stop
+
+
+def edge_multi_group(ctx, width, opts, outfile, vectors, tmp):
   mode   = ctx.mode
   attack = ctx.attack
   hh     = ctx.hh
@@ -5773,11 +6265,13 @@ def edge_multi(ctx, width, opts, outfile, vectors, tmp):
   hlines = []
 
   for word, word_len, word_compare, dig in selected:
-    hlines.append(dig)
+    line = edge_hash_line(mode, dig)
+
+    hlines.append(line)
 
     wline = word_compare if (use_compare and word_compare is not None) else word
 
-    hcout.append(dig + b":" + wline)
+    hcout.append(line + b":" + wline)
 
   _w(hash_in, b"".join(h + b"\n" for h in hlines))
 
@@ -5791,21 +6285,12 @@ def edge_multi(ctx, width, opts, outfile, vectors, tmp):
   rc, out = edge_run(opts, mode, hash_in, stdin, attack, extra)
 
   if rc != 0:
-    if rc == 252:
-      return 0, 1, True
-
-    # -a 9 wants one iteration count across the whole set; a mixed set is the attack saying what it
-    # takes, not a defect (test_edge.sh).
-
-    if attack == 9 and b"Mixed iteration counts are not supported" in out:
-      return 0, 1, False
-
     log_result(rc)
 
-    print("[ test.py edge ] !> error (%d) Type %d, Attack %d, Kernel %s, Vector %d, multi"
-          % (rc, mode, attack, ctx.ktype, width))
+    print("[ test.py edge ] !> error (%d) Type %d, Attack %d, Kernel %s, Vector %d, multi: %s"
+          % (rc, mode, attack, ctx.ktype, width, reason_for(rc)))
 
-    return 1, 1, rc == 250
+    return 1, 1, rc in (250, 252)
 
   if mode in EDGE_SKIP_OUT_MATCH or ctx.keep_guessing:
     return 0, 1, False
@@ -5866,6 +6351,9 @@ def edge_process_mode(args, mode, cfg, tmp):
     if mode in MASK_ONLY_MODES and attack != 3:
       continue
 
+    if mode in NO_ASSOCIATION_MODES and attack == 9:
+      continue
+
     kernel_types = hh["kernel_types"]
 
     # No kernel family means nothing to test; test_edge.sh counts that as an error rather than a
@@ -5903,12 +6391,27 @@ def edge_process_mode(args, mode, cfg, tmp):
           if attack not in EDGE_WHOLE_WORD and cfg["all_scope"] and mode != 400:
             continue
 
-      vectors, _ = edge_oracle(mode, attack, optimized)
+      vector_sets = {}
+      oracle_cache = {}
 
-      if not vectors or not vectors[0]["hash"]:
-        print("[ test.py edge ] !> error Type %d: empty test vectors" % mode)
+      for target in cfg["targets"]:
+        grouped = attack == 9 and target == 1
 
-        errors += 1
+        if grouped not in oracle_cache:
+          oracle_cache[grouped] = edge_oracle(mode, attack, optimized, association_groups=grouped)
+
+        vectors, oracle_rc = oracle_cache[grouped]
+
+        if oracle_rc != 0 or not vectors or not all(vector["hash"] for vector in vectors):
+          print("[ test.py edge ] !> error Type %d: oracle failed or returned invalid vectors (rc=%d)" % (mode, oracle_rc))
+
+          errors += 1
+
+          break
+
+        vector_sets[target] = vectors
+
+      if len(vector_sets) != len(cfg["targets"]):
 
         break
 
@@ -5916,17 +6419,23 @@ def edge_process_mode(args, mode, cfg, tmp):
                     pt_hex, pt_base58, hexify_plain, no_salt, keep_guess)
 
       for width in cfg["widths"]:
+        # A -j worker that ran out of its memory share is re-run whole without the cap, so the rest of
+        # this attempt would only be thrown away.
+
+        if (args.edge_child == True) and (CAPPED_MEM_SKIP == True):
+          return errors, cells
+
         outfile = os.path.join(tmp, "edge_%d_%s_%d_%d.outfile" % (mode, ktype, attack, width))
         opts    = edge_opts(args, optimized, width, pt_hex, outfile)
 
         if 0 in cfg["targets"]:
-          e, c = edge_single(ctx, width, opts, outfile, vectors, tmp)
+          e, c = edge_single(ctx, width, opts, outfile, vector_sets[0], tmp)
 
           errors += e
           cells  += c
 
         if 1 in cfg["targets"]:
-          e, c, stop = edge_multi(ctx, width, opts, outfile, vectors, tmp)
+          e, c, stop = edge_multi(ctx, width, opts, outfile, vector_sets[1], tmp)
 
           errors += e
           cells  += c
@@ -5947,6 +6456,9 @@ def edge_opts(args, optimized, width, pt_hex, outfile):
 
   opts += ISOLATION
   opts += ["-D", args.device, "--runtime", str(EDGE_RUNTIME), "--self-test-disable"]
+
+  if args.kernel_accel:
+    opts += ["--kernel-accel", str(args.kernel_accel)]
 
   if args.backend_devices:
     opts += ["--backend-devices", args.backend_devices]
@@ -6081,6 +6593,8 @@ def run_parallel_edge(args, modes, all_scope):
   # Each child is a plain single-mode --edge run, so setup_isolation() gives it a private cache and
   # session. The child prints only its per-mode line; the total is summed and printed here.
 
+  export_worker_mem_shares(args, min(args.jobs, len(modes)))
+
   base = [sys.executable, os.path.abspath(__file__), "--edge", "--edge-child",
           "-a", args.attack, "-t", args.target, "-D", args.device,
           "-V", args.vector, "-K", args.kernel, "-A", args.attack_exec]
@@ -6100,25 +6614,65 @@ def run_parallel_edge(args, modes, all_scope):
     proc = subprocess.run(base + ["-m", str(mode)],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    return proc.stdout
+    return proc.returncode, proc.stdout
 
   total = 0
 
+  # One mode's output printed and counted. A deferred mode goes through this after its re-run, so
+  # the counting is written once and the capped attempt is not counted at all.
+
+  def tally(prc, out):
+    nonlocal total
+
+    sys.stdout.buffer.write(out)
+    sys.stdout.buffer.flush()
+
+    record("modes")
+
+    summaries = list(re.finditer(rb"> (\d+) errors,", out))
+    worker_errors = sum(int(m.group(1)) for m in summaries)
+
+    if ((prc != 0) or (len(summaries) == 0)) and (worker_errors == 0):
+      worker_errors = 1
+      print("[ test.py edge ] !> worker failed or returned no summary (rc=%d)" % prc)
+
+    total += worker_errors
+
+    PROGRESS["errors"] = total
+
+  retry = []
+
   with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-    for out in pool.map(run_one, modes):
-      sys.stdout.buffer.write(out)
-      sys.stdout.buffer.flush()
+    for mode, (prc, out) in zip(modes, pool.map(run_one, modes)):
+      if prc == MEMSKIP_RC:
+        # Squeezed by its share of the card. Its output is left out and the mode is re-run below,
+        # once the workers that squeezed it have finished.
+        retry.append(mode)
 
-      record("modes")
+        continue
 
-      for m in re.finditer(rb"> (\d+) errors,", out):
-        total += int(m.group(1))
+      tally(prc, out)
 
-      PROGRESS["errors"] = total
+  if retry:
+    # One at a time with both shares removed, the same answer run_parallel gives. A mode that needs
+    # more than the whole card runs out again, now with nothing capping it.
+
+    nocap = {k: v for k, v in os.environ.items()
+             if k not in ("HASHCAT_DEVICE_MEM_LIMIT", "HASHCAT_HOST_MEM_LIMIT")}
+
+    print("[ test.py edge ] > re-running %d memory-capped skip(s) without the cap: %s"
+          % (len(retry), " ".join(str(m) for m in retry)))
+    sys.stdout.flush()
+
+    for mode in retry:
+      proc = subprocess.run(base + ["-m", str(mode)], env=nocap,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+      tally(proc.returncode, proc.stdout)
 
   print("[ test.py edge ] > Errors detected: %d" % total)
 
-  return 1 if total else 0
+  return 1 if total or not modes else 0
 
 
 def run_edge(args):
@@ -6178,12 +6732,14 @@ def run_edge(args):
 def run_parallel(args):
   # The breadth -j split: fan the selected modes across args.jobs workers, so as many modes as
   # possible are in flight and the whole run finishes in the least time. More workers than devices is
-  # normal, so the workers share each card and export_worker_mem_shares has capped each to its slice of
-  # the memory. Each worker is a plain single-mode test.py run (no -j) in its own process, so
+  # normal, so the workers share each card and export_worker_mem_shares caps each to its slice of the
+  # memory. Each worker is a plain single-mode test.py run (no -j) in its own process, so
   # setup_isolation() gives it a private hashcat cache/session and no two runs share mutable state.
   # One mode per child means a kernel is still built only once. Output is gathered and printed in mode
   # order, so a -j run reads the same as the serial run.
   modes = MINIMAL_MODES if args.minimal else select_modes(args.mode, discover_modes())
+
+  export_worker_mem_shares(args, min(args.jobs, len(modes)))
 
   base = [sys.executable, os.path.abspath(__file__),
           "-a", args.attack, "-t", args.target, "-D", args.device, "-V", args.vector]
@@ -6234,15 +6790,15 @@ def run_parallel(args):
       # The parent prints the children's lines but keeps its own tally by mode, so a Ctrl-C total is
       # meaningful here too. A child buckets by attack line; the parent by whole mode.
       record("modes")
-      record("OK" if prc == 0 else "not-OK")
+      record("OK" if prc == 0 and out else "not-OK")
 
-      if prc != 0:
+      if prc != 0 or not out:
         rc = 1
 
   if retry:
     # Re-run the memory-capped skips one at a time with the two caps removed, so the memory-heavy modes
     # are still covered. A mode that needs more than the whole card skips again, now a
-    # genuine skip with no cap set.
+    # failure with no cap set.
     nocap = {k: v for k, v in os.environ.items()
              if k not in ("HASHCAT_DEVICE_MEM_LIMIT", "HASHCAT_HOST_MEM_LIMIT")}
 
@@ -6258,19 +6814,19 @@ def run_parallel(args):
       sys.stdout.buffer.flush()
 
       record("modes")
-      record("OK" if proc.returncode == 0 else "not-OK")
+      record("OK" if proc.returncode == 0 and proc.stdout else "not-OK")
 
-      if proc.returncode != 0:
+      if proc.returncode != 0 or not proc.stdout:
         rc = 1
 
-  return rc
+  return rc if modes else 1
 
 
 def run_parallel_depth(args):
   # The depth -j split: one mode at a time per device, each pinned to a single card at its whole
   # memory, rather than many modes sharing every card on a fraction of it (run_parallel). The point is
   # to give each mode a full device, so concurrency is the number of devices of the -D type, not the
-  # -j number, and no memory cap is set (main() skips export_worker_mem_shares for this split). A
+  # -j number, and no memory cap is set (this split never calls export_worker_mem_shares). A
   # device pulls the next mode when it finishes its last, and output is printed in mode order, as the
   # breadth split and the serial run do.
   modes = MINIMAL_MODES if args.minimal else select_modes(args.mode, discover_modes())
@@ -6340,20 +6896,19 @@ def run_parallel_depth(args):
       sys.stdout.buffer.flush()
 
       record("modes")
-      record("OK" if prc == 0 else "not-OK")
+      record("OK" if prc == 0 and out else "not-OK")
 
-      if prc != 0:
+      if prc != 0 or not out:
         rc = 1
 
-  return rc
+  return rc if modes else 1
 
 
 def bridge_family(mode):
   # The bridge hashes in Python, so it has no kernel of its own and the optimized/pure split does not
   # apply to the crack. It still draws its candidates from the mode's oracle, which offers one
-  # constraint set per family (word slot 0 is pure, slot 2 is optimized; [-1, -1] means that family
-  # has no kernel). So pick the family the mode actually has, preferring pure, which covers almost
-  # every mode; a few dozen are optimized only. Returns "p", "o", or None when the mode has an oracle
+  # constraint set per family, or None when that family has no kernel. Prefer pure, which covers
+  # almost every mode. A few dozen are optimized only. Returns "p", "o", or None when the mode has an oracle
   # with neither, so there is nothing to generate.
   tests = os.path.join(TDIR, "test_modules")
   path  = os.path.join(tests, "m%05d.py" % mode)
@@ -6371,9 +6926,9 @@ def bridge_family(mode):
 
   spec.loader.exec_module(mod)
 
-  pairs    = mod.module_constraints()
-  has_pure = not (pairs[0][0] == -1 and pairs[0][1] == -1)
-  has_opt  = not (pairs[2][0] == -1 and pairs[2][1] == -1)
+  bounds   = mod.module_test_properties()["constraints"]
+  has_pure = bounds["pure"] is not None
+  has_opt  = bounds["optimized"] is not None
 
   if has_pure:
     return "p"
@@ -6387,7 +6942,7 @@ def bridge_family(mode):
 def bridge_vectors(mode, family, hash_path, word_path):
   # Build bridge-format vectors for a mode from its own oracle, through tools/test_bridge.py, under
   # the given family ("p" or "o"; see bridge_family). Returns the vector count, or -1 when none could
-  # be made: oracle error, or every hash too long for the bridge's 1024 byte salt.
+  # be made: oracle error, or every hash too long for the bridge's 131072 byte salt.
   cmd = [sys.executable, os.path.join(TDIR, "test_bridge.py"), "vectors", str(mode), hash_path, word_path]
 
   if family == "p":
@@ -6400,11 +6955,6 @@ def bridge_vectors(mode, family, hash_path, word_path):
 
   with open(hash_path, "rb") as fh:
     return sum(1 for line in fh if line.strip())
-
-
-# A cracked bridge line is "<sha256 hex>*<mode>:<family>:<base64>:<password>", so a line that opens
-# with the 64 hex digit digest and a star is one recovered hash.
-BRIDGE_CRACK = re.compile(rb"(?m)^[0-9a-f]{64}\*")
 
 
 def run_bridge(args):
@@ -6424,6 +6974,7 @@ def run_bridge(args):
     for mode in modes:
       hpath = os.path.join(tmp, "m%05d.hash" % mode)
       wpath = os.path.join(tmp, "m%05d.words" % mode)
+      opath = os.path.join(tmp, "m%05d.out" % mode)
 
       label  = "[ test.py ] [ Type %d, Bridge, Device-Type Cpu ]" % mode
       family = bridge_family(mode)
@@ -6438,31 +6989,44 @@ def run_bridge(args):
       n = bridge_vectors(mode, family, hpath, wpath)
 
       if n <= 0:
-        print("%s > Skip : oracle produced no bridge vectors" % label)
-        record("Skip")
-        note_verdict("Skip")
+        print("%s > Error : oracle failed or produced no bridge vectors" % label)
+        record("Error")
+        note_verdict("Error")
 
         continue
 
-      rc, out = run_hashcat(opts, 73000, hpath, None, attack=0,
-                            extra=["--bridge-parameter1", bridge_py, wpath])
+      rc, _ = run_hashcat(opts, 73000, hpath, None, attack=0,
+                          extra=["--bridge-parameter1", bridge_py, "--outfile", opath,
+                                 "--outfile-format", "1", wpath])
 
-      cracked = len(BRIDGE_CRACK.findall(out))
+      with open(hpath, "rb") as fh:
+        expected = sorted(fh.read().splitlines())
+
+      try:
+        with open(opath, "rb") as fh:
+          recovered = sorted(fh.read().splitlines())
+      except OSError:
+        recovered = []
+
+      # Count duplicates so an extra crack cannot hide a missing hash.
+      missing = sum((Counter(expected) - Counter(recovered)).values())
+      extra   = sum((Counter(recovered) - Counter(expected)).values())
 
       c = {"cnt": 0, "nf": 0, "nm": 0, "to": 0, "rs": 0, "err": 0}
 
-      classify(rc, cracked == n, c)
+      classify(rc, recovered == expected, c)
 
       v = verdict(c)
 
-      print("%s > %s : %d/%d not found, %d/%d not matched, %d/%d timeout, %d/%d skipped%s"
-            % (label, v, n - cracked if rc == 0 else 0, n, 0, n, 0, n, 0, n,
-               (", %d/%d errors" % (c["err"], c["cnt"])) if c.get("err") else ""))
+      detail = f", {c['err']}/{c['cnt']} errors" if c["err"] else ""
+
+      print(f"{label} > {v} : {missing}/{n} not found, "
+            f"{extra}/{n} not matched, 0/{n} timeout, 0/{n} skipped{detail}")
 
       record(v)
       note_verdict(v)
 
-  return 1 if ERRORS else 0
+  return tests_status()
 
 
 def main():
@@ -6506,6 +7070,8 @@ def main():
   ap.add_argument("--runtime", dest="runtime", type=int, default=None,
                   help="hashcat --runtime in seconds for whichever path runs "
                        "(defaults: %d self-test, %d full, %d edge)" % (SELFTEST_RUNTIME, RUNTIME, EDGE_RUNTIME))
+  ap.add_argument("--kernel-accel", dest="kernel_accel", type=int, default=None,
+                  help="hashcat kernel acceleration factor (requires -f)")
   ap.add_argument("-d", dest="backend_devices", default=None,
                   help="hashcat --backend-devices: 1 | 1,2 | ... (default: every device of the -D type)")
   # -O is accepted and does nothing, as in test.sh where optimized is already the default; -P is
@@ -6516,8 +7082,14 @@ def main():
                   help="crack each mode's own test oracle through the Python bridge (-m 73000), no mode kernel")
   ap.add_argument("-f", dest="force", action="store_true", help="pass --force to hashcat")
   ap.add_argument("-V", dest="vector", default="default", help="1 | 4 | default (both)")
+  iterations = ap.add_mutually_exclusive_group()
+  iterations.add_argument("--artificially-low-iteration-count", action="store_true", default=None,
+                          help="generate supported test hashes with reduced costs (default)")
+  iterations.add_argument("--full-iteration-count", dest="artificially_low_iteration_count", action="store_false",
+                          help="use original iteration counts instead of reduced counts")
   ap.add_argument("-S", dest="selftest_all", action="store_true",
-                  help="crack every mode's own self-test vector (the -m range, or all modes)")
+                  help="crack one test vector per mode: its self-test hash, or one generated at the "
+                       "reduced iteration count where its test module declares one. -a is ignored")
   ap.add_argument("-M", dest="minimal", action="store_true",
                   help="minimal mode: full-test the 24 hash types covering all distinct code paths")
   ap.add_argument("-g", dest="generate", action="store_true",
@@ -6543,7 +7115,7 @@ def main():
                        "card (most modes in the least time); depth runs one mode per device at that "
                        "device's full memory, so -j opts in but the device count sets the concurrency")
   ap.add_argument("--logdir", dest="logdir", nargs="?", const=AUTO_LOGDIR, default=None,
-                  help="name the output folder (default test_<ts>/, as test.sh); it holds logfull.txt, "
+                  help="name the output folder (default test_<ts>/, as test.sh); it holds hardware.json, logfull.txt, "
                        "the reason and the cmdline for every skip and error")
   ap.add_argument("--edge", dest="edge", action="store_true",
                   help="edge-case testing (the port of tools/test_edge.sh)")
@@ -6576,6 +7148,17 @@ def main():
   if args.list_hardware_modes:
     print(" ".join(str(m) for m in sorted(HARDWARE_MODES)))
     sys.exit(0)
+
+  # -g builds its archives and containers for the default test run, in the process that runs the
+  # modes. --edge, -S and --bridge never read it, and a -j worker is started without it, so either
+  # run would pass having built nothing.
+
+  if args.generate == True:
+    if (args.edge == True) or (args.selftest_all == True) or (args.bridge == True):
+      die("! -g only works for the default test run, not with --edge, -S or --bridge.")
+
+    if args.jobs > 1:
+      die("! -g cannot be combined with -j. Run it without -j.")
 
   # --compute-sanitizer points hashcat at the sweep shim, which wraps every run in
   # tools/compute_sanitizer/run.py under NVIDIA Compute Sanitizer and routes findings into a results
@@ -6611,6 +7194,16 @@ def main():
   if args.attack is None:
     args.attack = "all" if args.edge else "0"
 
+  if args.artificially_low_iteration_count is not None:
+    os.environ[test_iterations.ITERATION_ENV] = "true" if args.artificially_low_iteration_count else "false"
+  else:
+    os.environ.setdefault(test_iterations.ITERATION_ENV, "true")
+
+  try:
+    test_iterations.iteration_reduction_requested()
+  except ValueError as exc:
+    die("! %s" % exc)
+
   setup_isolation()
 
   if not os.path.isfile(BIN):
@@ -6618,33 +7211,39 @@ def main():
 
   apply_run_options(args)
 
+  parent_run = not (args.edge_child or args.selftest_child or os.environ.get("TESTPY_OUTDIR"))
+
+  # Set up shared logs and Ctrl-C/exit handlers before collecting hardware or checking devices.
+  # This preserves diagnostics on interruption and saves hardware metadata when preflight fails.
+  signal.signal(signal.SIGINT, on_sigint)
+  setup_outdir(args)
+  atexit.register(finalize_outputs, "completed")
+  save_run_metadata(args)
+
   # The parent's job alone. A full-test -j child carries no flag of its own, so the folder it inherited
   # is what identifies it.
 
-  if not (args.edge_child or args.selftest_child or os.environ.get("TESTPY_OUTDIR")):
+  if parent_run:
     if args.minimal or not bridged_only(args.mode):
       require_device_type(args.device, args.backend_devices)
 
     if not args.skip_clean_cache:
       clean_apple_caches()
 
-  # Ctrl-C persists what has been gathered and prints the total; a -j run hands each worker its share
-  # of memory; the reason log opens before any hashcat runs, and its path is exported so -j children
-  # write into the one folder. All harmless on a plain serial run, where no folder is made.
-  signal.signal(signal.SIGINT, on_sigint)
-
   # The breadth split shares each card between workers, so each needs its capped slice of the memory;
-  # the depth split gives each mode a whole device, so it runs uncapped. Edge and -S use breadth.
+  # the depth split gives each mode a whole device, so it runs uncapped. Edge and -S use breadth. Each
+  # breadth runner hands out the shares itself, once it knows how many modes it runs.
   depth = args.jobs > 1 and args.split == "depth" and not args.edge and not args.selftest_all
 
-  if not depth:
-    export_worker_mem_shares(args)
-
-  setup_outdir(args)
-  atexit.register(finalize_outputs, "completed")
-
   if args.edge:
-    sys.exit(run_edge(args))
+    rc = run_edge(args)
+
+    # Only a -j worker hands a capped run back to be re-run. A serial run has no parent to do it.
+
+    if args.edge_child == True:
+      rc = memskip_rc(rc)
+
+    sys.exit(rc)
 
   # --bridge runs on its own: it ignores -a and -t and cracks each selected mode's oracle through
   # the Python bridge (mode 73000), so it checks hashcat's parser and candidate handling against the
@@ -6659,13 +7258,15 @@ def main():
     if args.jobs > 1 and not args.selftest_child:
       sys.exit(run_parallel_selftest(args))
 
-    sys.exit(selftest_vector_sweep(args))
+    rc = selftest_vector_sweep(args)
+
+    sys.exit(memskip_rc(rc))
 
   if args.jobs > 1:
     sys.exit(run_parallel_depth(args) if depth else run_parallel(args))
 
   if args.attack != "all" and (not args.attack.isdigit() or int(args.attack) not in ATTACK_ORDER):
-    die("! invalid attack mode: %s" % args.attack)
+    refuse_run("! invalid attack mode: %s" % args.attack)
 
   if args.attack != "all" and int(args.attack) not in ATTACKS:
     die("! -a %s is not implemented in test.py" % args.attack)
@@ -6675,7 +7276,7 @@ def main():
   # be misread as every mode being not applicable.
 
   if not os.path.isfile(RUNNER):
-    die("! no oracle engine at %s" % RUNNER)
+    refuse_run("! no oracle engine at %s" % RUNNER)
 
   modes    = discover_modes()
   py_modes = set(modes)
@@ -6694,8 +7295,8 @@ def main():
     selected = [m for m in selected if m in GEN_MODES]
 
     if not selected:
-      die("! -g has no generator for -m %s\n! -g can build: %s"
-          % (args.mode, " ".join(str(m) for m in sorted(GEN_MODES))))
+      refuse_run("! -g has no generator for -m %s\n! -g can build: %s"
+                 % (args.mode, " ".join(str(m) for m in sorted(GEN_MODES))))
 
     # The generated containers get a password of their own, so a pass cannot come from 'hashcat' being
     # baked into both the volume and the mask (test.sh). The masks follow from it.
@@ -6711,7 +7312,7 @@ def main():
         print("> Some selected modes build their container as root, so this run needs sudo. Asking now.")
 
         if subprocess.run(["sudo", "-v"]).returncode != 0:
-          die("! No root, so those modes cannot be generated. Deselect them, or run without -g.")
+          refuse_run("! No root, so those modes cannot be generated. Deselect them, or run without -g.")
 
       import threading
 
@@ -6734,6 +7335,8 @@ def main():
       LUKS_TESTS_DIR  = os.path.join(tmp, "luks_tests_gen")
       LUKS2_TESTS_DIR = os.path.join(tmp, "luks2_tests_gen")
     for mode in selected:
+      report_iterations(mode)
+
       # STDOUT (2000) is not a crack: its kernel is empty, so it is tested by a --stdout round trip
       # (test.sh does the same). Handled before the kernel/oracle checks, which do not apply to it.
       if mode == STDOUT_MODE:
@@ -6753,6 +7356,9 @@ def main():
       # -g adds a real-archive test (GPG/PKZIP/RAR/7-Zip/PDF/OpenSSH) on top of the mode's oracle,
       # which still runs below (test.sh: -g is in addition to the oracle, not in place of it).
       if args.generate and mode in ARCHIVE_GEN_MODES:
+        if test_iterations.iteration_reduction_requested():
+          print("[ test.py ] [ Type %d ] > External archive: full application counts" % mode)
+
         run_generate_archive(args, mode, tmp)
 
       # A SELFTEST_MODES member with no .py oracle takes the self-test vector path. test.sh runs it
@@ -6762,6 +7368,9 @@ def main():
       if mode not in py_modes:
         if is_slow(mode):
           run_selftest_normal(args, mode, widths, tmp)
+        else:
+          print("[ test.py ] [ Type %d ] > Skip : no oracle or supported self-test path" % mode)
+          note_verdict("Skip")
 
         continue
 
@@ -6771,6 +7380,7 @@ def main():
         reason = "no %s kernel for this mode" % ("Pure" if args.pure else "Optimized")
 
         skips.append((mode, reason))
+        note_verdict("Skip", kernel_skip=True)
 
         print("[ test.py ] [ Type %d ] > Skip : %s" % (mode, reason))
 
@@ -6804,6 +7414,7 @@ def main():
           ATTACKS[attack](r)
 
   if missing:
+    note_verdict("Error")
     sys.stderr.write("! not implemented in test.py: -a %s\n"
                      % ", ".join(str(a) for a in sorted(missing)))
 
@@ -6817,14 +7428,9 @@ def main():
   if args.generate:
     print_gen_summary()
 
-  if CAPPED_MEM_SKIP:
-    # A -j child: tell the parent this mode skipped only because its memory share was too small, so it
-    # can be re-run without the cap. This outranks ERRORS so the parent re-runs on the whole card and
-    # the retry's own exit code, not this capped run's, decides pass or fail.
-    sys.exit(MEMSKIP_RC)
+  rc = 0
 
-  if ERRORS:
-    sys.exit(1)
+  sys.exit(memskip_rc(tests_status()))
 
 
 if __name__ == "__main__":

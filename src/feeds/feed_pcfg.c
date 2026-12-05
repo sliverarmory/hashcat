@@ -92,10 +92,21 @@ typedef struct
 
 #define PCFG_STEP_UNITS     100000
 
-// An OMEN level may contribute at most this much to the order. Beyond it the running sum stops being
-// able to address what follows, and what follows is the whole grammar.
+// An OMEN level may contribute at most this much to the order. The escape numbers the guesses of a
+// level in a u64, so a level past that cannot be walked, and this is far inside it.
 
 #define PCFG_OMEN_LVL_MAX   ((u64) 1 << 45)
+
+// The most candidates the order may number. A position past a saturated total cannot be addressed, so
+// the ladder ends at the first cost that would pass this. The core multiplies the count by the rules
+// and has to stay inside 128 bits doing it, so 2^96 leaves it 32 bits, and no run enumerates anywhere
+// near that many. On a 32-bit host, where a u128 is a u64, it is 2^62, which leaves a u64 two bits.
+
+#ifdef U128_WIDE
+#define PCFG_ORDER_MAX      ((u128) 1 << 96)
+#else
+#define PCFG_ORDER_MAX      ((u128) 1 << 62)
+#endif
 
 #define PCFG_DEV_KBITS_DEF  0
 #define PCFG_DEV_KBITS_MIN  18
@@ -171,6 +182,12 @@ typedef struct
 {
   u32 nslot;
 
+  // Whether suf and usuf hold u128 entries rather than u64 ones. They sit here because this is padding
+  // on a 64-bit host, so the two cost the record nothing.
+
+  bool suf_wide;
+  bool usuf_wide;
+
   // Sized to the slots the structure has rather than to PCFG_MAXSLOT, out of one arena.
 
   u8  *kind;
@@ -199,12 +216,18 @@ typedef struct
   u32 cmin;
   u32 cmax;
 
-  u64 *suf;
+  // The counts by cost, read through suf_at () and usuf_at (). A row keeps only the costs from its
+  // first nonzero count to its last, cmin to cmax for suf and ucmin to ucmax for usuf, and is as wide
+  // as its largest count, see row_trim ().
 
-  u64 *usuf;
+  void *suf;
 
-  u64 *udev;
-  u32  cut;
+  void *usuf;
+
+  u32 ucmin;
+  u32 ucmax;
+
+  u32 cut;
 
   u32 total_len;
 
@@ -360,15 +383,15 @@ typedef struct
 
   const char      *lookup;
 
-  u32 *lvl_cost;
-  u64 *lvl_pref;
-  u32  lvl_cnt;
+  u32  *lvl_cost;
+  u128 *lvl_pref;
+  u32   lvl_cnt;
 
-  u32 **ls_struct;
-  u64 **ls_pref;
-  u32  *ls_cnt;
+  u32  **ls_struct;
+  u128 **ls_pref;
+  u32   *ls_cnt;
 
-  u64 keyspace;
+  u128 keyspace;
 
   u64 scale;
   u64 costmax;
@@ -400,6 +423,31 @@ typedef struct
   // mask and the per character treatment of a run holding one buys nothing.
 
   bool mcss_high;
+
+  // What a contains= run names: pieces in mask syntax, comma separated, every one of which a candidate
+  // has to hold somewhere, each on bytes of its own. NULL where the run named none. Each piece is kept as
+  // what it allows at each of its own positions, beside its own text for the messages that name one,
+  // which points into contains_buf. mask_filter () slides one piece at a time over every offset a
+  // structure can reach, so in such a run mcss is a working copy that holds ccss, the piece being placed,
+  // at one offset at a time and admits every byte everywhere else.
+
+  const char *contains;
+
+  char *contains_buf;
+
+  mask_css_t **cpiece;
+  char       **cpiece_text;
+  u32          cpiece_cnt;
+
+  const mask_css_t *ccss;
+
+  // While mask_filter () runs, claim holds PCFG_CONTAINS_MAX bytes for every structure: the offset each
+  // piece placed so far stands at in it. cpass is the piece being placed now, which takes no byte of
+  // those.
+
+  u8 *claim;
+
+  u32 cpass;
 
   // The hint list, which is what a hint ruleset puts where a trained ruleset has its letters.
   //
@@ -475,7 +523,7 @@ typedef struct
 
   hashinfo_t **acct_info;
   u64          acct_cnt;
-  u64          acct_rounds;
+  u128         acct_rounds;
 
   // Structures those bounds took out of the grammar, and whether any bucket is bounded at all. The
   // first names the reason where a run ends up with nothing to enumerate. The second keeps a run the
@@ -523,13 +571,13 @@ typedef struct
 
   u32  il_cnt;
 
-  u32 *ulvl_cost;
-  u64 *ulvl_pref;
-  u32  ulvl_cnt;
+  u32  *ulvl_cost;
+  u128 *ulvl_pref;
+  u32   ulvl_cnt;
 
-  u32 **uls_struct;
-  u64 **uls_pref;
-  u32  *uls_cnt;
+  u32  **uls_struct;
+  u128 **uls_pref;
+  u32   *uls_cnt;
 
   // The same two prefixes counted in candidates. A cell holds a varying number of them, so what
   // lies before a base word cannot be had by multiplying, and the host index counts a different
@@ -548,7 +596,7 @@ typedef struct
   u64  ident;
   bool cache_ok;
 
-  u64  units;
+  u128 units;
 
   // Where the escape's two regions sit in the pool, in words. The head holds everything read off the
   // first part and is packed at the front. The tail holds the weights and the start sums and stays
@@ -612,7 +660,7 @@ typedef struct
 
 typedef struct
 {
-  u64 pos;
+  u128 pos;
   bool valid;
 
   bool omen;
@@ -644,7 +692,7 @@ typedef struct
   // Which round the unranked template in idx[] belongs to. Everything in one round shares it, so this
   // is what turns one grammar walk into a whole pass over the hash list.
 
-  u64  round;
+  u128 round;
   bool round_valid;
 
   // Where the one hint that is not a substring of an account name is built.
@@ -676,24 +724,24 @@ typedef struct
   // Where the host half of a folded token's bucket begins. A bucket that folds holds the device
   // partitions first and the host entries behind them, and this is the boundary between the two.
 
-  u64  tdblk[PCFG_MAXSLOT];
+  u128 tdblk[PCFG_MAXSLOT];
 
   struct pcfg_pf *pf;
 
   // Only row zero of a structure's suffix table is kept. The rows below it are rebuilt here for the
   // one structure this thread is taking apart.
 
-  u64 *sufrows;
-  u32  sufrows_si;
-  u32  sufrows_cap;
+  u128 *sufrows;
+  u32   sufrows_si;
+  u32   sufrows_cap;
 
   // The unit tables, the same way.
 
-  u64 *urows_u;
-  u64 *urows_d;
-  u32  urows_si;
-  u32  urows_cap;
-  u32  urows_capnb;
+  u128 *urows_u;
+  u128 *urows_d;
+  u32   urows_si;
+  u32   urows_cap;
+  u32   urows_capnb;
 
   // What an escape cell hands the kernel: the base index inside its level, how many candidates the
   // cell carries, which model and which of its levels the cell came from, and that level's OMEN cost,
@@ -785,11 +833,14 @@ static void gerr (generic_global_ctx_t *g, const char *fmt, ...)
   g->error = true;
 }
 
-// A ruleset large enough to matter drives the suffix counts to the top of u64, so every add and
-// every multiply on them saturates. The two overflow tests are the ones libhashcat exports, written
-// out here instead of called. These sit in the innermost loop of the suffix build, and a call into
-// another shared object there cannot be inlined, so it costs a spill of the loop registers on every
-// single addition.
+// A ruleset can count more candidates than a u64 holds: a hints run over a long ranked hint file
+// passes 2^64 well before costmax. So the suffix rows, the two ladders and every rank in them are
+// u128, and every add and every multiply on them saturates. What stays a u64 is what cannot pass one:
+// a product of two bucket counts, a cell, and the escape, which numbers a level in a u64.
+//
+// The overflow tests are the ones libhashcat exports, written out here instead of called. These sit in
+// the innermost loop of the suffix build, and a call into another shared object there cannot be
+// inlined, so it costs a spill of the loop registers on every single addition.
 
 static u64 sat_mul (const u64 a, const u64 b)
 {
@@ -805,12 +856,30 @@ static u64 sat_mul (const u64 a, const u64 b)
 
 static u64 sat_add (const u64 a, const u64 b)
 {
-  // The carry test without a branch. This is the innermost loop of the unit tables, and a branch
-  // there is what stops the compiler doing several lanes at once.
+  // The carry test without a branch. A branch in an inner loop is what stops the compiler doing
+  // several lanes at once, and sat_add_u128 () below is written the same way.
 
   const u64 r = a + b;
 
   const u64 v = (r < a) ? (UINT64_MAX - 1) : r;
+
+  return v;
+}
+
+static u128 sat_mul_u128 (const u128 a, const u128 b)
+{
+  u128 r = 0;
+
+  if (__builtin_mul_overflow (a, b, &r) == true) return U128_MAX - 1;
+
+  return r;
+}
+
+static u128 sat_add_u128 (const u128 a, const u128 b)
+{
+  const u128 r = a + b;
+
+  const u128 v = (r < a) ? (U128_MAX - 1) : r;
 
   return v;
 }
@@ -962,6 +1031,17 @@ static pcfg_arc_t *arc_load (const char *path)
   {
     if (len == cap)
     {
+      // Doubling cap past half of size_t would wrap it to 0, which a 32-bit build reaches at 2 GiB. A
+      // realloc to 0 bytes frees the buffer, and the failure below would then free it a second time.
+
+      if (cap > (SIZE_MAX / 2))
+      {
+        hcfree (buf);
+        hc_fclose (&fp);
+
+        return NULL;
+      }
+
       cap *= 2;
 
       u8 *nb = (u8 *) hcrealloc (buf, len, cap - len);
@@ -1023,6 +1103,12 @@ static pcfg_arc_t *arc_load (const char *path)
     const char type = h[156];
 
     at += PCFG_TAR_BLOCK;
+
+    // An entry whose size runs past the end of the archive ends the walk here. The size field holds up
+    // to 36 bits. A 32-bit size_t truncates that, and stepping over it could then put the offset anywhere
+    // in the buffer or in front of it.
+
+    if (size > (u64) (len - at)) break;
 
     if ((type == '0') || (type == 0))
     {
@@ -1651,6 +1737,11 @@ typedef struct
 
   bool dedup;
 
+  // Set when buf or ent could not grow. The values from then on are dropped, and whoever reads the
+  // merge refuses it.
+
+  bool failed;
+
 } pcfg_merge_t;
 
 typedef struct
@@ -1816,6 +1907,18 @@ static u64 pcfg_ident_content (const pcfg_global_t *pg)
   return (h != 0) ? h : 1;
 }
 
+// The keyspace goes into the attack's identity as a u64 wherever it fits one, so a restore point or a
+// brain session taken by a build that counted in a u64 names the same attack.
+
+static u64 pcfg_ident_keyspace (const pcfg_global_t *pg, const u64 seed)
+{
+  const u64 ks64 = u128_lo (pg->keyspace);
+
+  const u64 h = (u128_fits_u64 (pg->keyspace) == true) ? paw64 (&ks64, sizeof (ks64), seed) : paw64 (&pg->keyspace, sizeof (pg->keyspace), seed);
+
+  return h;
+}
+
 static bool root_open (const pcfg_root_t *r, const char *rel, HCFILE *fp)
 {
   if (r->arc != NULL)
@@ -1886,25 +1989,42 @@ static void merge_free (pcfg_merge_t *m)
   memset (m, 0, sizeof (pcfg_merge_t));
 }
 
-static void merge_push (pcfg_merge_t *m, const u8 *v, const u32 len, const double p, const u64 h)
+static bool merge_push (pcfg_merge_t *m, const u8 *v, const u32 len, const double p, const u64 h)
 {
-
   if (m->cnt == m->cap)
   {
     const u32 old = m->cap;
+    const u32 cap = (old == 0) ? 1024 : (old * 2);
 
-    m->cap = (old == 0) ? 1024 : (old * 2);
+    pcfg_ment_t *ent = (pcfg_ment_t *) hcrealloc (m->ent, (size_t) old * sizeof (pcfg_ment_t), (size_t) (cap - old) * sizeof (pcfg_ment_t));
 
-    m->ent = (pcfg_ment_t *) hcrealloc (m->ent, (size_t) old * sizeof (pcfg_ment_t), (size_t) (m->cap - old) * sizeof (pcfg_ment_t));
+    if (ent == NULL)
+    {
+      m->failed = true;
+
+      return false;
+    }
+
+    m->ent = ent;
+    m->cap = cap;
   }
 
   while ((m->buf_len + len) > m->buf_cap)
   {
     const u64 old = m->buf_cap;
+    const u64 cap = (old == 0) ? 65536 : (old * 2);
 
-    m->buf_cap = (old == 0) ? 65536 : (old * 2);
+    u8 *buf = (u8 *) hcrealloc (m->buf, old, cap - old);
 
-    m->buf = (u8 *) hcrealloc (m->buf, old, m->buf_cap - old);
+    if (buf == NULL)
+    {
+      m->failed = true;
+
+      return false;
+    }
+
+    m->buf     = buf;
+    m->buf_cap = cap;
   }
 
   memcpy (m->buf + m->buf_len, v, len);
@@ -1920,10 +2040,14 @@ static void merge_push (pcfg_merge_t *m, const u8 *v, const u32 len, const doubl
   m->buf_len += len;
 
   m->cnt++;
+
+  return true;
 }
 
 static void merge_add (pcfg_merge_t *m, const u8 *v, const u32 len, const double p)
 {
+  if (m->failed == true) return;
+
   if (m->dedup == false)
   {
     merge_push (m, v, len, p, 0);
@@ -1951,9 +2075,11 @@ static void merge_add (pcfg_merge_t *m, const u8 *v, const u32 len, const double
     at = (at + 1) & m->mask;
   }
 
-  m->seat[at] = m->cnt + 1;
+  const u32 seat = m->cnt + 1;
 
-  merge_push (m, v, len, p, h);
+  if (merge_push (m, v, len, p, h) == false) return;
+
+  m->seat[at] = seat;
 }
 
 static int merge_cmp (const void *p1, const void *p2)
@@ -2008,9 +2134,21 @@ static bool merge_read (pcfg_merge_t *m, const pcfg_root_t *r, const char *rel)
     {
       const size_t old = cap;
 
-      cap = old * 2;
+      char *img_new = (char *) hcrealloc (img, old + 1, old);
 
-      img = (char *) hcrealloc (img, old + 1, cap - old);
+      if (img_new == NULL)
+      {
+        hc_fclose (&fp);
+
+        hcfree (img);
+
+        m->failed = true;
+
+        return false;
+      }
+
+      img = img_new;
+      cap = old * 2;
     }
 
     const size_t got = hc_fread (img + len, 1, cap - len, &fp);
@@ -2558,6 +2696,12 @@ static u32 tlist_keep_at (const pcfg_tlist_t *t, const u64 ceiling)
   return kept;
 }
 
+// What tlist_load () and list_get () return when a list did not fit in memory, as against -1 for a
+// list that cannot be used. The first stops the load. The second only drops the structures naming
+// that list.
+
+#define LIST_OOM (-2)
+
 static int tlist_load (pcfg_tlist_t *t, const pcfg_root_t *roots, const u32 nroots, const char *rel, const u64 scale, const u64 costmax, const bool want_upper)
 {
   pcfg_merge_t m;
@@ -2573,7 +2717,11 @@ static int tlist_load (pcfg_tlist_t *t, const pcfg_root_t *roots, const u32 nroo
 
   int rc = -1;
 
-  if (got > 0)
+  if (m.failed == true)
+  {
+    rc = LIST_OOM;
+  }
+  else if (got > 0)
   {
     if (nroots > 1) merge_sort (&m);
 
@@ -3209,6 +3357,20 @@ static bool hint_expand (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
 
 #define LIST_LUT_LEN 256
 
+// A list that was built but has no place in pg->lists to go.
+
+static void tlist_release (pcfg_tlist_t *t)
+{
+  hcfree (t->off);
+  hcfree (t->buf);
+  hcfree (t->ubuf);
+  hcfree (t->b_cost);
+  hcfree (t->b_start);
+  hcfree (t->b_cnt);
+  hcfree (t->b_len);
+  hcfree (t->src);
+}
+
 static int list_get (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const pcfg_root_t *roots, const u32 nroots, const char t, const u32 len, int *cache, int *lut)
 {
   const int key = ((int) (u8) t << 8) | (int) len;
@@ -3245,7 +3407,7 @@ static int list_get (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const 
     {
       const int ci = list_get (global_ctx, pg, roots, nroots, 'C', 1, cache, lut);
 
-      if (ci == -1) return -1;
+      if (ci < 0) return ci;
 
       pg->hint_done = true;
 
@@ -3261,7 +3423,18 @@ static int list_get (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const 
     hint.ty = (u8) t;
     hint.ln = len;
 
-    pg->lists = (pcfg_tlist_t *) hcrealloc (pg->lists, pg->lists_cnt * sizeof (pcfg_tlist_t), (pg->lists_cnt + 1) * sizeof (pcfg_tlist_t));
+    pcfg_tlist_t *lists = (pcfg_tlist_t *) hcrealloc (pg->lists, pg->lists_cnt * sizeof (pcfg_tlist_t), (pg->lists_cnt + 1) * sizeof (pcfg_tlist_t));
+
+    if (lists == NULL)
+    {
+      tlist_release (&hint);
+
+      gerr (global_ctx, "pcfg: out of memory adding the hint list");
+
+      return LIST_OOM;
+    }
+
+    pg->lists = lists;
 
     pg->lists[pg->lists_cnt] = hint;
 
@@ -3292,7 +3465,16 @@ static int list_get (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const 
   tmp.ty = (u8) t;
   tmp.ln = len;
 
-  if (tlist_load (&tmp, roots, nroots, rel, pg->scale, pg->costmax, (t == 'A')) == -1) return -1;
+  const int rc = tlist_load (&tmp, roots, nroots, rel, pg->scale, pg->costmax, (t == 'A'));
+
+  if (rc == LIST_OOM)
+  {
+    gerr (global_ctx, "pcfg: out of memory loading %s", rel);
+
+    return LIST_OOM;
+  }
+
+  if (rc == -1) return -1;
 
   // Reading a list happens inside the grammar loop, so without this the loop looks stopped while
   // gigabytes of terminals are read.
@@ -3306,7 +3488,18 @@ static int list_get (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const 
     pmsg (pg, "pcfg: loading terminal lists, %u so far, %s/%u.txt", pg->lists_cnt + 1, dir, type_is_flat (t) ? 1 : len);
   }
 
-  pg->lists = (pcfg_tlist_t *) hcrealloc (pg->lists, pg->lists_cnt * sizeof (pcfg_tlist_t), (pg->lists_cnt + 1) * sizeof (pcfg_tlist_t));
+  pcfg_tlist_t *lists = (pcfg_tlist_t *) hcrealloc (pg->lists, pg->lists_cnt * sizeof (pcfg_tlist_t), (pg->lists_cnt + 1) * sizeof (pcfg_tlist_t));
+
+  if (lists == NULL)
+  {
+    tlist_release (&tmp);
+
+    gerr (global_ctx, "pcfg: out of memory adding %s", rel);
+
+    return LIST_OOM;
+  }
+
+  pg->lists = lists;
 
   pg->lists[pg->lists_cnt] = tmp;
 
@@ -3324,15 +3517,15 @@ typedef struct
 {
   // For build_suffix ().
 
-  u64 *suf;
-  u32  suf_cap;
+  u128 *suf;
+  u32   suf_cap;
 
   // For build_unit_suffix (), through unit_scratch ().
 
-  u64 *unit_up;
-  u64 *unit_dn;
-  u32  unit_cap;
-  u32  unit_nb;
+  u128 *unit_up;
+  u128 *unit_dn;
+  u32   unit_cap;
+  u32   unit_nb;
 
 } pcfg_scratch_t;
 
@@ -3375,6 +3568,128 @@ static inline bool bucket_out (const pcfg_struct_t *s, const u32 j, const pcfg_t
   return false;
 }
 
+static inline u128 row_at (const void *row, const bool wide, const u32 r)
+{
+  if (wide == true)
+  {
+    const u128 *w = (const u128 *) row;
+
+    const u128 v = w[r];
+
+    return v;
+  }
+
+  const u64 *n = (const u64 *) row;
+
+  const u128 v = n[r];
+
+  return v;
+}
+
+// The count at cost s->cost + r, which is 0 outside the range the row keeps.
+
+static inline u128 suf_at (const pcfg_struct_t *s, const u32 r)
+{
+  const u32 c = s->cost + r;
+
+  if (c < s->cmin) return 0;
+  if (c > s->cmax) return 0;
+
+  const u128 v = row_at (s->suf, s->suf_wide, c - s->cmin);
+
+  return v;
+}
+
+static inline u128 usuf_at (const pcfg_struct_t *s, const u32 r)
+{
+  const u32 c = s->cost + r;
+
+  if (c < s->ucmin) return 0;
+  if (c > s->ucmax) return 0;
+
+  const u128 v = row_at (s->usuf, s->usuf_wide, c - s->ucmin);
+
+  return v;
+}
+
+// A copy of the cnt entries of full, in u64 unless one of them needs more than 64 bits. The counts of
+// a trained grammar stay far below 2^64, so its rows take half the memory u128 rows would. NULL when
+// the host has none to give.
+
+static void *row_keep (const u128 *full, const u32 cnt, bool *wide)
+{
+  bool w = false;
+
+  for (u32 r = 0; r < cnt; r++)
+  {
+    if (u128_fits_u64 (full[r]) == true) continue;
+
+    w = true;
+
+    break;
+  }
+
+  wide[0] = w;
+
+  if (w == true)
+  {
+    u128 *row = (u128 *) hcmalloc ((size_t) cnt * sizeof (u128));
+
+    if (row == NULL) return NULL;
+
+    memcpy (row, full, (size_t) cnt * sizeof (u128));
+
+    return row;
+  }
+
+  u64 *row = (u64 *) hcmalloc ((size_t) cnt * sizeof (u64));
+
+  if (row == NULL) return NULL;
+
+  for (u32 r = 0; r < cnt; r++) row[r] = u128_lo (full[r]);
+
+  return row;
+}
+
+// Keeps row zero of a table, the span entries of full, as suf or as usuf. Only the costs from the
+// first nonzero count to the last are kept, and those two costs become cmin and cmax, or ucmin and
+// ucmax. A row that reaches no cost keeps a single zero, with both costs at 0.
+
+static void row_trim (pcfg_struct_t *s, const bool unit, const u128 *full, const u32 span)
+{
+  u32 first = 0;
+  u32 last  = 0;
+
+  bool seen = false;
+
+  for (u32 r = 0; r < span; r++)
+  {
+    if (full[r] == 0) continue;
+
+    if (seen == false) { first = r; seen = true; }
+
+    last = r;
+  }
+
+  const u32 lo = (seen == true) ? s->cost + first : 0;
+  const u32 hi = (seen == true) ? s->cost + last  : 0;
+
+  const u32 cnt = (last - first) + 1;
+
+  if (unit == true)
+  {
+    s->ucmin = lo;
+    s->ucmax = hi;
+    s->usuf  = row_keep (&full[first], cnt, &s->usuf_wide);
+  }
+  else
+  {
+    s->cmin = lo;
+    s->cmax = hi;
+    s->suf  = row_keep (&full[first], cnt, &s->suf_wide);
+  }
+}
+
 static void build_suffix (pcfg_global_t *pg, pcfg_struct_t *s, pcfg_scratch_t *sc)
 {
   const u32 span = pg->costmax - s->cost + 1;
@@ -3387,16 +3702,16 @@ static void build_suffix (pcfg_global_t *pg, pcfg_struct_t *s, pcfg_scratch_t *s
   {
     hcfree (sc->suf);
 
-    sc->suf = (u64 *) hcmalloc ((size_t) need * sizeof (u64));
+    sc->suf = (u128 *) hcmalloc ((size_t) need * sizeof (u128));
 
     if (sc->suf == NULL) { sc->suf_cap = 0; return; }
 
     sc->suf_cap = need;
   }
 
-  u64 *full = sc->suf;
+  u128 *full = sc->suf;
 
-  memset (full, 0, (size_t) need * sizeof (u64));
+  memset (full, 0, (size_t) need * sizeof (u128));
 
   full[(size_t) s->nslot * span + 0] = 1;
 
@@ -3404,8 +3719,8 @@ static void build_suffix (pcfg_global_t *pg, pcfg_struct_t *s, pcfg_scratch_t *s
   {
     const pcfg_tlist_t *t = &pg->lists[s->list[j]];
 
-    u64 *dst = full + (size_t) j * span;
-    u64 *src = full + (size_t) (j + 1) * span;
+    u128 *dst = full + (size_t) j * span;
+    u128 *src = full + (size_t) (j + 1) * span;
 
     for (u32 b = 0; b < t->nb; b++)
     {
@@ -3419,30 +3734,34 @@ static void build_suffix (pcfg_global_t *pg, pcfg_struct_t *s, pcfg_scratch_t *s
       {
         if (src[r] == 0) continue;
 
-        dst[r + cb] = sat_add (dst[r + cb], sat_mul (t->b_cnt[b], src[r]));
+        dst[r + cb] = sat_add_u128 (dst[r + cb], sat_mul_u128 (t->b_cnt[b], src[r]));
       }
     }
   }
 
-  s->suf = (u64 *) hcmalloc ((size_t) span * sizeof (u64));
+  row_trim (s, false, full, span);
+}
 
-  if (s->suf == NULL) return;
+// A row the sweep could not allocate is left NULL. A reader of the suffix rows takes every row to be
+// there, and a reader of the unit rows takes a missing one for a structure outside the probe's
+// sample, which would drop it from the device index without a word. hccalloc () has already said
+// why, so a sweep that left one ends the run with this. unit is which of the two rows to check, and
+// is only asked after the final unit build, where every structure has one.
 
-  memcpy (s->suf, full, (size_t) span * sizeof (u64));
-
-  s->cmin = 0;
-  s->cmax = 0;
-
-  bool seen = false;
-
-  for (u32 r = 0; r < span; r++)
+static bool rows_complete (generic_global_ctx_t *global_ctx, const pcfg_global_t *pg, const bool unit)
+{
+  for (u32 i = 0; i < pg->structs_cnt; i++)
   {
-    if (s->suf[r] == 0) continue;
+    const void *row = (unit == true) ? pg->structs[i].usuf : pg->structs[i].suf;
 
-    if (seen == false) { s->cmin = s->cost + r; seen = true; }
+    if (row != NULL) continue;
 
-    s->cmax = s->cost + r;
+    gerr (global_ctx, "pcfg: the %s tables of %u structures need more memory than the host has to give", (unit == true) ? "unit" : "suffix", pg->structs_cnt);
+
+    return false;
   }
+
+  return true;
 }
 
 // Both suffix builds are the same shape: one call per structure, and no structure reads or writes
@@ -3496,6 +3815,7 @@ typedef struct
   bool               *ok;
   u32                 cnt;
   u32                 next;
+  bool                oom;
   hc_thread_mutex_t   mux;
 
 } pcfg_preload_t;
@@ -3538,7 +3858,20 @@ static HC_API_CALL void *preload_worker (void *arg)
     tmp.ty = (u8) t;
     tmp.ln = len;
 
-    if (tlist_load (&tmp, pl->roots, pl->nroots, rel, pl->pg->scale, pl->pg->costmax, (t == 'A')) == -1) continue;
+    const int rc = tlist_load (&tmp, pl->roots, pl->nroots, rel, pl->pg->scale, pl->pg->costmax, (t == 'A'));
+
+    if (rc == LIST_OOM)
+    {
+      hc_thread_mutex_lock (pl->mux);
+
+      pl->oom = true;
+
+      hc_thread_mutex_unlock (pl->mux);
+
+      continue;
+    }
+
+    if (rc == -1) continue;
 
     pl->pg->lists[i] = tmp;
     pl->ok[i]        = true;
@@ -3857,6 +4190,18 @@ static void pcfg_pick_varlen (pcfg_global_t *pg)
 #define PCFG_MASK_MAXVAR   512
 #define PCFG_MASK_MAXGROUP 32
 
+// Pieces one contains= run takes. Each multiplies the grammar by about the number of places it can stand,
+// so a handful is already a large grammar.
+
+#define PCFG_CONTAINS_MAX 8
+
+// Structures a contains= run may split the grammar into, about 2 GB of tables. Four digit pieces on a
+// ruleset of digit passwords stay far below it: three of them at 16 to 20 digits make 102150. Pieces of
+// one or two characters on a large ruleset do not, and would otherwise grind for minutes before running
+// out of memory.
+
+#define PCFG_CONTAINS_MAXSTRUCT (1u << 21)
+
 #define PCFG_VIEW_EMPTY (-2)
 #define PCFG_VIEW_FULL  (-3)
 
@@ -3873,6 +4218,16 @@ typedef enum
 
   PCFG_VIEW_WIDE  = 3,
   PCFG_VIEW_ONE   = 4,
+
+  // The words of a hint list that are one length long, asked without a mask. This is how bound_pin ()
+  // holds a hint slot to a length, because a hint list's buckets carry none for a ceiling to judge.
+
+  PCFG_VIEW_LEN   = 5,
+
+  // The words of a hint list from want_len to key bytes long. This is the per slot bound of a hint slot
+  // in a structure bound_pin () has too many combinations to pin.
+
+  PCFG_VIEW_SPAN  = 6,
 
 } pcfg_view_kind_t;
 
@@ -3895,7 +4250,16 @@ typedef struct
 
   u32 aux;
 
+  // Where a contains= fragment stood when the question was asked, which view_get () fills in. Zero in
+  // a mask= run.
+
+  u32 base;
+
 } pcfg_vreq_t;
+
+// The key of a WIDE question that names no capitalisation, see view_keep ().
+
+#define PCFG_WIDE_ANY UINT64_MAX
 
 typedef struct
 {
@@ -3911,10 +4275,12 @@ typedef struct
   u32            cnt;
   u32            cap;
 
-  // Structures holding a letter run of more than 64 characters, which is more than the group key has bits
-  // for. Counted rather than reported one by one, and named once at the end.
+  // An index over ent by question, twice its size, holding an entry's position plus one. A contains= run
+  // can ask tens of thousands of distinct questions, and reading every entry for each of them was most
+  // of its time. NULL where the index could not be allocated, and then every entry is read.
 
-  u32 deep;
+  u32 *hix;
+  u32  hcap;
 
   // Whether a letter run needed more capitalisation groups than the split carries.
 
@@ -3926,7 +4292,37 @@ typedef struct
 
   bool full;
 
+  // The offset a contains= fragment stands at in the mask the walk is reading, and the offset just past
+  // it. Both zero in a mask= run, and a nonzero end is what tells a walk it is placing a fragment.
+
+  u32 base;
+  u32 fend;
+
+  // Walk states, a slot and the offset it starts at, that spelled no variant of the structure being
+  // walked. dead holds a stamp per state and gen is the stamp of the current walk, so a new walk forgets
+  // the old states without clearing them.
+
+  u32 *dead;
+  u32  gen;
+
 } pcfg_mctx_t;
+
+#define PCFG_WALK_STATES ((PCFG_MAXSLOT + 1) * (MASK_CSS_MAXPOS + 1))
+
+// Whether a contains= walk may give slot j of s that many bytes. Such a walk leaves the length of the
+// candidate open, so the ceiling and the floor the structure already carries still hold, and they are
+// what keeps one of the structures bound_pin () split from turning back into all of them. A mask= walk
+// fixes the length of the whole candidate and needs no such test.
+
+static bool walk_len_ok (const pcfg_mctx_t *mc, const pcfg_struct_t *s, const u32 j, const u32 len)
+{
+  if (mc->fend == 0) return true;
+
+  if ((s->cap != NULL) && (s->cap[j] != 0) && (len > s->cap[j])) return false;
+  if ((s->flr != NULL) && (s->flr[j] != 0) && (len < s->flr[j])) return false;
+
+  return true;
+}
 
 // Positions of a letter run where the case decides which letters the mask admits. Everywhere else the
 // two sets are equal, so the capitalisation is free to put either letter there and the group key does
@@ -3998,15 +4394,20 @@ static bool view_keep (const pcfg_global_t *pg, const pcfg_vreq_t *r, const pcfg
   // A letter run written out one character at a time. Which of the two images a character comes from is
   // what the capitalisation says, and how many bytes it takes is what the terminal says, so the two are
   // walked together rather than read off the mask.
+  //
+  // PCFG_WIDE_ANY asks for the words some capitalisation admits, taking each character from whichever
+  // image the mask admits. Every word a single capitalisation admits is among them.
 
   if (r->kind == PCFG_VIEW_WIDE)
   {
     if (len != r->want_len) return false;
 
+    const bool any = (r->key == PCFG_WIDE_ANY);
+
     const pcfg_tlist_t *c = &pg->lists[r->aux];
 
-    const u32 cat  = c->off[r->key];
-    const u32 clen = c->off[r->key + 1] - cat;
+    const u32 cat  = (any == true) ? 0     : c->off[r->key + 0];
+    const u32 clen = (any == true) ? t->ln : (c->off[r->key + 1] - cat);
 
     if (clen != t->ln) return false;
 
@@ -4029,6 +4430,27 @@ static bool view_keep (const pcfg_global_t *pg, const pcfg_vreq_t *r, const pcfg
         if (w == 0) return false;
       }
 
+      if (any == true)
+      {
+        bool lo_ok = true;
+        bool up_ok = (up != NULL);
+
+        for (u32 q = 0; q < w; q++)
+        {
+          if (mask_css_allows (mm, r->off + at + q, e[at + q]) == false) lo_ok = false;
+
+          if (up_ok == false) continue;
+
+          if (mask_css_allows (mm, r->off + at + q, up[at + q]) == false) up_ok = false;
+        }
+
+        if ((lo_ok == false) && (up_ok == false)) return false;
+
+        at += w;
+
+        continue;
+      }
+
       const bool upper = (c->buf[cat + ci] == 'U');
 
       if ((upper == true) && (up == NULL)) return false;
@@ -4048,10 +4470,19 @@ static bool view_keep (const pcfg_global_t *pg, const pcfg_vreq_t *r, const pcfg
     return true;
   }
 
-  // Every question names the length it wants, so a view holds entries of one length and the slot that
-  // reads it contributes exactly that many bytes.
+  if (r->kind == PCFG_VIEW_SPAN)
+  {
+    const bool inside = ((len >= r->want_len) && ((u64) len <= r->key));
+
+    return inside;
+  }
+
+  // Every other question names the length it wants, so a view holds entries of one length and the slot
+  // that reads it contributes exactly that many bytes.
 
   if (len != r->want_len) return false;
+
+  if (r->kind == PCFG_VIEW_LEN) return true;
 
   const mask_css_t *m = pg->mcss;
 
@@ -4117,8 +4548,8 @@ static int tlist_view (pcfg_global_t *pg, const pcfg_vreq_t *r)
     const u32 at  = t->off[i];
     const u32 len = t->off[i + 1] - at;
 
-    const u8 *e  = (hint == true) ? pg->hw[i].buf : (t->buf + at);
-    const u32 el = (hint == true) ? pg->hw[i].len : len;
+    const u8 *e  = (hint == true) ? pg->hw[hint_word_of (t, i)].buf : (t->buf + at);
+    const u32 el = (hint == true) ? pg->hw[hint_word_of (t, i)].len : len;
 
     if (view_keep (pg, r, t, i, e, el) == false) continue;
 
@@ -4158,6 +4589,9 @@ static int tlist_view (pcfg_global_t *pg, const pcfg_vreq_t *r)
   u32 w  = 0;
   u32 wb = 0;
 
+  u32 kept_lo = UINT32_MAX;
+  u32 kept_hi = 0;
+
   for (u32 b = 0; b < t->nb; b++)
   {
     const u32 start = t->b_start[b];
@@ -4170,10 +4604,13 @@ static int tlist_view (pcfg_global_t *pg, const pcfg_vreq_t *r)
       const u32 at  = t->off[i];
       const u32 len = t->off[i + 1] - at;
 
-      const u8 *e  = (hint == true) ? pg->hw[i].buf : (t->buf + at);
-      const u32 el = (hint == true) ? pg->hw[i].len : len;
+      const u8 *e  = (hint == true) ? pg->hw[hint_word_of (t, i)].buf : (t->buf + at);
+      const u32 el = (hint == true) ? pg->hw[hint_word_of (t, i)].len : len;
 
       if (view_keep (pg, r, t, i, e, el) == false) continue;
+
+      kept_lo = MIN (kept_lo, el);
+      kept_hi = MAX (kept_hi, el);
 
       v.off[w] = wb;
 
@@ -4204,6 +4641,14 @@ static int tlist_view (pcfg_global_t *pg, const pcfg_vreq_t *r)
   v.min_len   = r->want_len;
   v.max_len   = r->want_len;
 
+  // A span keeps words of several lengths, so it is as long as what it kept.
+
+  if (r->kind == PCFG_VIEW_SPAN)
+  {
+    v.min_len = kept_lo;
+    v.max_len = kept_hi;
+  }
+
   tlist_mark_order (&v);
 
   // Assigning the result straight back would lose the only pointer to the old array, which realloc keeps
@@ -4224,27 +4669,119 @@ static int tlist_view (pcfg_global_t *pg, const pcfg_vreq_t *r)
   return made;
 }
 
+// Whether a question names one capitalisation, which it reads from the list aux. No other question
+// depends on aux, and a PLAIN, WORD or CASE question leaves it unset.
+
+static bool view_reads_aux (const pcfg_vreq_t *q)
+{
+  if (q->kind != PCFG_VIEW_WIDE) return false;
+  if (q->key  == PCFG_WIDE_ANY)  return false;
+
+  return true;
+}
+
+// Whether two questions are the same. Offsets are compared relative to where the fragment stood, see
+// view_get (). amb is not compared, because mask_amb () derives it from off and want_len alone, both of
+// which are.
+//
+// aux is compared where the question reads it. A later contains= pass meets one letter list paired with
+// several capitalisation lists of one entry each, and each of them names its capitalisation as entry 0.
+
+static bool view_same (const pcfg_vreq_t *q, const pcfg_vreq_t *k)
+{
+  if (q->kind     != k->kind)     return false;
+  if (q->parent   != k->parent)   return false;
+  if (q->want_len != k->want_len) return false;
+  if (q->key      != k->key)      return false;
+
+  if ((q->off + k->base) != (k->off + q->base)) return false;
+
+  if ((view_reads_aux (q) == true) && (q->aux != k->aux)) return false;
+
+  return true;
+}
+
+// Hashes what view_same () compares. off - base wraps the same way for two questions that view_same ()
+// calls equal, so it stands for the offset relative to the fragment.
+
+static u32 view_hash (const pcfg_vreq_t *q)
+{
+  const u32 rel = q->off - q->base;
+
+  const u64 aux = (view_reads_aux (q) == true) ? q->aux : 0;
+
+  u64 h = ((u64) q->kind << 56) ^ ((u64) q->parent << 32) ^ ((u64) q->want_len << 16) ^ (u64) rel;
+
+  h ^= q->key * 0x9e3779b97f4a7c15ULL;
+  h ^= aux    * 0xc2b2ae3d27d4eb4fULL;
+  h ^= h >> 31;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 29;
+
+  const u32 out = (u32) h;
+
+  return out;
+}
+
+static void view_insert (pcfg_mctx_t *mc, const u32 i)
+{
+  const u32 mask = mc->hcap - 1;
+
+  u32 at = view_hash (&mc->ent[i].req) & mask;
+
+  while (mc->hix[at] != 0) at = (at + 1) & mask;
+
+  mc->hix[at] = i + 1;
+}
+
+// Builds the index again for a cache that has just grown. The index is twice the cache's capacity, so it
+// is never more than half full and a probe always ends at an empty slot.
+
+static void view_index (pcfg_mctx_t *mc)
+{
+  hcfree (mc->hix);
+
+  mc->hcap = mc->cap * 2;
+  mc->hix  = (u32 *) hccalloc (mc->hcap, sizeof (u32));
+
+  if (mc->hix == NULL) return;
+
+  for (u32 i = 0; i < mc->cnt; i++) view_insert (mc, i);
+}
+
 // The same question asked twice gets the same answer, and a grammar asks a few thousand times what is
 // a few dozen distinct questions: one list at one offset serves every structure that puts it there.
 
 static int view_get (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_vreq_t *r)
 {
-  for (u32 i = 0; i < mc->cnt; i++)
+  // A contains= run asks the same question with the fragment at every offset, and what a slot keeps
+  // depends only on where it sits against the fragment. So offsets are compared relative to it, which
+  // lets one list serve every offset. In a mask= run base is zero and this is the offset itself.
+
+  pcfg_vreq_t k = *r;
+
+  k.base = mc->base;
+
+  if (mc->hix != NULL)
   {
-    const pcfg_vreq_t *q = &mc->ent[i].req;
+    const u32 mask = mc->hcap - 1;
 
-    if (q->kind     != r->kind)     continue;
-    if (q->parent   != r->parent)   continue;
-    if (q->off      != r->off)      continue;
-    if (q->want_len != r->want_len) continue;
-    if (q->key      != r->key)      continue;
+    for (u32 at = view_hash (&k) & mask; mc->hix[at] != 0; at = (at + 1) & mask)
+    {
+      const pcfg_vcache_t *c = &mc->ent[mc->hix[at] - 1];
 
-    // amb is not compared, because mask_amb () derives it from off and want_len alone, both of which are.
-
-    return mc->ent[i].made;
+      if (view_same (&c->req, &k) == true) return c->made;
+    }
+  }
+  else
+  {
+    for (u32 i = 0; i < mc->cnt; i++)
+    {
+      if (view_same (&mc->ent[i].req, &k) == true) return mc->ent[i].made;
+    }
   }
 
-  const int made = tlist_view (pg, r);
+  const int made = tlist_view (pg, &k);
 
   if (made == PCFG_VIEW_FULL) mc->full = true;
 
@@ -4261,14 +4798,25 @@ static int view_get (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_vreq_t *r)
 
     mc->ent = grown;
     mc->cap = want;
+
+    view_index (mc);
   }
 
-  mc->ent[mc->cnt].req  = *r;
+  mc->ent[mc->cnt].req  = k;
   mc->ent[mc->cnt].made = made;
+
+  if (mc->hix != NULL) view_insert (mc, mc->cnt);
 
   mc->cnt++;
 
   return made;
+}
+
+static void mctx_free (pcfg_mctx_t *mc)
+{
+  hcfree (mc->ent);
+  hcfree (mc->hix);
+  hcfree (mc->dead);
 }
 
 // The byte lengths a slot may contribute, one bit per length. One length for nearly every list, and one
@@ -4293,9 +4841,9 @@ static bool slot_lengths (const pcfg_global_t *pg, const pcfg_tlist_t *t, u32 *o
     if (pg->hint_cased == false) return false;
     if (pg->hw == NULL) return false;
 
-    for (u32 i = 0; i < pg->hw_cnt; i++)
+    for (u32 i = 0; i < t->cnt; i++)
     {
-      const u32 len = pg->hw[i].len;
+      const u32 len = pg->hw[hint_word_of (t, i)].len;
 
       if (len == 0) continue;
       if (len > PW_MAX) continue;
@@ -4344,10 +4892,30 @@ typedef struct
 // Walking one structure over the mask. Each slot in turn is asked which of its terminals may stand
 // where the slots in front of it leave off, and a slot with more than one answer branches. A walk that
 // reaches the end of the structure exactly at the end of the mask is one variant of it.
+//
+// A walk placing a contains= fragment is done as soon as the fragment is behind it. What follows may
+// spell anything, so the rest of the structure keeps the lists and the bounds it came with.
 
-static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *s, const u32 j, const u32 off, pcfg_var_t *cur, pcfg_var_t *out, u32 *out_cnt)
+static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *s, const u32 j, const u32 off, pcfg_var_t *cur, pcfg_var_t *out, u32 *out_cnt);
+
+static bool mask_step (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *s, const u32 j, const u32 off, pcfg_var_t *cur, pcfg_var_t *out, u32 *out_cnt)
 {
   if (*out_cnt >= PCFG_MASK_MAXVAR) return false;
+
+  if ((mc->fend != 0) && (off >= mc->fend))
+  {
+    for (u32 k = j; k < s->nslot; k++)
+    {
+      cur->list[k] = s->list[k];
+      cur->pin[k]  = 0;
+    }
+
+    out[*out_cnt] = *cur;
+
+    *out_cnt += 1;
+
+    return true;
+  }
 
   if (j == s->nslot)
   {
@@ -4387,6 +4955,7 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
     for (u32 len = 1; len <= PW_MAX; len++)
     {
       if (((lens[len / 32] >> (len % 32)) & 1) == 0) continue;
+      if (walk_len_ok (mc, s, j, len) == false) continue;
 
       if (mask_css_open (pg->mcss, off, len) == false) continue;
 
@@ -4409,25 +4978,58 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
     // Only a mask that admits a byte above 0x7e needs this. Where it does not, every character of more
     // than one byte is refused on its lead byte alone, so the grouped path below reaches the same answer
     // and costs one list per group instead of one per capitalisation per length.
+    //
+    // The terminals that are as many bytes long as the run has characters hold no such character, so the
+    // grouped path below takes those even here. A contains= run admits every byte around its piece, so a
+    // ruleset with a few such words in a list meets this path at every letter run of that list. Judging
+    // the ASCII words there one capitalisation at a time cost a list and a pass over the whole list for
+    // each capitalisation.
+    //
+    // A letter run of more than 64 characters cannot be keyed, because the group is a bit per character,
+    // so all of it is judged one capitalisation at a time. The stock pcfg_cracker ruleset trains runs of
+    // up to 228 characters, and their capitalisation lists hold one entry each.
 
-    if ((pg->lists[li].fixed_len != pg->lists[li].ln) && (pg->mcss_high == true))
+    const bool keyed = (n <= 64);
+
+    if (((pg->lists[li].fixed_len != pg->lists[li].ln) && (pg->mcss_high == true)) || (keyed == false))
     {
       const u32 ci = s->list[j + 1];
 
       for (u32 len = 1; len <= PW_MAX; len++)
       {
+        if ((len == n) && (keyed == true)) continue;
+
         if (((lens[len / 32] >> (len % 32)) & 1) == 0) continue;
+        if (walk_len_ok (mc, s, j, len) == false) continue;
 
         if ((off + len) > pg->mcss->cnt) continue;
 
         if (mask_css_open (pg->mcss, off, len) == true) continue;
+
+        // Nearly every capitalisation leaves nothing here, and asking each one reads the whole list. So
+        // the words some capitalisation admits are asked for once, and each capitalisation then reads
+        // only those.
+
+        pcfg_vreq_t ra;
+
+        ra.kind     = PCFG_VIEW_WIDE;
+        ra.parent   = li;
+        ra.off      = off;
+        ra.want_len = len;
+        ra.key      = PCFG_WIDE_ANY;
+        ra.amb      = 0;
+        ra.aux      = ci;
+
+        const int av = view_get (pg, mc, &ra);
+
+        if (av < 0) continue;
 
         for (u32 e = 0; e < pg->lists[ci].cnt; e++)
         {
           pcfg_vreq_t rw;
 
           rw.kind     = PCFG_VIEW_WIDE;
-          rw.parent   = li;
+          rw.parent   = (u32) av;
           rw.off      = off;
           rw.want_len = len;
           rw.key      = e;
@@ -4461,22 +5063,13 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
         }
       }
 
-      return true;
+      if (keyed == false) return true;
     }
 
     if ((off + n) > pg->mcss->cnt) return true;
+    if (walk_len_ok (mc, s, j, n) == false) return true;
 
     if (mask_css_open (pg->mcss, off, n) == true) return true;
-
-    // A letter run of more than 64 characters cannot be keyed, because the group is a bit per character.
-    // Nothing trains one, and a run that meets one says so rather than filtering it wrongly.
-
-    if (n > 64)
-    {
-      mc->deep++;
-
-      return true;
-    }
 
     const u32 cj = s->list[j + 1];
 
@@ -4593,6 +5186,7 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
   for (u32 len = 1; len <= PW_MAX; len++)
   {
     if (((lens[len / 32] >> (len % 32)) & 1) == 0) continue;
+    if (walk_len_ok (mc, s, j, len) == false) continue;
 
     if ((off + len) > pg->mcss->cnt) continue;
 
@@ -4636,6 +5230,27 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
   return true;
 }
 
+// What the walk finds from a slot on depends only on the slot and the offset it starts at, and not on
+// the lengths chosen in front of it. A flat token's slot branches on every length its words have, so a
+// structure holding several of them reaches one state along a great many paths. Placed deep in such a
+// structure, a contains= piece is reached by few of those paths, and the others run out of slots in
+// front of it. So a state that spelled no variant once is not walked again.
+
+static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *s, const u32 j, const u32 off, pcfg_var_t *cur, pcfg_var_t *out, u32 *out_cnt)
+{
+  const u32 at = (j * (MASK_CSS_MAXPOS + 1)) + off;
+
+  if (mc->dead[at] == mc->gen) return true;
+
+  const u32 was = *out_cnt;
+
+  const bool ok = mask_step (pg, mc, s, j, off, cur, out, out_cnt);
+
+  if ((ok == true) && (*out_cnt == was)) mc->dead[at] = mc->gen;
+
+  return ok;
+}
+
 // HOLDING A BOUNDED RUN INSIDE ITS BOUND
 //
 // pw_min and pw_max are held per slot: the ceiling and the floor grammar_load () gives each one say what
@@ -4652,6 +5267,12 @@ static bool mask_walk (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *
 // The bucket walk already reads both, and the counting and the unranking read the same predicate, so
 // neither can leave the bound afterwards.
 //
+// A hint slot is pinned as well, and it is pinned even where it is the only slot that varies. Its buckets
+// carry no length, so neither the ceiling grammar_load () gives it nor a pinned one can judge them, and
+// such a slot was never held at all. It is held by its list instead: the variant reads a list of only the
+// words that are that long, as a mask= walk would give it. Where that makes more combinations than the
+// pass carries, the last hint slot is left open and reads the words of the lengths the others leave it.
+//
 // The varlen regime is left alone. There a bucket may hold entries of several byte lengths and carries a
 // length of zero to say so, which is the one thing a pinned ceiling cannot judge.
 
@@ -4663,6 +5284,16 @@ typedef struct
   u32 cnt;
 
   u32 len[PCFG_MAXSLOT][PCFG_MASK_LENWORDS];
+
+  bool hint[PCFG_MAXSLOT];
+  u32  hints;
+
+  // A hint slot left out of the pinning, which then reads exactly what the pinned slots leave it, and
+  // the bytes its words span. open is PCFG_MAXSLOT where every slot that varies is pinned.
+
+  u32 open;
+  u32 open_lo;
+  u32 open_hi;
 
 } pcfg_pin_t;
 
@@ -4676,6 +5307,10 @@ typedef struct
   u32            base;
 
   bool over;
+
+  // The lists hint slots are pinned with, one per list and length, shared by every structure.
+
+  pcfg_mctx_t mc;
 
 } pcfg_pinctx_t;
 
@@ -4698,7 +5333,7 @@ static bool pin_room (pcfg_pinctx_t *pc)
 // One structure of the run, as it stands. A slot the pinning does not name keeps no bound of its own:
 // its list holds one byte length, so no ceiling and no floor can exclude a bucket of it.
 
-static bool pin_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_t *pin, const u16 *chosen)
+static bool pin_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_t *pin, const u16 *chosen, const u32 open_lo, const u32 open_hi)
 {
   if ((pc->cnt - pc->base) >= PCFG_PIN_MAXVAR)
   {
@@ -4711,7 +5346,73 @@ static bool pin_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_
 
   pcfg_struct_t n = *s;
 
-  if (pin != NULL)
+  if ((pin != NULL) && ((pin->hints > 0) || (pin->open < PCFG_MAXSLOT)))
+  {
+    u16 *sl = (u16 *) slots_alloc (pc->pg, (size_t) s->nslot * sizeof (u16));
+
+    if (sl == NULL) return false;
+
+    memcpy (sl, s->list, (size_t) s->nslot * sizeof (u16));
+
+    for (u32 i = 0; i < pin->cnt; i++)
+    {
+      if (pin->hint[i] == false) continue;
+
+      const u32 k = pin->slot[i];
+
+      pcfg_vreq_t r;
+
+      memset (&r, 0, sizeof (pcfg_vreq_t));
+
+      r.kind     = PCFG_VIEW_LEN;
+      r.parent   = s->list[k];
+      r.want_len = chosen[i];
+
+      const int v = view_get (pc->pg, &pc->mc, &r);
+
+      // No word of the list is that long, so this combination spells nothing.
+
+      if (v == PCFG_VIEW_EMPTY) return true;
+
+      if (v < 0) return false;
+
+      sl[k] = (u16) v;
+    }
+
+    // The open slot reads the words of the lengths the pinned slots leave room for. Where that is all of
+    // them, it keeps the list it came with.
+
+    if ((pin->open < PCFG_MAXSLOT) && ((open_lo > pin->open_lo) || (open_hi < pin->open_hi)))
+    {
+      const u32 k = pin->open;
+
+      pcfg_vreq_t r;
+
+      memset (&r, 0, sizeof (pcfg_vreq_t));
+
+      r.kind     = PCFG_VIEW_SPAN;
+      r.parent   = s->list[k];
+      r.want_len = open_lo;
+      r.key      = open_hi;
+
+      const int v = view_get (pc->pg, &pc->mc, &r);
+
+      if (v == PCFG_VIEW_EMPTY) return true;
+
+      if (v < 0) return false;
+
+      sl[k] = (u16) v;
+    }
+
+    // A structure whose pinned slots are all hint slots reads a list of one length wherever it varies, and
+    // needs no ceiling or floor at all. Where other slots are pinned too, theirs are written below.
+
+    n.list = sl;
+    n.cap  = NULL;
+    n.flr  = NULL;
+  }
+
+  if ((pin != NULL) && (pin->hints < pin->cnt))
   {
     u16 *sc = (u16 *) slots_alloc (pc->pg, (size_t) s->nslot * sizeof (u16));
     u16 *sf = (u16 *) slots_alloc (pc->pg, (size_t) s->nslot * sizeof (u16));
@@ -4723,6 +5424,8 @@ static bool pin_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_
 
     for (u32 i = 0; i < pin->cnt; i++)
     {
+      if (pin->hint[i] == true) continue;
+
       sc[pin->slot[i]] = chosen[i];
       sf[pin->slot[i]] = chosen[i];
     }
@@ -4740,16 +5443,118 @@ static bool pin_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_
   return true;
 }
 
-static bool pin_walk (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_t *pin, const u32 vi, const u32 spent, u16 *chosen)
+// A structure with more combinations than the pass carries keeps the per slot bound it came with. A hint
+// slot never had one, so it is given the words that bound would admit: no longer than what is left of
+// pw_max while every other slot spends its least, and no shorter than what pw_min still needs while they
+// spend their most. fixed and span are what the whole structure spends at its least and at its most.
+
+static bool span_emit (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const u32 fixed, const u32 span)
+{
+  if (pin_room (pc) == false) return false;
+
+  const pcfg_global_t *pg = pc->pg;
+
+  // At its least it is never longer than pw_max, or the grammar would not have kept it.
+
+  if (fixed > pg->pwmax) return true;
+
+  pcfg_struct_t n = *s;
+
+  u16 *sl = NULL;
+
+  for (u32 k = 0; k < s->nslot; k++)
+  {
+    if (s->kind[k] == PCFG_SLOT_MASK) continue;
+
+    // Read where it is used: view_get () below may move pg->lists.
+
+    const u32 li = s->list[k];
+
+    if (pg->lists[li].ty != 'H') continue;
+
+    const u32 lo = pg->lists[li].min_len;
+    const u32 hi = pg->lists[li].max_len;
+
+    if (lo == hi) continue;
+
+    const u32 cap  = pg->pwmax - (fixed - lo);
+    const u32 rest = span - hi;
+    const u32 flr  = (pg->pwmin > rest) ? (pg->pwmin - rest) : 0;
+
+    const u32 want_lo = MAX (flr, lo);
+    const u32 want_hi = MIN (cap, hi);
+
+    if ((want_lo == lo) && (want_hi == hi)) continue;
+
+    // No word of an admissible length, so this structure spells nothing inside the bound.
+
+    if (want_lo > want_hi) return true;
+
+    if (sl == NULL)
+    {
+      sl = (u16 *) slots_alloc (pc->pg, (size_t) s->nslot * sizeof (u16));
+
+      if (sl == NULL) return false;
+
+      memcpy (sl, s->list, (size_t) s->nslot * sizeof (u16));
+    }
+
+    pcfg_vreq_t r;
+
+    memset (&r, 0, sizeof (pcfg_vreq_t));
+
+    r.kind     = PCFG_VIEW_SPAN;
+    r.parent   = li;
+    r.want_len = want_lo;
+    r.key      = want_hi;
+
+    const int v = view_get (pc->pg, &pc->mc, &r);
+
+    if (v == PCFG_VIEW_EMPTY) return true;
+
+    if (v < 0) return false;
+
+    sl[k] = (u16) v;
+  }
+
+  if (sl != NULL) n.list = sl;
+
+  pc->out[pc->cnt] = n;
+
+  pc->cnt++;
+
+  return true;
+}
+
+static bool pin_walk (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_t *pin, const u32 *rest_lo, const u32 vi, const u32 spent, u16 *chosen)
 {
   const pcfg_global_t *pg = pc->pg;
 
-  if (vi == pin->cnt)
+  if ((vi == pin->cnt) && (pin->open == PCFG_MAXSLOT))
   {
     if (spent < pg->pwmin) return true;
     if (spent > pg->pwmax) return true;
 
-    const bool ok = pin_emit (pc, s, pin, chosen);
+    const bool ok = pin_emit (pc, s, pin, chosen, 0, 0);
+
+    return ok;
+  }
+
+  // With every other slot pinned, what the open slot may spend is exactly what is left of the bound.
+
+  if (vi == pin->cnt)
+  {
+    if (spent > pg->pwmax) return true;
+
+    const u32 left_lo = (pg->pwmin > spent) ? (pg->pwmin - spent) : 0;
+    const u32 left_hi = pg->pwmax - spent;
+
+    const u32 want_lo = MAX (left_lo, pin->open_lo);
+    const u32 want_hi = MIN (left_hi, pin->open_hi);
+
+    if (want_lo > want_hi) return true;
+
+    const bool ok = pin_emit (pc, s, pin, chosen, want_lo, want_hi);
 
     return ok;
   }
@@ -4759,25 +5564,110 @@ static bool pin_walk (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_
     if (((pin->len[vi][len / 32] >> (len % 32)) & 1) == 0) continue;
 
     // The lengths come in ascending order, so once one of them puts the total past the ceiling the
-    // longer ones do as well.
+    // longer ones do as well. An open slot spends at least its shortest word on top, and so does every
+    // pinned slot behind this one.
 
-    if ((spent + len) > pg->pwmax) break;
+    if ((spent + len + rest_lo[vi + 1] + pin->open_lo) > pg->pwmax) break;
 
     chosen[vi] = (u16) len;
 
-    if (pin_walk (pc, s, pin, vi + 1, spent + len, chosen) == false) return false;
+    if (pin_walk (pc, s, pin, rest_lo, vi + 1, spent + len, chosen) == false) return false;
   }
 
   return true;
+}
+
+// The shortest length a pinned slot's words come in, or one past the longest there is where it has none.
+
+static u32 pin_shortest (const pcfg_pin_t *pin, const u32 vi)
+{
+  for (u32 len = 1; len <= PW_MAX; len++)
+  {
+    if (((pin->len[vi][len / 32] >> (len % 32)) & 1) == 1) return len;
+  }
+
+  const u32 none = PW_MAX + 1;
+
+  return none;
+}
+
+// Every combination of the pinned slots' lengths that lands inside the bound, each a structure of its
+// own. false is a failed pass. A structure with more combinations than the pass carries comes back with
+// nothing of it kept and pc->over set.
+
+static bool pin_try (pcfg_pinctx_t *pc, const pcfg_struct_t *s, const pcfg_pin_t *pin, const u32 fixed)
+{
+  // What the slots that are not being pinned spend, which is the same at every combination. An open slot
+  // is not one of them: it spends whatever the combination leaves it.
+
+  u32 rest = fixed;
+
+  for (u32 i = 0; i < pin->cnt; i++) rest -= pc->pg->lists[s->list[pin->slot[i]]].min_len;
+
+  if (pin->open < PCFG_MAXSLOT) rest -= pin->open_lo;
+
+  // The fewest bytes the pinned slots from each one on can still spend. Without it the walk stops only
+  // where the slot it is choosing overflows the ceiling, and a prefix the slots behind it cannot fit is
+  // walked down to every one of its leaves. On a structure of many pinned slots that is most of a very
+  // large tree, and none of it is emitted, so the cap on combinations never ends the walk either.
+
+  u32 rest_lo[PCFG_MAXSLOT + 1];
+
+  rest_lo[pin->cnt] = 0;
+
+  for (u32 i = pin->cnt; i-- > 0; ) rest_lo[i] = rest_lo[i + 1] + pin_shortest (pin, i);
+
+  u16 chosen[PCFG_MAXSLOT];
+
+  if (pin_walk (pc, s, pin, rest_lo, 0, rest, chosen) == true) return true;
+
+  if (pc->over == false) return false;
+
+  pc->cnt = pc->base;
+
+  return true;
+}
+
+// The same pinning with its last hint slot left open. That divides the combinations by the number of
+// lengths the slot's words come in, and the slot is still held exactly, by what the others leave it.
+
+static void pin_open_last_hint (const pcfg_global_t *pg, const pcfg_struct_t *s, const pcfg_pin_t *pin, pcfg_pin_t *out)
+{
+  *out = *pin;
+
+  u32 h = 0;
+
+  for (u32 i = 0; i < pin->cnt; i++)
+  {
+    if (pin->hint[i] == true) h = i;
+  }
+
+  const u32 k = pin->slot[h];
+
+  out->open    = k;
+  out->open_lo = pg->lists[s->list[k]].min_len;
+  out->open_hi = pg->lists[s->list[k]].max_len;
+
+  for (u32 i = h; (i + 1) < pin->cnt; i++)
+  {
+    out->slot[i] = pin->slot[i + 1];
+    out->hint[i] = pin->hint[i + 1];
+
+    memcpy (out->len[i], pin->len[i + 1], sizeof (out->len[i]));
+  }
+
+  out->cnt   = pin->cnt   - 1;
+  out->hints = pin->hints - 1;
 }
 
 static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 {
   if (pg->pwmax == 0) return true;
 
-  // A mask pins every slot of every structure it keeps, so there is nothing left here to pin.
+  // A mask pins every slot of every structure it keeps, so there is nothing left here to pin. contains=
+  // leaves the slots behind its fragment as they are, so those are pinned here as in any other run.
 
-  if (pg->mcss != NULL) return true;
+  if (pg->mask != NULL) return true;
 
   if (pg->varlen == true) return true;
 
@@ -4799,7 +5689,11 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
     pcfg_pin_t pin;
 
-    pin.cnt = 0;
+    pin.cnt     = 0;
+    pin.hints   = 0;
+    pin.open    = PCFG_MAXSLOT;
+    pin.open_lo = 0;
+    pin.open_hi = 0;
 
     u32 fixed = 0;
     u32 span  = 0;
@@ -4819,18 +5713,8 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
       if (t->min_len == t->max_len) continue;
 
-      // A pin is a ceiling and a floor on the bucket's own length, and a hint list's buckets carry none:
-      // how long a hint is belongs to the word. So a structure holding one cannot be held this way and
-      // keeps the per slot bound it came with, which is the bound that cannot judge a sum.
-
-      if (t->ty == 'H')
-      {
-        pin.cnt = 0;
-
-        unknown = true;
-
-        break;
-      }
+      // How long a hint is belongs to the word, and slot_lengths () reads the words. Words a run takes
+      // from the hashes are not known here, so a structure holding one cannot be held at all.
 
       if (slot_lengths (pg, t, pin.len[pin.cnt]) == false)
       {
@@ -4842,6 +5726,9 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
       }
 
       pin.slot[pin.cnt] = k;
+      pin.hint[pin.cnt] = (t->ty == 'H');
+
+      if (t->ty == 'H') pin.hints++;
 
       pin.cnt++;
     }
@@ -4856,34 +5743,49 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
     if (unknown == true) unheld++;
 
-    if ((pin.cnt < 2) || (inside == true) || (unknown == true))
+    const bool alone = ((pin.cnt < 2) && (pin.hints == 0));
+
+    if ((alone == true) || (inside == true) || (unknown == true))
     {
-      if (pin_emit (&pc, s, NULL, NULL) == false) { hcfree (pc.out); return false; }
+      if (pin_emit (&pc, s, NULL, NULL, 0, 0) == false) { hcfree (pc.out); mctx_free (&pc.mc); return false; }
 
       continue;
     }
 
-    // What the slots that are not being pinned spend, which is the same at every combination.
+    bool ok = pin_try (&pc, s, &pin, fixed);
 
-    u32 rest = fixed;
-
-    for (u32 i = 0; i < pin.cnt; i++) rest -= pg->lists[s->list[pin.slot[i]]].min_len;
-
-    u16 chosen[PCFG_MAXSLOT];
-
-    if (pin_walk (&pc, s, &pin, 0, rest, chosen) == false)
+    if ((ok == true) && (pc.over == true) && (pin.hints > 0))
     {
-      if (pc.over == false) { hcfree (pc.out); return false; }
+      pc.over = false;
 
+      pcfg_pin_t part;
+
+      pin_open_last_hint (pg, s, &pin, &part);
+
+      ok = pin_try (&pc, s, &part, fixed);
+    }
+
+    if (ok == false)
+    {
+      hcfree (pc.out);
+      mctx_free (&pc.mc);
+
+      if (pc.mc.full == true) gerr (global_ctx, "pwmin %u and pwmax %u: holding the hint words to them needs more than the %d terminal lists a ruleset can hold", pg->pwmin, pg->pwmax, PCFG_LIST_CACHE);
+
+      return false;
+    }
+
+    if (pc.over == true)
+    {
       // More combinations than the pass carries. The structure keeps the per slot bound it came with,
-      // which is the bound that cannot judge a sum, so this is reported rather than passed over.
+      // which is the bound that cannot judge a sum, and its hint slots are given theirs as lists. So
+      // this is reported rather than passed over.
 
-      pc.cnt = pc.base;
       pc.over = false;
 
       loose++;
 
-      if (pin_emit (&pc, s, NULL, NULL) == false) { hcfree (pc.out); return false; }
+      if (span_emit (&pc, s, fixed, span) == false) { hcfree (pc.out); mctx_free (&pc.mc); return false; }
 
       continue;
     }
@@ -4894,6 +5796,8 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
     if (pc.cnt == pc.base) dropped++;
   }
+
+  mctx_free (&pc.mc);
 
   hcfree (pg->structs);
 
@@ -4927,6 +5831,409 @@ static bool bound_pin (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
   return true;
 }
 
+// The setting that filters the grammar, for a message that names it. A run names mask= or contains=,
+// never both.
+
+static const char *filter_name (const pcfg_global_t *pg)
+{
+  const char *name = (pg->contains != NULL) ? "contains" : "mask";
+
+  return name;
+}
+
+static const char *filter_arg (const pcfg_global_t *pg)
+{
+  const char *arg = (pg->contains != NULL) ? pg->contains : pg->mask;
+
+  return arg;
+}
+
+// One position of the working mask of a contains= run as it stands wherever the fragment is not: every
+// byte admitted, in either case, which is what a slot the fragment does not reach is held to.
+
+static void contains_open (mask_css_t *m, const u32 pos)
+{
+  memset (m->any[pos], 0xff, sizeof (m->any[pos]));
+  memset (m->up[pos],  0xff, sizeof (m->up[pos]));
+
+  m->has_any[pos] = true;
+  m->has_up[pos]  = true;
+  m->amb[pos]     = false;
+}
+
+// Writes the fragment into the working mask at off, or with put false opens those positions again.
+
+static void contains_place (pcfg_global_t *pg, const u32 off, const bool put)
+{
+  mask_css_t *m = pg->mcss;
+
+  const mask_css_t *f = pg->ccss;
+
+  for (u32 i = 0; i < f->cnt; i++)
+  {
+    const u32 pos = off + i;
+
+    if (put == false)
+    {
+      contains_open (m, pos);
+
+      continue;
+    }
+
+    memcpy (m->any[pos], f->any[i], sizeof (m->any[pos]));
+    memcpy (m->up[pos],  f->up[i],  sizeof (m->up[pos]));
+
+    m->has_any[pos] = f->has_any[i];
+    m->has_up[pos]  = f->has_up[i];
+    m->amb[pos]     = f->amb[i];
+  }
+}
+
+// Walks one structure over the mask as it now stands and appends every variant it finds to out, which
+// grows as it has to. False only where memory runs out. A structure that splits into more variants than
+// one walk carries is counted in over and appends nothing.
+
+static bool mask_variants (pcfg_global_t *pg, pcfg_mctx_t *mc, const pcfg_struct_t *s, pcfg_struct_t **out, u32 *out_cnt, u32 *out_cap, u32 *over)
+{
+  pcfg_var_t cur;
+  pcfg_var_t var[PCFG_MASK_MAXVAR];
+
+  u32 nvar = 0;
+
+  memset (&cur, 0, sizeof (pcfg_var_t));
+
+  if (mc->dead == NULL)
+  {
+    mc->dead = (u32 *) hccalloc (PCFG_WALK_STATES, sizeof (u32));
+
+    if (mc->dead == NULL) return false;
+  }
+
+  mc->gen++;
+
+  // A walk cut short at the variant bound has found part of the structure, and part of it is worse than
+  // none of it: the caller either ends the run or names what it left out.
+
+  if (mask_walk (pg, mc, s, 0, 0, &cur, var, &nvar) == false)
+  {
+    *over += 1;
+
+    return true;
+  }
+
+  for (u32 v = 0; v < nvar; v++)
+  {
+    if (*out_cnt == *out_cap)
+    {
+      const u32 old  = *out_cap;
+      const u32 want = (old == 0) ? PCFG_MASK_MAXVAR : (old * 2);
+
+      pcfg_struct_t *grown = (pcfg_struct_t *) hcrealloc (*out, (size_t) old * sizeof (pcfg_struct_t), (size_t) (want - old) * sizeof (pcfg_struct_t));
+
+      if (grown == NULL) return false;
+
+      *out     = grown;
+      *out_cap = want;
+    }
+
+    pcfg_struct_t n = *s;
+
+    u16 *sl = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
+
+    if (sl == NULL) return false;
+
+    memcpy (sl, var[v].list, (size_t) s->nslot * sizeof (u16));
+
+    n.list = sl;
+
+    // A slot the mask left alone is held to its length here rather than by a list of its own. Where any
+    // slot is, the ceiling and the floor are written from scratch: every other slot of the variant reads
+    // a list of one byte length, so no bound of the structure's own can exclude a bucket of it, and the
+    // bounds it came with were worked out over the wider lists it no longer reads.
+    //
+    // Behind a contains= fragment that is not so. Those slots still read the lists they came with, so
+    // they keep the bounds they came with too.
+
+    bool pinned = false;
+
+    for (u32 k = 0; k < s->nslot; k++)
+    {
+      if (var[v].pin[k] != 0) pinned = true;
+    }
+
+    if (pinned == true)
+    {
+      u16 *sc = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
+      u16 *sf = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
+
+      if ((sc == NULL) || (sf == NULL)) return false;
+
+      memcpy (sc, var[v].pin, (size_t) s->nslot * sizeof (u16));
+      memcpy (sf, var[v].pin, (size_t) s->nslot * sizeof (u16));
+
+      if (mc->fend != 0)
+      {
+        for (u32 k = 0; k < s->nslot; k++)
+        {
+          if (var[v].pin[k] != 0) continue;
+
+          if (s->cap != NULL) sc[k] = s->cap[k];
+          if (s->flr != NULL) sf[k] = s->flr[k];
+        }
+      }
+
+      n.cap = sc;
+      n.flr = sf;
+
+      pg->bounded = true;
+    }
+
+    (*out)[*out_cnt] = n;
+
+    *out_cnt += 1;
+  }
+
+  return true;
+}
+
+// What a pass of the filter did, added up over the passes a run makes.
+
+typedef struct
+{
+  u32 built;
+
+  // Placements a contains= pass left out because they passed the variant bound, the structures they
+  // belong to, and the share of the grammar those structures carry, summed over the passes, which is
+  // an upper bound of what was lost.
+
+  u32    over;
+  u32    skipped;
+  double share;
+
+} pcfg_fstat_t;
+
+// Whether the piece of this pass can stand at off without taking a byte of a piece placed before it. had
+// is where those pieces stand in the structure being walked.
+
+static bool contains_apart (const pcfg_global_t *pg, const u8 *had, const u32 off, const u32 flen)
+{
+  for (u32 j = 0; j < pg->cpass; j++)
+  {
+    const u32 lo = had[j];
+    const u32 hi = lo + pg->cpiece[j]->cnt;
+
+    if ((off + flen) <= lo) continue;
+    if (off >= hi) continue;
+
+    return false;
+  }
+
+  return true;
+}
+
+static bool claim_grow (u8 **claim, u32 *cap, const u32 need)
+{
+  if (*cap >= need) return true;
+
+  u32 want = (*cap == 0) ? PCFG_MASK_MAXVAR : *cap;
+
+  while (want < need) want *= 2;
+
+  u8 *grown = (u8 *) hcrealloc (*claim, (size_t) *cap * PCFG_CONTAINS_MAX, (size_t) (want - *cap) * PCFG_CONTAINS_MAX);
+
+  if (grown == NULL) return false;
+
+  *claim = grown;
+  *cap   = want;
+
+  return true;
+}
+
+// One pass of the filter over the grammar as it stands. A mask= run makes one, walking the mask once per
+// structure. A contains= run makes one per piece, placing the piece at every offset a structure can
+// reach, each placement a mask of its own that says nothing about the bytes around it. A candidate that
+// holds the piece is in exactly the variants of its structure that put the piece where the candidate has
+// it, so the pass keeps every such candidate at the cost it had, and one that holds it twice is made
+// twice. The next piece then filters what this one left, at the offsets the pieces before it left free.
+// Each variant records where its piece stands, so no two pieces of a candidate share a byte, and 931
+// holds 93 or 31 but not both.
+
+static bool filter_pass (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, pcfg_fstat_t *st)
+{
+  pcfg_mctx_t mc;
+
+  memset (&mc, 0, sizeof (pcfg_mctx_t));
+
+  pcfg_struct_t *out = (pcfg_struct_t *) hcmalloc ((size_t) pg->structs_cnt * sizeof (pcfg_struct_t));
+
+  if (out == NULL) return false;
+
+  u32 out_cnt = 0;
+  u32 out_cap = pg->structs_cnt;
+
+  u32 over = 0;
+
+  const u32 flen = (pg->contains != NULL) ? pg->ccss->cnt : 0;
+
+  u8 *claim = NULL;
+
+  u32 claim_cap = 0;
+
+  u32 skipped = 0;
+
+  double skip_mass = 0.0;
+  double all_mass  = 0.0;
+
+  for (u32 si = 0; si < pg->structs_cnt; si++)
+  {
+    const pcfg_struct_t *s = &pg->structs[si];
+
+    if (pg->contains == NULL)
+    {
+      if (mask_variants (pg, &mc, s, &out, &out_cnt, &out_cap, &over) == false) { hcfree (out); mctx_free (&mc); return false; }
+
+      continue;
+    }
+
+    const u8 *had = (pg->claim != NULL) ? &pg->claim[(size_t) si * PCFG_CONTAINS_MAX] : NULL;
+
+    // The variants of one structure stay together, so the grammar keeps its order. The piece can stand at
+    // every offset that leaves it inside the longest candidate the structure spells.
+
+    u32 hi = 0;
+
+    for (u32 j = 0; j < s->nslot; j++)
+    {
+      if (s->kind[j] != PCFG_SLOT_TERM) continue;
+
+      hi += pg->lists[s->list[j]].max_len;
+    }
+
+    if (hi > MASK_CSS_MAXPOS) hi = MASK_CSS_MAXPOS;
+
+    if ((pg->pwmax != 0) && (hi > pg->pwmax)) hi = pg->pwmax;
+
+    const u32 over_was = over;
+
+    for (u32 off = 0; (off + flen) <= hi; off++)
+    {
+      if (contains_apart (pg, had, off, flen) == false) continue;
+
+      const u32 was = out_cnt;
+
+      contains_place (pg, off, true);
+
+      mc.base = off;
+      mc.fend = off + flen;
+
+      const bool ok = mask_variants (pg, &mc, s, &out, &out_cnt, &out_cap, &over);
+
+      contains_place (pg, off, false);
+
+      if (ok == false) { hcfree (out); hcfree (claim); mctx_free (&mc); return false; }
+
+      if (claim_grow (&claim, &claim_cap, out_cnt) == false) { hcfree (out); hcfree (claim); mctx_free (&mc); return false; }
+
+      // off is below MASK_CSS_MAXPOS, so it fits the byte it is kept in.
+
+      for (u32 v = was; v < out_cnt; v++)
+      {
+        u8 *c = &claim[(size_t) v * PCFG_CONTAINS_MAX];
+
+        if (pg->cpass > 0) memcpy (c, had, pg->cpass);
+
+        c[pg->cpass] = (u8) off;
+      }
+    }
+
+    const double mass = exp2 (-(double) s->cost / (double) pg->scale);
+
+    all_mass += mass;
+
+    if (out_cnt > PCFG_CONTAINS_MAXSTRUCT) break;
+
+    if (over == over_was) continue;
+
+    skipped   += 1;
+    skip_mass += mass;
+  }
+
+  if (out_cnt > PCFG_CONTAINS_MAXSTRUCT)
+  {
+    hcfree (out);
+    hcfree (claim);
+    mctx_free (&mc);
+
+    gerr (global_ctx, "contains %s: its pieces split this grammar into more than %u structures, which is more than the filter carries. Longer pieces, fewer of them, or pwmin and pwmax keep it smaller", pg->contains, PCFG_CONTAINS_MAXSTRUCT);
+
+    return false;
+  }
+
+  for (u32 i = 0; i < mc.cnt; i++)
+  {
+    if (mc.ent[i].made == PCFG_VIEW_EMPTY) continue;
+    if (mc.ent[i].made == (int) mc.ent[i].req.parent) continue;
+
+    st->built++;
+  }
+
+  const bool full   = mc.full;
+  const bool groups = mc.groups;
+
+  mctx_free (&mc);
+
+  if (full == true)
+  {
+    hcfree (out);
+    hcfree (claim);
+
+    gerr (global_ctx, "%s %s: filtering this grammar needs more than the %d terminal lists a ruleset can hold", filter_name (pg), filter_arg (pg), PCFG_LIST_CACHE);
+
+    return false;
+  }
+
+  if (groups == true)
+  {
+    hcfree (out);
+    hcfree (claim);
+
+    gerr (global_ctx, "%s %s: a letter run of it needs more than %d capitalisation groups, which is more than the filter carries. A charset holding letters of one case, or a different set of letters per case, is what multiplies them", filter_name (pg), filter_arg (pg), PCFG_MASK_MAXGROUP);
+
+    return false;
+  }
+
+  // Splitting a structure past the variant bound would mean enumerating part of it, which is a quiet
+  // loss of reach. A contains= run reaches that bound only where the slots in front of a deep placement
+  // spell its offset in hundreds of ways, which is a long run of characters of varying byte length. It
+  // leaves those placements out and says how much of the grammar they belong to instead.
+
+  if ((over > 0) && (pg->contains == NULL))
+  {
+    hcfree (out);
+    hcfree (claim);
+
+    gerr (global_ctx, "%s %s: %u structures split into more than %d variants under it, which is more than the filter carries", filter_name (pg), filter_arg (pg), over, PCFG_MASK_MAXVAR);
+
+    return false;
+  }
+
+  st->over    += over;
+  st->skipped += skipped;
+
+  if (all_mass > 0.0) st->share += skip_mass / all_mass;
+
+  hcfree (pg->structs);
+
+  pg->structs     = out;
+  pg->structs_cnt = out_cnt;
+
+  hcfree (pg->claim);
+
+  pg->claim = claim;
+
+  return true;
+}
+
 // The grammar the mask leaves. Runs after the lists are cut and the structures resolved, and before
 // the tables are keyed, so a masked run keys as the grammar it actually enumerates and reads none of
 // the cached tables of the run without the mask.
@@ -4939,152 +6246,30 @@ static bool mask_filter (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
   hc_timer_set (&t_f);
 
-  pcfg_mctx_t mc;
-
-  memset (&mc, 0, sizeof (pcfg_mctx_t));
-
-  pcfg_struct_t *out = (pcfg_struct_t *) hcmalloc ((size_t) pg->structs_cnt * sizeof (pcfg_struct_t));
-
-  if (out == NULL) return false;
-
-  u32 out_cnt = 0;
-  u32 out_cap = pg->structs_cnt;
-
   const u32 was = pg->structs_cnt;
 
-  u32 over = 0;
+  pcfg_fstat_t st;
 
-  for (u32 si = 0; si < pg->structs_cnt; si++)
+  memset (&st, 0, sizeof (pcfg_fstat_t));
+
+  if (pg->contains == NULL)
   {
-    const pcfg_struct_t *s = &pg->structs[si];
-
-    pcfg_var_t cur;
-    pcfg_var_t var[PCFG_MASK_MAXVAR];
-
-    u32 nvar = 0;
-
-    memset (&cur, 0, sizeof (pcfg_var_t));
-
-    if (mask_walk (pg, &mc, s, 0, 0, &cur, var, &nvar) == false) over++;
-
-    for (u32 v = 0; v < nvar; v++)
-    {
-      if (out_cnt == out_cap)
-      {
-        const u32 old = out_cap;
-
-        out_cap = (old == 0) ? PCFG_MASK_MAXVAR : (old * 2);
-
-        pcfg_struct_t *grown = (pcfg_struct_t *) hcrealloc (out, (size_t) old * sizeof (pcfg_struct_t), (size_t) (out_cap - old) * sizeof (pcfg_struct_t));
-
-        if (grown == NULL) { hcfree (out); hcfree (mc.ent); return false; }
-
-        out = grown;
-      }
-
-      pcfg_struct_t n = *s;
-
-      u16 *sl = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
-
-      if (sl == NULL) { hcfree (out); hcfree (mc.ent); return false; }
-
-      memcpy (sl, var[v].list, (size_t) s->nslot * sizeof (u16));
-
-      n.list = sl;
-
-      // A slot the mask left alone is held to its length here rather than by a list of its own. Where any
-      // slot is, the ceiling and the floor are written from scratch: every other slot of the variant reads
-      // a list of one byte length, so no bound of the structure's own can exclude a bucket of it, and the
-      // bounds it came with were worked out over the wider lists it no longer reads.
-
-      bool pinned = false;
-
-      for (u32 k = 0; k < s->nslot; k++)
-      {
-        if (var[v].pin[k] != 0) pinned = true;
-      }
-
-      if (pinned == true)
-      {
-        u16 *sc = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
-        u16 *sf = (u16 *) slots_alloc (pg, (size_t) s->nslot * sizeof (u16));
-
-        if ((sc == NULL) || (sf == NULL)) { hcfree (out); hcfree (mc.ent); return false; }
-
-        memcpy (sc, var[v].pin, (size_t) s->nslot * sizeof (u16));
-        memcpy (sf, var[v].pin, (size_t) s->nslot * sizeof (u16));
-
-        n.cap = sc;
-        n.flr = sf;
-
-        pg->bounded = true;
-      }
-
-      out[out_cnt] = n;
-
-      out_cnt++;
-    }
+    if (filter_pass (global_ctx, pg, &st) == false) return false;
   }
 
-  u32 built = 0;
-
-  for (u32 i = 0; i < mc.cnt; i++)
+  for (u32 k = 0; k < pg->cpiece_cnt; k++)
   {
-    if (mc.ent[i].made == PCFG_VIEW_EMPTY) continue;
-    if (mc.ent[i].made == (int) mc.ent[i].req.parent) continue;
+    pg->ccss  = pg->cpiece[k];
+    pg->cpass = k;
 
-    built++;
+    if (filter_pass (global_ctx, pg, &st) == false) return false;
   }
 
-  const u32  deep   = mc.deep;
-  const bool full   = mc.full;
-  const bool groups = mc.groups;
+  hcfree (pg->claim);
 
-  hcfree (mc.ent);
+  pg->claim = NULL;
 
-  if (full == true)
-  {
-    hcfree (out);
-
-    gerr (global_ctx, "mask %s: filtering this grammar needs more than the %d terminal lists a ruleset can hold", pg->mask, PCFG_LIST_CACHE);
-
-    return false;
-  }
-
-  if (groups == true)
-  {
-    hcfree (out);
-
-    gerr (global_ctx, "mask %s: a letter run of it needs more than %d capitalisation groups, which is more than the filter carries. A charset holding letters of one case, or a different set of letters per case, is what multiplies them", pg->mask, PCFG_MASK_MAXGROUP);
-
-    return false;
-  }
-
-  if (deep > 0)
-  {
-    hcfree (out);
-
-    gerr (global_ctx, "mask %s: %u structures hold a letter run of more than 64 characters, which is more than this filter keys", pg->mask, deep);
-
-    return false;
-  }
-
-  // Splitting a structure past the variant bound would mean enumerating part of it, which is a quiet
-  // loss of reach.
-
-  if (over > 0)
-  {
-    hcfree (out);
-
-    gerr (global_ctx, "mask %s: %u structures split into more than %d variants under this mask, which is more than the filter carries", pg->mask, over, PCFG_MASK_MAXVAR);
-
-    return false;
-  }
-
-  hcfree (pg->structs);
-
-  pg->structs     = out;
-  pg->structs_cnt = out_cnt;
+  const u32 out_cnt = pg->structs_cnt;
 
   // Terminal lists the filtered grammar cannot reach are dropped rather than left for the device pool to
   // carry. The pool is sized from pg->lists whether a structure points at a list or not, and so is the
@@ -5146,17 +6331,28 @@ static bool mask_filter (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
   if (out_cnt == 0)
   {
-    gerr (global_ctx, "mask %s: no structure of this grammar spells a candidate this mask admits", pg->mask);
+    gerr (global_ctx, "%s %s: no structure of this grammar spells a candidate it admits", filter_name (pg), filter_arg (pg));
 
     return false;
   }
 
-  if (global_ctx->quiet == false)
-  {
-    char display[32];
+  if (global_ctx->quiet == true) return true;
 
-    pmsg (pg, "pcfg: mask %s keeps %u of %u structures and filtered %u terminal lists, in %s",
-      pg->mask, out_cnt, was, built, pcfg_duration ((hc_timer_get (t_f) / 1000.0), display, sizeof (display)));
+  char display[32];
+
+  pcfg_duration ((hc_timer_get (t_f) / 1000.0), display, sizeof (display));
+
+  if (pg->contains != NULL)
+  {
+    const char *how = (pg->cpiece_cnt == 1) ? "one for each place it can stand" : "one for each way its pieces can stand apart";
+
+    pmsg (pg, "pcfg: contains %s turns %u structures into %u, %s, and filtered %u terminal lists, in %s", pg->contains, was, out_cnt, how, st.built, display);
+
+    if (st.over > 0) pmsg (pg, "pcfg: contains %s leaves out %u places in %u structures, whose slots in front of it reach the place in more than %d ways. Those structures carry at most %.4f%% of the grammar", pg->contains, st.over, st.skipped, PCFG_MASK_MAXVAR, 100.0 * st.share);
+  }
+  else
+  {
+    pmsg (pg, "pcfg: mask %s keeps %u of %u structures and filtered %u terminal lists, in %s", pg->mask, out_cnt, was, st.built, display);
   }
 
   return true;
@@ -5180,7 +6376,18 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
   {
     if (merge_read (&gm, &roots[i], "Grammar/grammar.txt") == true) continue;
 
+    if (gm.failed == true) break;
+
     gerr (global_ctx, "%s: cannot read Grammar/grammar.txt. expected a pcfg_cracker ruleset directory, or one archived into a single file", roots[i].dir);
+
+    merge_free (&gm);
+
+    return -1;
+  }
+
+  if (gm.failed == true)
+  {
+    gerr (global_ctx, "pcfg: out of memory reading Grammar/grammar.txt");
 
     merge_free (&gm);
 
@@ -5219,6 +6426,8 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
   pg->structs = (pcfg_struct_t *) hccalloc (cap, sizeof (pcfg_struct_t));
 
   char line[HCBUFSIZ_TINY];
+
+  bool oom = false;
 
   u32 dropped_m = 0;
   u32 dropped_t = 0;
@@ -5316,6 +6525,8 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
         pl.pg = pg; pl.roots = roots; pl.nroots = nroots;
         pl.need = need; pl.ok = okv; pl.cnt = ncnt; pl.next = 0;
 
+        pl.oom = false;
+
         hc_thread_mutex_init (pl.mux);
 
         const u32 nworker = pcfg_workers ();
@@ -5337,6 +6548,13 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
         for (u32 i = 0; i < live; i++) hc_thread_join (worker[i]);
 
         hc_thread_mutex_delete (pl.mux);
+
+        if (pl.oom == true)
+        {
+          gerr (global_ctx, "pcfg: out of memory loading the terminal lists");
+
+          oom = true;
+        }
 
         // Only a list that loaded gets a name, so the structures naming a failed one are dropped.
 
@@ -5386,7 +6604,7 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
 
   hc_timer_set (&t_gr);
 
-  for (u32 e = 0; e < gm.cnt; e++)
+  for (u32 e = 0; (e < gm.cnt) && (oom == false); e++)
   {
     const u32 vlen = gm.ent[e].len;
 
@@ -5451,6 +6669,13 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
 
       const int li = list_get (global_ctx, pg, roots, nroots, ty, len, cache, lut);
 
+      if (li == LIST_OOM)
+      {
+        oom = true;
+
+        break;
+      }
+
       if (li == -1) { ok = false; break; }
 
       s.kind[s.nslot] = PCFG_SLOT_TERM;
@@ -5490,6 +6715,13 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
 
         const int ci = list_get (global_ctx, pg, roots, nroots, 'C', clen, cache, lut);
 
+        if (ci == LIST_OOM)
+        {
+          oom = true;
+
+          break;
+        }
+
         if (ci == -1) { ok = false; break; }
 
         s.kind[s.nslot] = PCFG_SLOT_MASK;
@@ -5500,6 +6732,8 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
         s.nslot++;
       }
     }
+
+    if (oom == true) break;
 
     if (ok == false) { dropped_t++; continue; }
 
@@ -5558,9 +6792,20 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
     {
       const size_t old = cap;
 
-      cap *= 2;
+      pcfg_struct_t *structs = (pcfg_struct_t *) hcrealloc (pg->structs, old * sizeof (pcfg_struct_t), (old * 2) * sizeof (pcfg_struct_t));
 
-      pg->structs = (pcfg_struct_t *) hcrealloc (pg->structs, old * sizeof (pcfg_struct_t), cap * sizeof (pcfg_struct_t));
+      if (structs == NULL)
+      {
+        gerr (global_ctx, "pcfg: out of memory reading the grammar, after %u structures", pg->structs_cnt);
+
+        oom = true;
+
+        break;
+      }
+
+      pg->structs = structs;
+
+      cap = old * 2;
 
       memset (pg->structs + old, 0, (cap - old) * sizeof (pcfg_struct_t));
     }
@@ -5649,15 +6894,19 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
     if ((max_structs != 0) && (pg->structs_cnt >= max_structs)) break;
   }
 
-  char display[32];
-
-  if (global_ctx->quiet == false) pmsg (pg, "pcfg: grammar read in %s, %u structures", pcfg_duration ((hc_timer_get (t_gr) / 1000.0), display, sizeof (display)), pg->structs_cnt);
-
   merge_free (&gm);
 
   hcfree (cache);
 
   hcfree (lut);
+
+  // The error was set where the allocation failed.
+
+  if (oom == true) return -1;
+
+  char display[32];
+
+  if (global_ctx->quiet == false) pmsg (pg, "pcfg: grammar read in %s, %u structures", pcfg_duration ((hc_timer_get (t_gr) / 1000.0), display, sizeof (display)), pg->structs_cnt);
 
   // Structures and M lines are two ways for a grammar to carry mass, so it is empty only when it
   // has neither, and a ruleset trained without coverage is all M line. A grammar whose structures
@@ -5725,9 +6974,9 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
 
   if (bound_pin (global_ctx, pg) == false) return -1;
 
-  // Before the suffix sweep below, and that matters: the sweep is what fills a structure's suf, usuf and
-  // udev, and the filter copies a structure into one variant per case group. Run the other way round,
-  // every variant of a structure would carry the same three pointers and global_term () would free each
+  // Before the suffix sweep below, and that matters: the sweep is what fills a structure's suf and
+  // usuf, and the filter copies a structure into one variant per case group. Run the other way round,
+  // every variant of a structure would carry the same two pointers and global_term () would free each
   // of them once per variant.
 
   if (mask_filter (global_ctx, pg) == false) return -1;
@@ -5754,6 +7003,8 @@ static int grammar_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
     if (global_ctx->quiet == false) pmsg (pg, "pcfg: building suffix tables for %u structures", pg->structs_cnt);
 
     structs_sweep (pg, build_suffix);
+
+    if (rows_complete (global_ctx, pg, false) == false) return -1;
 
     if (global_ctx->quiet == false) pmsg (pg, "pcfg: suffix tables built in %s", pcfg_duration ((hc_timer_get (t_sweep) / 1000.0), display, sizeof (display)));
 
@@ -5796,6 +7047,11 @@ typedef struct
   u32 *slot;
   u32  mask;
 
+  // Set when buf or off could not grow. Every id handed out from then on is 0, so the caller has to
+  // look here before it uses one.
+
+  bool failed;
+
 } pcfg_intern_t;
 
 static u64 intern_hash (const u8 *v, const u32 len)
@@ -5825,6 +7081,8 @@ static void intern_init (pcfg_intern_t *in)
 
   in->mask = (1 << 13) - 1;
   in->slot = (u32 *) hccalloc (in->mask + 1, sizeof (u32));
+
+  in->failed = false;
 }
 
 static void intern_free (pcfg_intern_t *in)
@@ -5863,6 +7121,8 @@ static void intern_rehash (pcfg_intern_t *in)
 
 static u32 intern_get (pcfg_intern_t *in, const u8 *v, const u32 len)
 {
+  if (in->failed == true) return 0;
+
   const u64 h = intern_hash (v, len);
 
   u32 at = (u32) (h & in->mask);
@@ -5882,18 +7142,39 @@ static u32 intern_get (pcfg_intern_t *in, const u8 *v, const u32 len)
   {
     const u64 old = in->buf_cap;
 
-    while (in->buf_len + len > in->buf_cap) in->buf_cap *= 2;
+    u64 cap = old;
 
-    in->buf = (u8 *) hcrealloc (in->buf, old, in->buf_cap);
+    while (in->buf_len + len > cap) cap *= 2;
+
+    u8 *buf = (u8 *) hcrealloc (in->buf, old, cap);
+
+    if (buf == NULL)
+    {
+      in->failed = true;
+
+      return 0;
+    }
+
+    in->buf     = buf;
+    in->buf_cap = cap;
   }
 
   if (in->cnt == in->cap)
   {
     const u32 old = in->cap;
+    const u32 cap = old * 2;
 
-    in->cap *= 2;
+    u32 *off = (u32 *) hcrealloc (in->off, (old + 1) * sizeof (u32), (cap + 1) * sizeof (u32));
 
-    in->off = (u32 *) hcrealloc (in->off, (old + 1) * sizeof (u32), (in->cap + 1) * sizeof (u32));
+    if (off == NULL)
+    {
+      in->failed = true;
+
+      return 0;
+    }
+
+    in->off = off;
+    in->cap = cap;
   }
 
   memcpy (in->buf + in->buf_len, v, len);
@@ -6043,6 +7324,8 @@ static int omen_load_one (generic_global_ctx_t *global_ctx, const pcfg_global_t 
   size_t rcap = 1 << 16;
   size_t rcnt = 0;
 
+  bool omen_oom = false;
+
   pcfg_omen_raw_t *raw = (pcfg_omen_raw_t *) hcmalloc (rcap * sizeof (pcfg_omen_raw_t));
 
   hc_timer_t t_cp;
@@ -6084,9 +7367,17 @@ static int omen_load_one (generic_global_ctx_t *global_ctx, const pcfg_global_t 
     {
       const size_t old = rcap;
 
-      rcap *= 2;
+      pcfg_omen_raw_t *raw_new = (pcfg_omen_raw_t *) hcrealloc (raw, old * sizeof (pcfg_omen_raw_t), (old * 2) * sizeof (pcfg_omen_raw_t));
 
-      raw = (pcfg_omen_raw_t *) hcrealloc (raw, old * sizeof (pcfg_omen_raw_t), rcap * sizeof (pcfg_omen_raw_t));
+      if (raw_new == NULL)
+      {
+        omen_oom = true;
+
+        break;
+      }
+
+      raw  = raw_new;
+      rcap = old * 2;
     }
 
     raw[rcnt].src = intern_get (&ctxi, gram,               coff[om->clen]);
@@ -6098,6 +7389,18 @@ static int omen_load_one (generic_global_ctx_t *global_ctx, const pcfg_global_t 
   }
 
   hc_fclose (&fp);
+
+  if ((omen_oom == true) || (ctxi.failed == true) || (chri.failed == true))
+  {
+    gerr (global_ctx, "%s: out of memory", path);
+
+    hcfree (raw);
+
+    intern_free (&ctxi);
+    intern_free (&chri);
+
+    return -1;
+  }
 
   char display[32];
 
@@ -6148,11 +7451,28 @@ static int omen_load_one (generic_global_ctx_t *global_ctx, const pcfg_global_t 
     {
       const size_t old = icap;
 
-      icap *= 2;
+      // Each array keeps its own pointer until the next one has grown too, so a failure part way
+      // leaves all three to be freed.
 
-      ip_ctx = (u32 *) hcrealloc (ip_ctx, old * sizeof (u32), icap * sizeof (u32));
-      ip_chr = (u32 *) hcrealloc (ip_chr, old * sizeof (u32), icap * sizeof (u32));
-      ip_lvl = (u8  *) hcrealloc (ip_lvl, old * sizeof (u8),  icap * sizeof (u8));
+      u32 *ip_ctx_new = (u32 *) hcrealloc (ip_ctx, old * sizeof (u32), (old * 2) * sizeof (u32));
+
+      if (ip_ctx_new == NULL) { omen_oom = true; break; }
+
+      ip_ctx = ip_ctx_new;
+
+      u32 *ip_chr_new = (u32 *) hcrealloc (ip_chr, old * sizeof (u32), (old * 2) * sizeof (u32));
+
+      if (ip_chr_new == NULL) { omen_oom = true; break; }
+
+      ip_chr = ip_chr_new;
+
+      u8 *ip_lvl_new = (u8 *) hcrealloc (ip_lvl, old * sizeof (u8), (old * 2) * sizeof (u8));
+
+      if (ip_lvl_new == NULL) { omen_oom = true; break; }
+
+      ip_lvl = ip_lvl_new;
+
+      icap = old * 2;
     }
 
     ip_ctx[nip] = intern_get (&ctxi, gram, glen);
@@ -6163,6 +7483,21 @@ static int omen_load_one (generic_global_ctx_t *global_ctx, const pcfg_global_t 
   }
 
   hc_fclose (&fp);
+
+  if ((omen_oom == true) || (ctxi.failed == true) || (chri.failed == true))
+  {
+    gerr (global_ctx, "%s: out of memory", path);
+
+    hcfree (raw);
+    hcfree (ip_ctx);
+    hcfree (ip_chr);
+    hcfree (ip_lvl);
+
+    intern_free (&ctxi);
+    intern_free (&chri);
+
+    return -1;
+  }
 
   rel = "Omen/LN.level";
 
@@ -6673,9 +8008,9 @@ static bool omen_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, cons
   {
     if ((pg->m_lines > 0) && (global_ctx->quiet == false))
     {
-      if (pg->mask != NULL)
+      if (pg->mcss != NULL)
       {
-        pmsg (pg, "pcfg: OMEN escape dropped, because mask %s holds the grammar and the escape has no terminals for it to hold. %.0f%% of the mass, set by coverage", pg->mask, omen_mass_pct (roots, nroots));
+        pmsg (pg, "pcfg: OMEN escape dropped, because %s %s holds the grammar and the escape has no terminals for it to hold. %.0f%% of the mass, set by coverage", filter_name (pg), filter_arg (pg), omen_mass_pct (roots, nroots));
       }
       else
       {
@@ -6731,19 +8066,30 @@ static bool omen_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, cons
 
       if (cost > pg->costmax) continue;
 
-      pg->omen_lvl = (pcfg_omen_lvl_t *) hcrealloc (pg->omen_lvl, pg->omen_lvl_cnt * sizeof (pcfg_omen_lvl_t), (pg->omen_lvl_cnt + 1) * sizeof (pcfg_omen_lvl_t));
+      pcfg_omen_lvl_t *omen_lvl = (pcfg_omen_lvl_t *) hcrealloc (pg->omen_lvl, pg->omen_lvl_cnt * sizeof (pcfg_omen_lvl_t), (pg->omen_lvl_cnt + 1) * sizeof (pcfg_omen_lvl_t));
+
+      if (omen_lvl == NULL)
+      {
+        omen_free (om);
+
+        memset (om, 0, sizeof (pcfg_omen_t));
+
+        gerr (global_ctx, "pcfg: out of memory building the OMEN levels");
+
+        return false;
+      }
+
+      pg->omen_lvl = omen_lvl;
 
       pg->omen_lvl[pg->omen_lvl_cnt].mi   = pg->omen_cnt;
       pg->omen_lvl[pg->omen_lvl_cnt].lvl  = t;
       pg->omen_lvl[pg->omen_lvl_cnt].cost = cost;
 
-      // What an OMEN level offers can exceed what any order can number: one model here reports more
-      // than 2^64 guesses at some levels. A running sum cannot address past such a level, so it would
-      // end the ladder at the low costs where the escape lives and the grammar's structures do not,
-      // leaving the front of the run with no structure at all.
+      // What an OMEN level offers can exceed what the escape can number: one model here reports more
+      // than 2^64 guesses at some levels, and the escape numbers the guesses of a level in a u64.
       //
       // You can only enumerate what you can number, so a level is capped here and the ladder goes on.
-      // The cap is far beyond what a run exhausts, and the alternative is a model that cannot start.
+      // The cap is far beyond what a run exhausts.
 
       const u64 lvl_cnt = (om->tcnt[t] > PCFG_OMEN_LVL_MAX) ? PCFG_OMEN_LVL_MAX : om->tcnt[t];
 
@@ -6779,7 +8125,7 @@ static bool omen_load (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, cons
   {
     // A saturated count is not a count. sat_add () stops at 2^64-2 and printing that reads as a
     // figure somebody could act on, when what it means is that the escape offers more guesses than
-    // the order can number.
+    // a u64 can number.
 
     char gs[64];
 
@@ -7067,8 +8413,8 @@ static void idx_one (pcfg_global_t *pg, const u32 li)
   {
     const pcfg_struct_t *s = &pg->structs[i];
 
-    if (c < s->cost || c > s->cmax) continue;
-    if (s->suf[c - s->cost] == 0)   continue;
+    if ((c < s->cost) || (c > s->cmax)) continue;
+    if (suf_at (s, c - s->cost) == 0)   continue;
 
     n++;
   }
@@ -7081,12 +8427,12 @@ static void idx_one (pcfg_global_t *pg, const u32 li)
     n++;
   }
 
-  pg->ls_struct[li] = (u32 *) hcmalloc (n * sizeof (u32));
-  pg->ls_pref[li]   = (u64 *) hcmalloc (n * sizeof (u64));
+  pg->ls_struct[li] = (u32 *)  hcmalloc (n * sizeof (u32));
+  pg->ls_pref[li]   = (u128 *) hcmalloc (n * sizeof (u128));
   pg->ls_cnt[li]    = n;
 
-  u32 k = 0;
-  u64 acc = 0;
+  u32  k   = 0;
+  u128 acc = 0;
 
   for (u32 i = 0; i < pg->structs_cnt; i++)
   {
@@ -7094,14 +8440,14 @@ static void idx_one (pcfg_global_t *pg, const u32 li)
 
     if (c < s->cost || c > s->cmax) continue;
 
-    const u64 w = s->suf[c - s->cost];
+    const u128 w = suf_at (s, c - s->cost);
 
     if (w == 0) continue;
 
     pg->ls_struct[li][k] = i;
     pg->ls_pref[li][k]   = acc;
 
-    acc = sat_add (acc, w);
+    acc = sat_add_u128 (acc, w);
 
     k++;
   }
@@ -7114,7 +8460,7 @@ static void idx_one (pcfg_global_t *pg, const u32 li)
     pg->ls_struct[li][k] = pg->structs_cnt + i;
     pg->ls_pref[li][k]   = acc;
 
-    acc = sat_add (acc, pg->omen_lvl[i].cnt);
+    acc = sat_add_u128 (acc, pg->omen_lvl[i].cnt);
 
     k++;
   }
@@ -7154,7 +8500,7 @@ static void build_index (pcfg_global_t *pg)
 
   for (u32 i = 0; i < pg->omen_lvl_cnt; i++) if (pg->omen_lvl[i].cost > cmax) cmax = pg->omen_lvl[i].cost;
 
-  u64 *tot = (u64 *) hccalloc (cmax + 1, sizeof (u64));
+  u128 *tot = (u128 *) hccalloc (cmax + 1, sizeof (u128));
 
   for (u32 i = 0; i < pg->structs_cnt; i++)
   {
@@ -7163,23 +8509,25 @@ static void build_index (pcfg_global_t *pg)
 
     for (u32 r = 0; r < span; r++)
     {
-      if (s->suf[r] == 0) continue;
+      const u128 v = suf_at (s, r);
 
-      tot[s->cost + r] = sat_add (tot[s->cost + r], s->suf[r]);
+      if (v == 0) continue;
+
+      tot[s->cost + r] = sat_add_u128 (tot[s->cost + r], v);
     }
   }
 
   for (u32 i = 0; i < pg->omen_lvl_cnt; i++)
   {
-    tot[pg->omen_lvl[i].cost] = sat_add (tot[pg->omen_lvl[i].cost], pg->omen_lvl[i].cnt);
+    tot[pg->omen_lvl[i].cost] = sat_add_u128 (tot[pg->omen_lvl[i].cost], pg->omen_lvl[i].cnt);
   }
 
   pg->lvl_cnt = 0;
 
   {
-    const u64 safe = (u64) 1 << 62;
+    const u128 safe = PCFG_ORDER_MAX;
 
-    u64 acc = 0;
+    u128 acc = 0;
 
     for (u32 c = 0; c <= cmax; c++)
     {
@@ -7204,14 +8552,14 @@ static void build_index (pcfg_global_t *pg)
 
   if (pg->lvl_cnt == 0) return;
 
-  pg->lvl_cost  = (u32 *)  hcmalloc (pg->lvl_cnt * sizeof (u32));
-  pg->lvl_pref  = (u64 *)  hcmalloc ((pg->lvl_cnt + 1) * sizeof (u64));
-  pg->ls_struct = (u32 **) hcmalloc (pg->lvl_cnt * sizeof (u32 *));
-  pg->ls_pref   = (u64 **) hcmalloc (pg->lvl_cnt * sizeof (u64 *));
-  pg->ls_cnt    = (u32 *)  hcmalloc (pg->lvl_cnt * sizeof (u32));
+  pg->lvl_cost  = (u32 *)   hcmalloc (pg->lvl_cnt * sizeof (u32));
+  pg->lvl_pref  = (u128 *)  hcmalloc ((pg->lvl_cnt + 1) * sizeof (u128));
+  pg->ls_struct = (u32 **)  hcmalloc (pg->lvl_cnt * sizeof (u32 *));
+  pg->ls_pref   = (u128 **) hcmalloc (pg->lvl_cnt * sizeof (u128 *));
+  pg->ls_cnt    = (u32 *)   hcmalloc (pg->lvl_cnt * sizeof (u32));
 
-  u32 li  = 0;
-  u64 run = 0;
+  u32  li  = 0;
+  u128 run = 0;
 
   for (u32 c = 0; (c <= cmax) && (li < pg->lvl_cnt); c++)
   {
@@ -7220,7 +8568,7 @@ static void build_index (pcfg_global_t *pg)
     pg->lvl_cost[li] = c;
     pg->lvl_pref[li] = run;
 
-    run = sat_add (run, tot[c]);
+    run = sat_add_u128 (run, tot[c]);
 
     li++;
   }
@@ -7285,7 +8633,7 @@ static void index_free (pcfg_global_t *pg)
   pg->lvl_cnt   = 0;
 }
 
-static const u64 *suf_rows (const pcfg_global_t *pg, u64 **scratch, u32 *scratch_cap, u32 *cached_si, const u32 si)
+static const u128 *suf_rows (const pcfg_global_t *pg, u128 **scratch, u32 *scratch_cap, u32 *cached_si, const u32 si)
 {
   const pcfg_struct_t *s = &pg->structs[si];
 
@@ -7298,16 +8646,16 @@ static const u64 *suf_rows (const pcfg_global_t *pg, u64 **scratch, u32 *scratch
   {
     hcfree (*scratch);
 
-    *scratch = (u64 *) hcmalloc ((size_t) need * sizeof (u64));
+    *scratch = (u128 *) hcmalloc ((size_t) need * sizeof (u128));
 
     if (*scratch == NULL) { *scratch_cap = 0; *cached_si = 0xffffffff; return NULL; }
 
     *scratch_cap = need;
   }
 
-  u64 *full = *scratch;
+  u128 *full = *scratch;
 
-  memset (full, 0, (size_t) need * sizeof (u64));
+  memset (full, 0, (size_t) need * sizeof (u128));
 
   full[(size_t) s->nslot * span + 0] = 1;
 
@@ -7315,8 +8663,8 @@ static const u64 *suf_rows (const pcfg_global_t *pg, u64 **scratch, u32 *scratch
   {
     const pcfg_tlist_t *t = &pg->lists[s->list[j]];
 
-    u64 *dst = full + (size_t) j * span;
-    u64 *src = full + (size_t) (j + 1) * span;
+    u128 *dst = full + (size_t) j * span;
+    u128 *src = full + (size_t) (j + 1) * span;
 
     for (u32 b = 0; b < t->nb; b++)
     {
@@ -7330,7 +8678,7 @@ static const u64 *suf_rows (const pcfg_global_t *pg, u64 **scratch, u32 *scratch
       {
         if (src[r] == 0) continue;
 
-        dst[r + cb] = sat_add (dst[r + cb], sat_mul (t->b_cnt[b], src[r]));
+        dst[r + cb] = sat_add_u128 (dst[r + cb], sat_mul_u128 (t->b_cnt[b], src[r]));
       }
     }
   }
@@ -7340,7 +8688,7 @@ static const u64 *suf_rows (const pcfg_global_t *pg, u64 **scratch, u32 *scratch
   return full;
 }
 
-static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
+static bool unrank (pcfg_global_t *pg, u128 n, pcfg_thread_t *th)
 {
   if (n >= pg->keyspace) return false;
 
@@ -7359,8 +8707,8 @@ static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
   n -= pg->lvl_pref[li];
 
-  const u32 *ss = pg->ls_struct[li];
-  const u64 *sp = pg->ls_pref[li];
+  const u32  *ss = pg->ls_struct[li];
+  const u128 *sp = pg->ls_pref[li];
 
   lo = 0;
   hi = pg->ls_cnt[li] - 1;
@@ -7376,9 +8724,12 @@ static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
   n -= sp[lo];
 
+  // What is left of n is a guess inside one OMEN level, and a level is capped far below what a u64
+  // holds, see PCFG_OMEN_LVL_MAX.
+
   if (si >= pg->structs_cnt)
   {
-    if (omen_unrank (pg, th, si - pg->structs_cnt, n) == false) return false;
+    if (omen_unrank (pg, th, si - pg->structs_cnt, u128_lo (n)) == false) return false;
 
     th->cost  = c;
     th->omen  = true;
@@ -7393,7 +8744,7 @@ static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
   const u32 span = pg->costmax - s->cost + 1;
 
-  const u64 *rows = suf_rows (pg, &th->sufrows, &th->sufrows_cap, &th->sufrows_si, si);
+  const u128 *rows = suf_rows (pg, &th->sufrows, &th->sufrows_cap, &th->sufrows_si, si);
 
   if (rows == NULL) return false;
 
@@ -7402,7 +8753,7 @@ static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
   for (u32 j = 0; j < s->nslot; j++)
   {
     const pcfg_tlist_t *t = &pg->lists[s->list[j]];
-    const u64 *nxt = rows + (size_t) (j + 1) * span;
+    const u128 *nxt = rows + (size_t) (j + 1) * span;
 
     bool placed = false;
 
@@ -7414,11 +8765,11 @@ static bool unrank (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
       if (cb > r) continue;
 
-      const u64 w = nxt[r - cb];
+      const u128 w = nxt[r - cb];
 
       if (w == 0) continue;
 
-      const u64 blk = sat_mul (t->b_cnt[b], w);
+      const u128 blk = sat_mul_u128 (t->b_cnt[b], w);
 
       if (n < blk)
       {
@@ -7530,7 +8881,7 @@ static u32 tlist_bucket_of (const pcfg_tlist_t *t, const u32 i)
 // out_cost is written as soon as the cost is known, including on the two failure paths that have one
 // to report, so a caller can tell "costs too much" from "not in this grammar at all".
 
-static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u64 *out_pos, u32 *out_cost)
+static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u128 *out_pos, u32 *out_cost)
 {
   if (si >= pg->structs_cnt) return false;
 
@@ -7559,7 +8910,7 @@ static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u6
 
   if (seat == -1) return false;
 
-  u64 n = sat_add (pg->lvl_pref[li], pg->ls_pref[li][seat]);
+  u128 n = sat_add_u128 (pg->lvl_pref[li], pg->ls_pref[li][seat]);
 
   const u32 span = pg->costmax - s->cost + 1;
 
@@ -7567,18 +8918,18 @@ static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u6
 
   // Not the hot path: this runs on resume, not per candidate.
 
-  u64 *scratch = NULL;
-  u32  cap     = 0;
-  u32  cached  = 0xffffffff;
+  u128 *scratch = NULL;
+  u32   cap     = 0;
+  u32   cached  = 0xffffffff;
 
-  const u64 *rows = suf_rows (pg, &scratch, &cap, &cached, si);
+  const u128 *rows = suf_rows (pg, &scratch, &cap, &cached, si);
 
   if (rows == NULL) { hcfree (scratch); return false; }
 
   for (u32 j = 0; j < s->nslot; j++)
   {
     const pcfg_tlist_t *t = &pg->lists[s->list[j]];
-    const u64 *nxt = rows + (size_t) (j + 1) * span;
+    const u128 *nxt = rows + (size_t) (j + 1) * span;
 
     const u32 hit = tlist_bucket_of (t, idx[j]);
     const u32 cb  = t->b_cost[hit];
@@ -7589,7 +8940,7 @@ static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u6
 
     if (bucket_out (s, j, t, hit) == true) { hcfree (scratch); return false; }
 
-    const u64 w = nxt[r - cb];
+    const u128 w = nxt[r - cb];
 
     if (w == 0) { hcfree (scratch); return false; }
 
@@ -7601,14 +8952,14 @@ static bool pcfg_rank (const pcfg_global_t *pg, const u32 si, const u32 *idx, u6
 
       if (cbb > r) continue;
 
-      const u64 wb = nxt[r - cbb];
+      const u128 wb = nxt[r - cbb];
 
       if (wb == 0) continue;
 
-      n = sat_add (n, sat_mul (t->b_cnt[b], wb));
+      n = sat_add_u128 (n, sat_mul_u128 (t->b_cnt[b], wb));
     }
 
-    n = sat_add (n, sat_mul (idx[j] - t->b_start[hit], w));
+    n = sat_add_u128 (n, sat_mul_u128 (idx[j] - t->b_start[hit], w));
 
     r = r - cb;
   }
@@ -8191,7 +9542,7 @@ static u32 pcfg_parse (pcfg_global_t *pg, const u8 *pw, const u32 pw_len, u32 *o
 // alongside. So the base is a lookup, not a second summation. Mirrors build_index () 3234-3271.
 // A cost that build_index () truncated away has no level here and the guess is never enumerated.
 
-static bool pcfg_omen_base (const pcfg_global_t *pg, const u32 oi, u64 *out_base)
+static bool pcfg_omen_base (const pcfg_global_t *pg, const u32 oi, u128 *out_base)
 {
   if (pg->lvl_cnt == 0) return false;
 
@@ -8206,7 +9557,7 @@ static bool pcfg_omen_base (const pcfg_global_t *pg, const u32 oi, u64 *out_base
     {
       if (pg->ls_struct[li][k] != (pg->structs_cnt + oi)) continue;
 
-      *out_base = sat_add (pg->lvl_pref[li], pg->ls_pref[li][k]);
+      *out_base = sat_add_u128 (pg->lvl_pref[li], pg->ls_pref[li][k]);
 
       return true;
     }
@@ -8365,7 +9716,7 @@ static bool pcfg_omen_tail (const pcfg_omen_t *om, const u8 *pw, const u32 *off,
 // spells it. Only where the answer sits in the order differs, which pcfg_rank_unit_omen () answers for
 // the device engine.
 
-static bool pcfg_omen_lookup (const pcfg_global_t *pg, const u8 *pw, const u32 pw_len, u32 *out_oi, u64 *out_idx, u64 *out_pos)
+static bool pcfg_omen_lookup (const pcfg_global_t *pg, const u8 *pw, const u32 pw_len, u32 *out_oi, u64 *out_idx, u128 *out_pos)
 {
   if (pg->omen_lvl_cnt == 0)      return false;
   if (pw_len > PCFG_OMEN_MAXBYTE) return false;
@@ -8376,9 +9727,9 @@ static bool pcfg_omen_lookup (const pcfg_global_t *pg, const u8 *pw, const u32 p
 
   bool have = false;
 
-  u32 best_oi  = 0;
-  u64 best_idx = 0;
-  u64 best_pos = 0;
+  u32  best_oi  = 0;
+  u64  best_idx = 0;
+  u128 best_pos = 0;
 
   for (u32 mi = 0; mi < pg->omen_cnt; mi++)
   {
@@ -8458,11 +9809,11 @@ static bool pcfg_omen_lookup (const pcfg_global_t *pg, const u8 *pw, const u32 p
 
         if (pcfg_omen_index (om, t, &ow, &idx) == false) continue;
 
-        u64 base = 0;
+        u128 base = 0;
 
         if (pcfg_omen_base (pg, oj, &base) == false) continue;
 
-        const u64 at = sat_add (base, idx);
+        const u128 at = sat_add_u128 (base, idx);
 
         if ((have == false) || (at < best_pos))
         {
@@ -8606,13 +9957,13 @@ static void choose_cut (const pcfg_global_t *pg, pcfg_struct_t *s)
 // Only the first row of the plain table is read from outside the unranking, so only that is kept.
 // Keeping both tables whole for every structure is more than a large grammar leaves room for.
 
-static void build_unit_rows (const pcfg_global_t *pg, const pcfg_struct_t *s, u64 *usuf, u64 *udev)
+static void build_unit_rows (const pcfg_global_t *pg, const pcfg_struct_t *s, u128 *usuf, u128 *udev)
 {
   const u32 span = pg->costmax - s->cost + 1;
   const u32 nb   = pg->kbits + 1;
 
-  memset (usuf, 0, (size_t) (s->nslot + 1) * span * sizeof (u64));
-  memset (udev, 0, (size_t) (s->nslot + 1) * span * nb * sizeof (u64));
+  memset (usuf, 0, (size_t) (s->nslot + 1) * span * sizeof (u128));
+  memset (udev, 0, (size_t) (s->nslot + 1) * span * nb * sizeof (u128));
 
   usuf[(size_t) s->nslot * span + 0] = 1;
 
@@ -8628,11 +9979,11 @@ static void build_unit_rows (const pcfg_global_t *pg, const pcfg_struct_t *s, u6
     const pcfg_tlist_t *ta = &pg->lists[s->list[j]];
     const pcfg_tlist_t *tm = (len == 2) ? &pg->lists[s->list[j + 1]] : NULL;
 
-    u64 *tdst = usuf + (size_t) j * span;
-    u64 *ddst = udev + (size_t) j * span * nb;
+    u128 *tdst = usuf + (size_t) j * span;
+    u128 *ddst = udev + (size_t) j * span * nb;
 
-    const u64 *tsrc = usuf + (size_t) nxt * span;
-    const u64 *dsrc = udev + (size_t) nxt * span * nb;
+    const u128 *tsrc = usuf + (size_t) nxt * span;
+    const u128 *dsrc = udev + (size_t) nxt * span * nb;
 
     const bool may = ((u32) j >= s->cut);
 
@@ -8682,23 +10033,23 @@ static void build_unit_rows (const pcfg_global_t *pg, const pcfg_struct_t *s, u6
 
           if (r + cb >= span) break;
 
-          const u64 t = tsrc[r];
+          const u128 t = tsrc[r];
 
           if (dev == true)
           {
 
-            const u64 room = dsrc[(size_t) r * nb + (pg->kbits - bl)];
+            const u128 room = dsrc[(size_t) r * nb + (pg->kbits - bl)];
 
             for (u32 b = bl; b < nb; b++)
             {
-              ddst[(size_t) (r + cb) * nb + b] = sat_add (ddst[(size_t) (r + cb) * nb + b], dsrc[(size_t) r * nb + (b - bl)]);
+              ddst[(size_t) (r + cb) * nb + b] = sat_add_u128 (ddst[(size_t) (r + cb) * nb + b], dsrc[(size_t) r * nb + (b - bl)]);
             }
 
-            tdst[r + cb] = sat_add (tdst[r + cb], sat_add (room, sat_mul (prod, t - room)));
+            tdst[r + cb] = sat_add_u128 (tdst[r + cb], sat_add_u128 (room, sat_mul_u128 (prod, t - room)));
           }
           else
           {
-            tdst[r + cb] = sat_add (tdst[r + cb], sat_mul (prod, t));
+            tdst[r + cb] = sat_add_u128 (tdst[r + cb], sat_mul_u128 (prod, t));
           }
         }
       }
@@ -8708,7 +10059,7 @@ static void build_unit_rows (const pcfg_global_t *pg, const pcfg_struct_t *s, u6
 
 // The scratch is sized for any structure's unit tables, one buffer per thread.
 
-static bool unit_scratch (const pcfg_global_t *pg, const pcfg_struct_t *s, u64 **su, u64 **sd, u32 *cap, u32 *capnb)
+static bool unit_scratch (const pcfg_global_t *pg, const pcfg_struct_t *s, u128 **su, u128 **sd, u32 *cap, u32 *capnb)
 {
   const u32 span = pg->costmax - s->cost + 1;
   const u32 nb   = pg->kbits + 1;
@@ -8724,8 +10075,8 @@ static bool unit_scratch (const pcfg_global_t *pg, const pcfg_struct_t *s, u64 *
     hcfree (*su);
     hcfree (*sd);
 
-    *su = (u64 *) hcmalloc ((size_t) need * sizeof (u64));
-    *sd = (u64 *) hcmalloc ((size_t) need * nb * sizeof (u64));
+    *su = (u128 *) hcmalloc ((size_t) need * sizeof (u128));
+    *sd = (u128 *) hcmalloc ((size_t) need * nb * sizeof (u128));
 
     if ((*su == NULL) || (*sd == NULL)) { *cap = 0; *capnb = 0; return false; }
 
@@ -8738,7 +10089,7 @@ static bool unit_scratch (const pcfg_global_t *pg, const pcfg_struct_t *s, u64 *
 
 // The full unit tables, rebuilt only when the caller moves to a different structure.
 
-static bool unit_rows (const pcfg_global_t *pg, const u32 si, u64 **su, u64 **sd, u32 *cap, u32 *capnb, u32 *cached)
+static bool unit_rows (const pcfg_global_t *pg, const u32 si, u128 **su, u128 **sd, u32 *cap, u32 *capnb, u32 *cached)
 {
   const pcfg_struct_t *s = &pg->structs[si];
 
@@ -8766,18 +10117,12 @@ static void build_unit_suffix (pcfg_global_t *pg, pcfg_struct_t *s, pcfg_scratch
 
   // Row zero is what everything outside the unranking asks for.
 
-  s->usuf = (u64 *) hcmalloc ((size_t) span * sizeof (u64));
-
-  if (s->usuf == NULL) return;
-
-  memcpy (s->usuf, sc->unit_up, (size_t) span * sizeof (u64));
-
-  s->udev = NULL;
+  row_trim (s, true, sc->unit_up, span);
 }
 
-static u64 count_units (const pcfg_global_t *pg)
+static u128 count_units (const pcfg_global_t *pg)
 {
-  u64 run = 0;
+  u128 run = 0;
 
   const u32 upto = (pg->probe_n != 0) ? pg->probe_n : pg->structs_cnt;
 
@@ -8794,7 +10139,7 @@ static u64 count_units (const pcfg_global_t *pg)
 
       if (s->usuf == NULL) continue;
 
-      run = sat_add (run, s->usuf[c - s->cost]);
+      run = sat_add_u128 (run, usuf_at (s, c - s->cost));
     }
   }
 
@@ -8803,8 +10148,8 @@ static u64 count_units (const pcfg_global_t *pg)
 
 static u64 front_rect (const pcfg_global_t *pg, const u64 want)
 {
-  u64 units = 0;
-  u64 cands = 0;
+  u128 units = 0;
+  u128 cands = 0;
 
   for (u32 li = 0; li < pg->lvl_cnt; li++)
   {
@@ -8821,8 +10166,8 @@ static u64 front_rect (const pcfg_global_t *pg, const u64 want)
 
       if (s->usuf == NULL) continue;
 
-      units = sat_add (units, s->usuf[c - s->cost]);
-      cands = sat_add (cands, s->suf[c - s->cost]);
+      units = sat_add_u128 (units, usuf_at (s, c - s->cost));
+      cands = sat_add_u128 (cands, suf_at  (s, c - s->cost));
     }
 
     if (units >= want) break;
@@ -8830,7 +10175,11 @@ static u64 front_rect (const pcfg_global_t *pg, const u64 want)
 
   if (units == 0) return 0;
 
-  return cands / units;
+  // What one base word comes to, which is a cell and fits a u64.
+
+  const u64 rect = u128_lo (cands / units);
+
+  return rect;
 }
 
 static void unit_suffix_free (pcfg_global_t *pg)
@@ -8838,13 +10187,16 @@ static void unit_suffix_free (pcfg_global_t *pg)
   for (u32 i = 0; i < pg->structs_cnt; i++)
   {
     hcfree (pg->structs[i].usuf);
-    hcfree (pg->structs[i].udev);
 
     pg->structs[i].usuf = NULL;
-    pg->structs[i].udev = NULL;
   }
 
-  pg->built = false;
+  // With the tables gone there is nothing for a cache miss to keep. A cache file whose header matches
+  // frees the tables the probe left before it reads its rows, and one whose rows then fail to read
+  // would otherwise have unit_suffix_build () keep tables that no longer exist, and fail every run.
+
+  pg->built        = false;
+  pg->tables_final = false;
 }
 
 // Two artefacts of the ruleset are kept between runs, so the second run can read what the first
@@ -8859,37 +10211,38 @@ static void unit_suffix_free (pcfg_global_t *pg)
 #define PCFG_CACHE_MAGIC   0x54494e5547464350ULL
 
 // The buffer the file is written and read through, and the most one row can take: every count of a
-// span, each a position and a value written as varints, plus the count of them.
+// span, each a position and a value written as varints, plus the count of them. A position takes two
+// bytes and a value up to 19.
 
-#define PCFG_CACHE_ROW     ((PCFG_SPANCAP * 12) + 3)
+#define PCFG_CACHE_ROW     ((PCFG_SPANCAP * 21) + 3)
 #define PCFG_CACHE_BUF     (1 << 20)
-#define PCFG_CACHE_VERSION 5
+#define PCFG_CACHE_VERSION 6
 
 // One varint out of the buffer, and false when the file ended inside it. A value that stops half way
 // would otherwise read as a smaller number with nothing to say so.
 
-static bool cache_varint (const u8 *buf, u32 *at, const u32 len, u64 *out)
+static bool cache_varint (const u8 *buf, u32 *at, const u32 len, u128 *out)
 {
-  u64 v  = 0;
-  u32 sh = 0;
+  u128 v  = 0;
+  u32  sh = 0;
 
   while (at[0] < len)
   {
     const u8 c = buf[at[0]++];
 
-    v |= ((u64) (c & 0x7f)) << sh;
+    v |= ((u128) (c & 0x7f)) << sh;
 
     if ((c & 0x80) == 0) { out[0] = v; return true; }
 
     sh += 7;
 
-    if (sh > 63) return false;
+    if (sh >= (sizeof (u128) * 8)) return false;
   }
 
   return false;
 }
 
-static u32 cache_putvar (u8 *buf, u64 v)
+static u32 cache_putvar (u8 *buf, u128 v)
 {
   u32 n = 0;
 
@@ -8984,13 +10337,18 @@ static char *pcfg_cache_path (const generic_global_ctx_t *global_ctx, const pcfg
 
   char *path = NULL;
 
+  // The width of a count is in the name as well as in the header, so a 32-bit and a 64-bit build that
+  // share a cache folder keep a file each rather than writing over each other's.
+
+  const u32 width = (u32) (sizeof (u128) * 8);
+
   if (unit == true)
   {
-    hc_asprintf (&path, "%s/%016" PRIx64 "-%" PRIu64 "-%" PRIu64 "-%" PRIu64 "-%u-%u-%u-%u.unit", dir, pg->ident, pg->scale, pg->costmax, pg->term_costmax, pg->maxword, pg->kbits, pcfg_bucketcap (), (pcfg_lensplit () == true) ? 1 : 0);
+    hc_asprintf (&path, "%s/%016" PRIx64 "-%" PRIu64 "-%" PRIu64 "-%" PRIu64 "-%u-%u-%u-%u-%u.unit", dir, pg->ident, pg->scale, pg->costmax, pg->term_costmax, pg->maxword, pg->kbits, pcfg_bucketcap (), (pcfg_lensplit () == true) ? 1 : 0, width);
   }
   else
   {
-    hc_asprintf (&path, "%s/%016" PRIx64 "-%" PRIu64 "-%" PRIu64 "-%u-%u.suf", dir, pg->ident, pg->scale, pg->costmax, pcfg_bucketcap (), (pcfg_lensplit () == true) ? 1 : 0);
+    hc_asprintf (&path, "%s/%016" PRIx64 "-%" PRIu64 "-%" PRIu64 "-%u-%u-%u.suf", dir, pg->ident, pg->scale, pg->costmax, pcfg_bucketcap (), (pcfg_lensplit () == true) ? 1 : 0, width);
   }
 
   hcfree (dir);
@@ -9006,7 +10364,7 @@ static u64 pcfg_cache_bytes (const pcfg_global_t *pg)
   {
     const u64 span = pg->costmax - pg->structs[i].cost + 1;
 
-    bytes += span * sizeof (u64);
+    bytes += span * sizeof (u128);
   }
 
   return bytes;
@@ -9063,6 +10421,13 @@ static bool pcfg_cache_load (const generic_global_ctx_t *global_ctx, pcfg_global
 
   if (buf == NULL) { hc_fclose (&fp); return false; }
 
+  // A row is read whole before it is kept, because the width it is kept at depends on its largest
+  // count. A span is at most PCFG_SPANCAP.
+
+  u128 *full = (u128 *) hcmalloc (PCFG_SPANCAP * sizeof (u128));
+
+  if (full == NULL) { hcfree (buf); hc_fclose (&fp); return false; }
+
   u32 at  = 0;
   u32 len = 0;
 
@@ -9076,17 +10441,13 @@ static bool pcfg_cache_load (const generic_global_ctx_t *global_ctx, pcfg_global
 
     const u32 span = pg->costmax - s->cost + 1;
 
-    u64 **dst = (unit == true) ? &s->usuf : &s->suf;
+    memset (full, 0, (size_t) span * sizeof (u128));
 
-    *dst = (u64 *) hccalloc (span, sizeof (u64));
-
-    // What was read is given back before saying no, or the sweep would allocate over it.
-
-    bool row = (*dst != NULL);
+    bool row = true;
 
     // Topped up whenever less than one row's reserve is left, rather than at every byte.
 
-    if ((row == true) && ((len - at) < PCFG_CACHE_ROW))
+    if ((len - at) < PCFG_CACHE_ROW)
     {
       memmove (buf, buf + at, len - at);
 
@@ -9103,31 +10464,31 @@ static bool pcfg_cache_load (const generic_global_ctx_t *global_ctx, pcfg_global
       }
     }
 
-    if ((row == true) && (at < len))
+    if (at < len)
     {
       // A span reaches PCFG_SPANCAP, so neither the count nor a position fits in a byte. Both are
       // varints, and a truncated one is what cache_varint () refuses.
 
-      u64 cnt = 0;
+      u128 cnt = 0;
 
       // Not a break: this sits in an if, so it would leave the structure loop and skip the row
       // check below. cnt stays zero, so the loop under it runs no times and the check is reached.
 
       if (cache_varint (buf, &at, len, &cnt) == false) row = false;
 
-      for (u64 k = 0; (k < cnt) && (row == true); k++)
+      for (u128 k = 0; (k < cnt) && (row == true); k++)
       {
-        u64 r = 0;
+        u128 r = 0;
 
         if (cache_varint (buf, &at, len, &r) == false) { row = false; break; }
 
         if (r >= span) { row = false; break; }
 
-        u64 v = 0;
+        u128 v = 0;
 
         if (cache_varint (buf, &at, len, &v) == false) { row = false; break; }
 
-        (*dst)[r] = v;
+        full[u128_lo (r)] = v;
       }
     }
     else
@@ -9135,8 +10496,24 @@ static bool pcfg_cache_load (const generic_global_ctx_t *global_ctx, pcfg_global
       row = false;
     }
 
+    // The row and the lowest and highest cost anything finishes at are kept by row_trim (), the same
+    // call build_suffix () and build_unit_suffix () end with. The two costs are a reading of the row,
+    // so they are taken again here rather than written to the file. Without them the level index
+    // finds nothing and the run stops with zero levels, which is what a cache that restored only the
+    // array did.
+
+    if (row == true)
+    {
+      row_trim (s, unit, full, span);
+
+      row = (((unit == true) ? s->usuf : s->suf) != NULL);
+    }
+
+    // What was read is given back before saying no, or the sweep would allocate over it.
+
     if (row == false)
     {
+      hcfree (full);
       hcfree (buf);
 
       hc_fclose (&fp);
@@ -9145,40 +10522,9 @@ static bool pcfg_cache_load (const generic_global_ctx_t *global_ctx, pcfg_global
 
       return false;
     }
-
-    if (unit == true)
-    {
-      s->udev = NULL;
-    }
-    else
-    {
-      // build_suffix () leaves three things behind, not one: the row, and the lowest and highest
-      // cost anything finishes at. Those two are a reading of the row, so they are taken again here
-      // rather than written to the file. Without them the level index finds nothing and the run
-      // stops with zero levels, which is what a cache that restored only the array did.
-      //
-      // It is a second pass over the whole row, which the loop above could have done while it wrote
-      // the entries. That is deliberate: this is the same loop build_suffix () ends with, character
-      // for character, which is what makes it obvious that the two paths agree. The pass costs about
-      // 0.3s of the 2.4 a read takes, against the 9.4 a build takes, and being able to see that it
-      // is the same loop is worth more than that.
-
-      s->cmin = 0;
-      s->cmax = 0;
-
-      bool seen = false;
-
-      for (u32 r = 0; r < span; r++)
-      {
-        if (s->suf[r] == 0) continue;
-
-        if (seen == false) { s->cmin = s->cost + r; seen = true; }
-
-        s->cmax = s->cost + r;
-      }
-    }
   }
 
+  hcfree (full);
   hcfree (buf);
 
   hc_fclose (&fp);
@@ -9242,13 +10588,16 @@ static void pcfg_cache_save (const generic_global_ctx_t *global_ctx, const pcfg_
 
     const u32 span = pg->costmax - s->cost + 1;
 
-    const u64 *src = (unit == true) ? s->usuf : s->suf;
+    const void *src = (unit == true) ? s->usuf : s->suf;
 
     if (src == NULL) { ok = false; break; }
 
+    // Positions stay relative to the structure's cost, whatever part of the row is kept, so the file
+    // reads the same either way.
+
     u32 cnt = 0;
 
-    for (u32 r = 0; r < span; r++) if (src[r] != 0) cnt++;
+    for (u32 r = 0; r < span; r++) if (((unit == true) ? usuf_at (s, r) : suf_at (s, r)) != 0) cnt++;
 
     // A row cannot reach the reserve kept here: PCFG_CACHE_ROW is a whole span of positions and
     // values at their widest.
@@ -9266,7 +10615,7 @@ static void pcfg_cache_save (const generic_global_ctx_t *global_ctx, const pcfg_
 
     for (u32 r = 0; r < span; r++)
     {
-      const u64 v = src[r];
+      const u128 v = (unit == true) ? usuf_at (s, r) : suf_at (s, r);
 
       if (v == 0) continue;
 
@@ -9374,7 +10723,7 @@ static void unit_suffix_build (const generic_global_ctx_t *global_ctx, pcfg_glob
   pg->built_kbits   = pg->kbits;
 }
 
-static u64 cut_and_count (const generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const u32 maxword, const u32 kbits)
+static u128 cut_and_count (const generic_global_ctx_t *global_ctx, pcfg_global_t *pg, const u32 maxword, const u32 kbits)
 {
   pg->maxword = maxword;
   pg->maxbyte = (maxword * 4) - 1;
@@ -9384,7 +10733,7 @@ static u64 cut_and_count (const generic_global_ctx_t *global_ctx, pcfg_global_t 
 
   unit_suffix_build (global_ctx, pg);
 
-  const u64 units = count_units (pg);
+  const u128 units = count_units (pg);
 
   pg->front_rect = front_rect (pg, PCFG_FRONT_UNITS);
 
@@ -9402,7 +10751,7 @@ typedef struct
 
   u32 next;
 
-  u64 *acc;
+  u128 *acc;
 
 } pcfg_lvl_t;
 
@@ -9427,7 +10776,7 @@ static u64 omen_units (const pcfg_global_t *pg, const u32 oi)
   return units;
 }
 
-static void lvl_one (pcfg_global_t *pg, const u32 li, u64 *acc_out)
+static void lvl_one (pcfg_global_t *pg, const u32 li, u128 *acc_out)
 {
   const u32 c = pg->lvl_cost[li];
 
@@ -9439,9 +10788,9 @@ static void lvl_one (pcfg_global_t *pg, const u32 li, u64 *acc_out)
   {
     const pcfg_struct_t *s = &pg->structs[i];
 
-    if (c < s->cost || c > s->cmax) continue;
-    if (s->usuf == NULL)            continue;
-    if (s->usuf[c - s->cost] == 0)  continue;
+    if ((c < s->cost) || (c > s->cmax)) continue;
+    if (s->usuf == NULL)                continue;
+    if (usuf_at (s, c - s->cost) == 0)  continue;
 
     n++;
   }
@@ -9461,12 +10810,12 @@ static void lvl_one (pcfg_global_t *pg, const u32 li, u64 *acc_out)
     }
   }
 
-  pg->uls_struct[li] = (u32 *) hcmalloc (n * sizeof (u32));
-  pg->uls_pref[li]   = (u64 *) hcmalloc (n * sizeof (u64));
+  pg->uls_struct[li] = (u32 *)  hcmalloc (n * sizeof (u32));
+  pg->uls_pref[li]   = (u128 *) hcmalloc (n * sizeof (u128));
   pg->uls_cnt[li]    = n;
 
-  u32 k = 0;
-  u64 acc = 0;
+  u32  k   = 0;
+  u128 acc = 0;
 
   for (u32 i = 0; i < pg->structs_cnt; i++)
   {
@@ -9476,14 +10825,14 @@ static void lvl_one (pcfg_global_t *pg, const u32 li, u64 *acc_out)
 
     if (s->usuf == NULL) continue;
 
-    const u64 w = s->usuf[c - s->cost];
+    const u128 w = usuf_at (s, c - s->cost);
 
     if (w == 0) continue;
 
     pg->uls_struct[li][k] = i;
     pg->uls_pref[li][k]   = acc;
 
-    acc = sat_add (acc, w);
+    acc = sat_add_u128 (acc, w);
 
     k++;
   }
@@ -9501,7 +10850,7 @@ static void lvl_one (pcfg_global_t *pg, const u32 li, u64 *acc_out)
       // A cell of the escape holds a batch of guesses and the last one holds what is left over, so
       // the level comes to its own count however the batches happen to divide it.
 
-      acc = sat_add (acc, omen_units (pg, i));
+      acc = sat_add_u128 (acc, omen_units (pg, i));
 
       k++;
     }
@@ -9541,15 +10890,15 @@ static void build_unit_index (pcfg_global_t *pg)
   if (pg->lvl_cnt == 0) return;
 
   pg->ulvl_cnt   = pg->lvl_cnt;
-  pg->ulvl_cost  = (u32 *)  hcmalloc (pg->ulvl_cnt * sizeof (u32));
-  pg->ulvl_pref  = (u64 *)  hcmalloc ((pg->ulvl_cnt + 1) * sizeof (u64));
-  pg->uls_struct = (u32 **) hcmalloc (pg->ulvl_cnt * sizeof (u32 *));
-  pg->uls_pref   = (u64 **) hcmalloc (pg->ulvl_cnt * sizeof (u64 *));
-  pg->uls_cnt    = (u32 *)  hcmalloc (pg->ulvl_cnt * sizeof (u32));
+  pg->ulvl_cost  = (u32 *)   hcmalloc (pg->ulvl_cnt * sizeof (u32));
+  pg->ulvl_pref  = (u128 *)  hcmalloc ((pg->ulvl_cnt + 1) * sizeof (u128));
+  pg->uls_struct = (u32 **)  hcmalloc (pg->ulvl_cnt * sizeof (u32 *));
+  pg->uls_pref   = (u128 **) hcmalloc (pg->ulvl_cnt * sizeof (u128 *));
+  pg->uls_cnt    = (u32 *)   hcmalloc (pg->ulvl_cnt * sizeof (u32));
 
   // Two per level: the base words the level holds, and the candidates they come to.
 
-  u64 *acc = (u64 *) hccalloc ((size_t) pg->ulvl_cnt, sizeof (u64));
+  u128 *acc = (u128 *) hccalloc ((size_t) pg->ulvl_cnt, sizeof (u128));
 
   u32 nworker = pcfg_workers ();
 
@@ -9580,13 +10929,13 @@ static void build_unit_index (pcfg_global_t *pg)
 
   // The running total across the levels, which is the only part a level cannot work out on its own.
 
-  u64 run  = 0;
+  u128 run  = 0;
 
   for (u32 li = 0; li < pg->ulvl_cnt; li++)
   {
     pg->ulvl_pref[li]  = run;
 
-    run = sat_add (run, acc[li]);
+    run = sat_add_u128 (run, acc[li]);
   }
 
   hcfree (acc);
@@ -9627,7 +10976,7 @@ static void unit_index_free (pcfg_global_t *pg)
 
 #define PCFG_NOFCAP 0xffffffff
 
-static u64 taken_in_front (const u64 *dsrc, const u32 nb, const u32 r, const u32 fcap, const u32 bl)
+static u128 taken_in_front (const u128 *dsrc, const u32 nb, const u32 r, const u32 fcap, const u32 bl)
 {
   if (fcap == PCFG_NOFCAP) return 0;
 
@@ -9649,7 +10998,7 @@ static u32 fcap_behind (const u32 fcap, const u32 bl)
 // so the walk can be picked up again: unrank_unit () enters at the first slot with the whole rank,
 // and the carry in advance_unit () enters part way down with a rank of zero.
 
-static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_t *s, const u64 *urw_u, const u64 *urw_d, const u32 span, const u32 nb, u32 j, u32 r, u32 bcap, u32 fcap, bool devmode, u64 n, u32 ba0, u32 bm0)
+static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_t *s, const u128 *urw_u, const u128 *urw_d, const u32 span, const u32 nb, u32 j, u32 r, u32 bcap, u32 fcap, bool devmode, u128 n, u32 ba0, u32 bm0)
 {
   while (j < s->nslot)
   {
@@ -9668,8 +11017,8 @@ static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_
     const pcfg_tlist_t *ta = &pg->lists[s->list[j]];
     const pcfg_tlist_t *tm = (len == 2) ? &pg->lists[s->list[j + 1]] : NULL;
 
-    const u64 *tsrc = urw_u + (size_t) nxt * span;
-    const u64 *dsrc = urw_d + (size_t) nxt * span * nb;
+    const u128 *tsrc = urw_u + (size_t) nxt * span;
+    const u128 *dsrc = urw_d + (size_t) nxt * span * nb;
 
     const bool may = (j >= s->cut);
 
@@ -9697,11 +11046,11 @@ static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_
 
         const bool dev = (may == true) && (uni == true) && (bl <= bcap);
 
-        const u64 t = tsrc[r - cb];
+        const u128 t = tsrc[r - cb];
 
-        u64 blk  = 0;
-        u64 room = 0;
-        u64 dblk = 0;
+        u128 blk  = 0;
+        u128 room = 0;
+        u128 dblk = 0;
 
         if (devmode == true)
         {
@@ -9719,11 +11068,11 @@ static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_
 
             dblk = room - taken_in_front (dsrc, nb, r - cb, fcap, bl);
 
-            blk = sat_add (dblk, sat_mul (prod, t - room));
+            blk = sat_add_u128 (dblk, sat_mul_u128 (prod, t - room));
           }
           else
           {
-            blk = sat_mul (prod, t);
+            blk = sat_mul_u128 (prod, t);
           }
         }
 
@@ -9765,9 +11114,11 @@ static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_
 
           fcap = (dev == true) ? (pg->kbits - bl) : PCFG_NOFCAP;
 
-          const u64 w = (dev == true) ? (t - room) : t;
+          const u128 w = (dev == true) ? (t - room) : t;
 
-          const u64 e = n / w;
+          // Which pair of entries of the two buckets, so it is below their product and fits a u64.
+
+          const u64 e = u128_lo (n / w);
 
           n = n % w;
 
@@ -9801,7 +11152,7 @@ static bool place_from (pcfg_global_t *pg, pcfg_thread_t *th, const pcfg_struct_
   return true;
 }
 
-static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
+static bool unrank_unit (pcfg_global_t *pg, u128 n, pcfg_thread_t *th)
 {
   if (n >= pg->units) return false;
 
@@ -9822,8 +11173,8 @@ static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
   n -= pg->ulvl_pref[li];
 
-  const u32 *ss = pg->uls_struct[li];
-  const u64 *sp = pg->uls_pref[li];
+  const u32  *ss = pg->uls_struct[li];
+  const u128 *sp = pg->uls_pref[li];
 
   lo = 0;
   hi = pg->uls_cnt[li] - 1;
@@ -9840,7 +11191,8 @@ static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
   n -= sp[lo];
 
   // Past the structures the index holds the OMEN levels of this cost, and what is left of n is which
-  // cell of the level. unrank () reads the same sentinel for the host engine.
+  // cell of the level. unrank () reads the same sentinel for the host engine. A level holds fewer cells
+  // than guesses, and its guesses are capped far below what a u64 holds.
 
   if (si >= pg->structs_cnt)
   {
@@ -9848,7 +11200,7 @@ static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
     const u64 batch = omen_batch (pg);
     const u64 cnt   = pg->omen_lvl[oi].cnt;
-    const u64 start = n * batch;
+    const u64 start = u128_lo (n) * batch;
 
     if (start >= cnt) return false;
 
@@ -9881,8 +11233,8 @@ static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 
   if (unit_rows (pg, si, &th->urows_u, &th->urows_d, &th->urows_cap, &th->urows_capnb, &th->urows_si) == false) return false;
 
-  const u64 *urw_u = th->urows_u;
-  const u64 *urw_d = th->urows_d;
+  const u128 *urw_u = th->urows_u;
+  const u128 *urw_d = th->urows_d;
 
   if (place_from (pg, th, s, urw_u, urw_d, span, nb, 0, r, bcap, fcap, devmode, n, 0, 0) == false) return false;
 
@@ -9931,7 +11283,7 @@ static bool unrank_unit (pcfg_global_t *pg, u64 n, pcfg_thread_t *th)
 // its own uls_struct, structures only, filtered on s->usuf (4623-4643). The level search does carry
 // over, because build_unit_index () copies lvl_cost into ulvl_cost one for one (4592, 4604).
 
-static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *idx, u64 *out_unit, const u64 *urw_u, const u64 *urw_d)
+static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *idx, u128 *out_unit, const u128 *urw_u, const u128 *urw_d)
 {
   if (si >= pg->structs_cnt) return false;
 
@@ -9992,7 +11344,7 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
   if (ss[lo] != si) return false;
 
-  u64 n = sat_add (pg->ulvl_pref[li], pg->uls_pref[li][lo]);
+  u128 n = sat_add_u128 (pg->ulvl_pref[li], pg->uls_pref[li][lo]);
 
   // Where the cell begins. Walk the tokens back to front while the tail is still one cell, and stop
   // at the first token that breaks it, because no token in front of that one can start a cell either.
@@ -10050,8 +11402,8 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
     const pcfg_tlist_t *ta = &pg->lists[s->list[j]];
     const pcfg_tlist_t *tm = (len == 2) ? &pg->lists[s->list[j + 1]] : NULL;
 
-    const u64 *tsrc = urw_u + (size_t) nxt * span;
-    const u64 *dsrc = urw_d + (size_t) nxt * span * nb;
+    const u128 *tsrc = urw_u + (size_t) nxt * span;
+    const u128 *dsrc = urw_d + (size_t) nxt * span * nb;
 
     const bool may = (j >= s->cut);
 
@@ -10097,11 +11449,11 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
         const bool dev = (may == true) && (uni == true) && (bl <= bcap);
 
-        const u64 t = tsrc[r - cb];
+        const u128 t = tsrc[r - cb];
 
-        u64 blk  = 0;
-        u64 room = 0;
-        u64 dblk = 0;
+        u128 blk  = 0;
+        u128 room = 0;
+        u128 dblk = 0;
 
         if (devmode == true)
         {
@@ -10124,11 +11476,11 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
             dblk = room - taken_in_front (dsrc, nb, r - cb, fcap, bl);
 
-            blk = sat_add (dblk, sat_mul (prod, t - room));
+            blk = sat_add_u128 (dblk, sat_mul_u128 (prod, t - room));
           }
           else
           {
-            blk = sat_mul (prod, t);
+            blk = sat_mul_u128 (prod, t);
           }
         }
 
@@ -10141,7 +11493,7 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
         if (self == false)
         {
-          n = sat_add (n, blk);
+          n = sat_add_u128 (n, blk);
 
           continue;
         }
@@ -10163,11 +11515,11 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
         }
         else
         {
-          if (dev == true) n = sat_add (n, dblk);
+          if (dev == true) n = sat_add_u128 (n, dblk);
 
           fcap = (dev == true) ? (pg->kbits - bl) : PCFG_NOFCAP;
 
-          const u64 w = (dev == true) ? (t - room) : t;
+          const u128 w = (dev == true) ? (t - room) : t;
 
           if (w == 0) return false;
 
@@ -10175,7 +11527,7 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
           const u64 e = ((u64) (idx[j] - ta->b_start[ba]) * mcnt) + ((len == 2) ? (u64) (idx[j + 1] - tm->b_start[bm]) : 0);
 
-          n = sat_add (n, sat_mul (e, w));
+          n = sat_add_u128 (n, sat_mul_u128 (e, w));
         }
 
         r = r - cb;
@@ -10202,13 +11554,13 @@ static bool rank_unit_walk (const pcfg_global_t *pg, const u32 si, const u32 *id
 
 // Built and let go here, so the walk can leave by any of its many exits. Not the hot path.
 
-static bool pcfg_rank_unit (const pcfg_global_t *pg, const u32 si, const u32 *idx, u64 *out_unit)
+static bool pcfg_rank_unit (const pcfg_global_t *pg, const u32 si, const u32 *idx, u128 *out_unit)
 {
-  u64 *urw_u = NULL;
-  u64 *urw_d = NULL;
-  u32  ucap  = 0;
-  u32  ucapn = 0;
-  u32  usi   = 0xffffffff;
+  u128 *urw_u = NULL;
+  u128 *urw_d = NULL;
+  u32   ucap  = 0;
+  u32   ucapn = 0;
+  u32   usi   = 0xffffffff;
 
   // unit_scratch () takes the two in turn, so one can be live when it reports failure.
 
@@ -10243,8 +11595,8 @@ static bool advance_unit (pcfg_global_t *pg, pcfg_thread_t *th)
 
   if (unit_rows (pg, th->si, &th->urows_u, &th->urows_d, &th->urows_cap, &th->urows_capnb, &th->urows_si) == false) return false;
 
-  const u64 *urw_u = th->urows_u;
-  const u64 *urw_d = th->urows_d;
+  const u128 *urw_u = th->urows_u;
+  const u128 *urw_d = th->urows_d;
 
   for (u32 ti = th->tcnt; ti-- > 0; )
   {
@@ -10654,8 +12006,8 @@ static int account_emit (pcfg_global_t *pg, pcfg_thread_t *th, u8 *out_buf, cons
 {
   if (th->pos >= (pg->acct_rounds * pg->acct_cnt)) return GENERIC_RC_EOF;
 
-  const u64 r = th->pos / pg->acct_cnt;
-  const u64 a = th->pos % pg->acct_cnt;
+  const u128 r = th->pos / pg->acct_cnt;
+  const u64  a = u128_lo (th->pos % pg->acct_cnt);
 
   if ((th->round_valid == false) || (th->round != r) || (th->valid == false))
   {
@@ -10790,7 +12142,7 @@ typedef struct pcfg_pf
 
   u64  assign;
   u64  take;
-  u64  base;
+  u128 base;
   u32  gen;
   bool stop;
 
@@ -10838,9 +12190,9 @@ static HC_API_CALL void *pf_worker (void *arg)
       continue;
     }
 
-    const u64 seq = pf->assign++;
-    const u32 gen = pf->gen;
-    const u64 pos = pf->base + (seq * PCFG_PF_CHUNK);
+    const u64  seq = pf->assign++;
+    const u32  gen = pf->gen;
+    const u128 pos = pf->base + ((u128) seq * PCFG_PF_CHUNK);
 
     sl->state = PCFG_PF_FILLING;
     sl->seq   = seq;
@@ -10898,7 +12250,7 @@ static HC_API_CALL void *pf_worker (void *arg)
   return 0;
 }
 
-static void pf_reset (pcfg_pf_t *pf, const u64 pos)
+static void pf_reset (pcfg_pf_t *pf, const u128 pos)
 {
   hc_thread_mutex_lock (pf->mux);
 
@@ -11004,7 +12356,7 @@ static void pf_stop (pcfg_pf_t *pf)
   hcfree (pf);
 }
 
-static int pf_next (pcfg_pf_t *pf, u8 *out_buf, const int out_size, pcfg_cell_t *cell, u64 *pos)
+static int pf_next (pcfg_pf_t *pf, u8 *out_buf, const int out_size, pcfg_cell_t *cell, u128 *pos)
 {
   if (pf->held < 0)
   {
@@ -11042,7 +12394,7 @@ static int pf_next (pcfg_pf_t *pf, u8 *out_buf, const int out_size, pcfg_cell_t 
 
   const u32 at = pf->held_at++;
 
-  if (pos != NULL) pos[0] = pf->base + (sl->seq * PCFG_PF_CHUNK) + at;
+  if (pos != NULL) pos[0] = pf->base + ((u128) sl->seq * PCFG_PF_CHUNK) + at;
 
   const int len = sl->wlen[at];
 
@@ -11071,7 +12423,8 @@ static int pf_next (pcfg_pf_t *pf, u8 *out_buf, const int out_size, pcfg_cell_t 
 // password with several derivations is ordinary, "password" is both A8 and A4A4, but the ones past a
 // handful are all deeper in the run than the ones already found and cannot change the answer.
 
-#define PCFG_LOOKUP_MAXHIT 16
+#define PCFG_LOOKUP_MAXHIT  16
+#define PCFG_LOOKUP_MAXWAYS (1u << 16)
 
 typedef struct
 {
@@ -11093,8 +12446,8 @@ typedef struct
 
   u64 oidx;
 
-  u32 cost;
-  u64 pos;
+  u32  cost;
+  u128 pos;
 
   // The structure's own answer, kept even where the escape reaches the candidate first. cost and pos
   // above then describe the escape while si and idx still describe the structure, so without this the
@@ -11104,7 +12457,7 @@ typedef struct
   u32  s_cost;
 
   bool has_unit;
-  u64  unit;
+  u128 unit;
 
 } pcfg_hit_t;
 
@@ -11122,7 +12475,7 @@ typedef struct
 // answers for a structure. The level takes the seat the ladder gave it and the cell is which batch
 // of that level the guess falls in.
 
-static bool pcfg_rank_unit_omen (const pcfg_global_t *pg, const u32 oi, const u64 oidx, u64 *out_unit)
+static bool pcfg_rank_unit_omen (const pcfg_global_t *pg, const u32 oi, const u64 oidx, u128 *out_unit)
 {
   if (pg->ulvl_cnt == 0)       return false;
   if (oi >= pg->omen_lvl_cnt)  return false;
@@ -11151,19 +12504,114 @@ static bool pcfg_rank_unit_omen (const pcfg_global_t *pg, const u32 oi, const u6
 
   if (ss[lo] != want) return false;
 
-  const u64 seat = sat_add (pg->ulvl_pref[li], pg->uls_pref[li][lo]);
+  const u128 seat = sat_add_u128 (pg->ulvl_pref[li], pg->uls_pref[li][lo]);
 
-  out_unit[0] = sat_add (seat, oidx / omen_batch (pg));
+  out_unit[0] = sat_add_u128 (seat, oidx / omen_batch (pg));
 
   return true;
 }
 
+// Whether a candidate holds one contains= piece at off: each of its bytes there is one the piece admits.
+
+static bool contains_at (const mask_css_t *f, const u8 *pw, const u32 off)
+{
+  for (u32 i = 0; i < f->cnt; i++)
+  {
+    if (mask_css_allows (f, i, pw[off + i]) == false) return false;
+  }
+
+  return true;
+}
+
+// How many places a candidate holds one contains= piece at.
+
+static u32 contains_places (const mask_css_t *f, const u8 *pw, const u32 pwlen)
+{
+  u32 places = 0;
+
+  for (u32 off = 0; (off + f->cnt) <= pwlen; off++)
+  {
+    if (contains_at (f, pw, off) == true) places++;
+  }
+
+  return places;
+}
+
+// How many ways a candidate holds all of the contains= pieces, each on bytes of its own, which is how
+// many times the run makes it from one derivation. Counted from the end of the candidate back, over the
+// set of pieces already placed: at each byte either no piece starts, or one not yet placed does, so each
+// way is counted once. The count stops at PCFG_LOOKUP_MAXWAYS. Without the memory to count, one way is
+// assumed, which leaves the lookup cap where a run without the setting has it.
+
+static u64 contains_ways (const pcfg_global_t *pg, const u8 *pw, const u32 pwlen)
+{
+  const u32 sets = 1u << pg->cpiece_cnt;
+  const u32 full = sets - 1;
+
+  u64 *ways = (u64 *) hccalloc ((size_t) (pwlen + 1) * sets, sizeof (u64));
+
+  if (ways == NULL) return 1;
+
+  ways[((size_t) pwlen * sets) + full] = 1;
+
+  for (u32 p = pwlen; p > 0; p--)
+  {
+    const u32 at = p - 1;
+
+    for (u32 m = 0; m < sets; m++)
+    {
+      u64 w = ways[((size_t) p * sets) + m];
+
+      for (u32 k = 0; k < pg->cpiece_cnt; k++)
+      {
+        const mask_css_t *f = pg->cpiece[k];
+
+        if ((m & (1u << k)) != 0) continue;
+
+        if ((at + f->cnt) > pwlen) continue;
+
+        if (contains_at (f, pw, at) == false) continue;
+
+        w = sat_add (w, ways[((size_t) (at + f->cnt) * sets) + (m | (1u << k))]);
+      }
+
+      ways[((size_t) at * sets) + m] = MIN (w, (u64) PCFG_LOOKUP_MAXWAYS);
+    }
+  }
+
+  const u64 total = ways[0];
+
+  hcfree (ways);
+
+  return total;
+}
+
 static bool lookup_find (pcfg_global_t *pg, const u8 *pw, const u32 pwlen, pcfg_hit_t *hit)
 {
-  u32 si[PCFG_LOOKUP_MAXHIT];
-  u32 idx[PCFG_LOOKUP_MAXHIT][PCFG_MAXSLOT];
+  // A contains= run holds every derivation of a candidate once for each way the candidate holds its
+  // pieces apart, and the copies of one structure sit next to each other. With the cap as it is, the
+  // copies of the first few structures would crowd out one further down that reaches the candidate
+  // sooner. So the cap grows with them, and the search sees as many structures as it does without the
+  // setting. It stops growing at PCFG_LOOKUP_MAXWAYS, which only a candidate holding a short piece many
+  // times over reaches.
 
-  const u32 cnt = pcfg_parse (pg, pw, pwlen, si, idx, PCFG_LOOKUP_MAXHIT);
+  u64 maxhit = PCFG_LOOKUP_MAXHIT;
+
+  if (pg->cpiece_cnt > 0) maxhit = MIN (maxhit * contains_ways (pg, pw, pwlen), (u64) PCFG_LOOKUP_MAXWAYS);
+
+  u32 *si = (u32 *) hcmalloc (((size_t) maxhit + 1) * sizeof (u32));
+
+  u32 (*idx)[PCFG_MAXSLOT] = (u32 (*)[PCFG_MAXSLOT]) hcmalloc (((size_t) maxhit + 1) * sizeof (*idx));
+
+  if ((si == NULL) || (idx == NULL))
+  {
+    hcfree (si);
+    hcfree (idx);
+
+    return false;
+  }
+
+  const u32 cnt = pcfg_parse (pg, pw, pwlen, si, idx, (u32) maxhit);
 
   for (u32 i = 0; i < cnt; i++)
   {
@@ -11178,8 +12626,8 @@ static bool lookup_find (pcfg_global_t *pg, const u8 *pw, const u32 pwlen, pcfg_
       continue;
     }
 
-    u64 pos  = 0;
-    u32 cost = 0;
+    u128 pos  = 0;
+    u32  cost = 0;
 
     const bool ok = pcfg_rank (pg, si[i], idx[i], &pos, &cost);
 
@@ -11210,9 +12658,9 @@ static bool lookup_find (pcfg_global_t *pg, const u8 *pw, const u32 pwlen, pcfg_
 
   if (pg->omen_lvl_cnt > 0)
   {
-    u32 oi   = 0;
-    u64 oidx = 0;
-    u64 opos = 0;
+    u32  oi   = 0;
+    u64  oidx = 0;
+    u128 opos = 0;
 
     if (pcfg_omen_lookup (pg, pw, pwlen, &oi, &oidx, &opos) == true)
     {
@@ -11232,7 +12680,7 @@ static bool lookup_find (pcfg_global_t *pg, const u8 *pw, const u32 pwlen, pcfg_
 
   if ((hit->ranked == true) && (pg->ulvl_cnt > 0))
   {
-    u64 unit = 0;
+    u128 unit = 0;
 
     // Two ways in, because a guess from the escape goes through no structure at all: one walks the
     // slots of a structure, the other finds the level's seat in the index and which of its cells the
@@ -11248,6 +12696,9 @@ static bool lookup_find (pcfg_global_t *pg, const u8 *pw, const u32 pwlen, pcfg_
       hit->unit     = unit;
     }
   }
+
+  hcfree (si);
+  hcfree (idx);
 
   return hit->found;
 }
@@ -11394,6 +12845,26 @@ static void lookup_report (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
       return;
     }
 
+    // A password without one of the pieces is not in a contains= run, whatever the grammar spells.
+
+    for (u32 k = 0; k < pg->cpiece_cnt; k++)
+    {
+      if (contains_places (pg->cpiece[k], cand, cand_len) > 0) continue;
+
+      event_log_info (pg->hcctx, "lookup: it does not hold %s anywhere, so this attack never tries this password", pg->cpiece_text[k]);
+
+      return;
+    }
+
+    // Nor is one that holds every piece, but only where two of them would share a byte.
+
+    if ((pg->cpiece_cnt > 1) && (contains_ways (pg, cand, cand_len) == 0))
+    {
+      event_log_info (pg->hcctx, "lookup: it holds the pieces of %s only where two of them share a byte, so this attack never tries this password", pg->contains);
+
+      return;
+    }
+
     // Case 3, and the reason the setting exists. No structure spells this password, so the OMEN
     // escape is the only route left, and this run does not carry it. There is nothing here to
     // search either: a run that dropped the escape never built its tables, so what can be said is
@@ -11403,10 +12874,10 @@ static void lookup_report (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
     {
       event_log_info (pg->hcctx, "lookup: no structure in this grammar derives it, so the OMEN escape is the only route to it");
 
-      if ((pg->omen_want == false) && (pg->mask != NULL))
+      if ((pg->omen_want == false) && (pg->mcss != NULL))
       {
-        event_log_info (pg->hcctx, "lookup: and a masked run has no escape, because a mask holds the grammar and the escape has no terminals for it to hold");
-        event_log_info (pg->hcctx, "lookup: so this attack never tries this password. ask again without mask= for the offset");
+        event_log_info (pg->hcctx, "lookup: and a filtered run has no escape, because the filter holds the grammar and the escape has no terminals for it to hold");
+        event_log_info (pg->hcctx, "lookup: so this attack never tries this password. ask again without %s= for the offset", filter_name (pg));
       }
       else if (pg->omen_want == false)
       {
@@ -11520,11 +12991,21 @@ static void lookup_report (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
 
     const double pct = (pg->units > 0) ? ((double) hit.unit * 100.0 / (double) pg->units) : 0.0;
 
-    event_log_info (pg->hcctx, "lookup: base word %" PRIu64 " of %" PRIu64 ", %.4f%% into the run, which is candidate %" PRIu64 " of %" PRIu64,
-      hit.unit, pg->units, pct, hit.pos, pg->keyspace);
+    char unit_buf[U128_DEC_SIZE];
+    char units_buf[U128_DEC_SIZE];
+    char pos_buf[U128_DEC_SIZE];
+    char keyspace_buf[U128_DEC_SIZE];
 
-    event_log_info (pg->hcctx, "lookup: this run reaches it at -s %" PRIu64 ", because the device engine counts -s in base words", hit.unit);
-    event_log_info (pg->hcctx, "lookup: -s %" PRIu64 " -l 1 runs the one cell that holds it", hit.unit);
+    u128_to_dec (unit_buf,     hit.unit);
+    u128_to_dec (units_buf,    pg->units);
+    u128_to_dec (pos_buf,      hit.pos);
+    u128_to_dec (keyspace_buf, pg->keyspace);
+
+    event_log_info (pg->hcctx, "lookup: base word %s of %s, %.4f%% into the run, which is candidate %s of %s",
+      unit_buf, units_buf, pct, pos_buf, keyspace_buf);
+
+    event_log_info (pg->hcctx, "lookup: this run reaches it at -s %s, because the device engine counts -s in base words", unit_buf);
+    event_log_info (pg->hcctx, "lookup: -s %s -l 1 runs the one cell that holds it", unit_buf);
 
     return;
   }
@@ -11533,10 +13014,16 @@ static void lookup_report (generic_global_ctx_t *global_ctx, pcfg_global_t *pg)
   {
     const double pct = (pg->keyspace > 0) ? ((double) hit.pos * 100.0 / (double) pg->keyspace) : 0.0;
 
-    event_log_info (pg->hcctx, "lookup: candidate %" PRIu64 " of %" PRIu64 ", %.4f%% into the run", hit.pos, pg->keyspace, pct);
+    char pos_buf[U128_DEC_SIZE];
+    char keyspace_buf[U128_DEC_SIZE];
 
-    event_log_info (pg->hcctx, "lookup: this run reaches it at -s %" PRIu64 ", because the host engine counts -s in candidates", hit.pos);
-    event_log_info (pg->hcctx, "lookup: -s %" PRIu64 " -l 1 runs that one candidate and nothing else", hit.pos);
+    u128_to_dec (pos_buf,      hit.pos);
+    u128_to_dec (keyspace_buf, pg->keyspace);
+
+    event_log_info (pg->hcctx, "lookup: candidate %s of %s, %.4f%% into the run", pos_buf, keyspace_buf, pct);
+
+    event_log_info (pg->hcctx, "lookup: this run reaches it at -s %s, because the host engine counts -s in candidates", pos_buf);
+    event_log_info (pg->hcctx, "lookup: -s %s -l 1 runs that one candidate and nothing else", pos_buf);
   }
 }
 
@@ -11581,6 +13068,69 @@ static void pcfg_pick_workers (pcfg_global_t *pg)
   if (want < 1) want = 1;
 
   pg->threads = want;
+}
+
+// A mask as the mask processor reads it, turned into one set of bytes per position. Shared by mask= and
+// contains=, so the characters of a fragment mean exactly what they mean in a mask.
+
+static bool filter_css (generic_global_ctx_t *global_ctx, hashcat_ctx_t *hashcat_ctx, const char *name, const char *text, mask_css_t **out)
+{
+  if (hashcat_ctx == NULL)
+  {
+    gerr (global_ctx, "%s needs the mask processor, which this run has no context for", name);
+
+    return false;
+  }
+
+  cs_t *css = (cs_t *) hcmalloc (256 * sizeof (cs_t));
+
+  if (css == NULL) return false;
+
+  u32 css_cnt = 0;
+
+  if (mask_css_parse (hashcat_ctx, text, css, 256, &css_cnt) == -1)
+  {
+    hcfree (css);
+
+    gerr (global_ctx, "%s %s: not a mask this attack can use", name, text);
+
+    return false;
+  }
+
+  mask_css_t *m = (mask_css_t *) hcmalloc (sizeof (mask_css_t));
+
+  if (m == NULL) { hcfree (css); return false; }
+
+  // A hash mode that hashes uppercase plaintext only, such as LM, has the mask processor capitalise the
+  // charset, so the filter has to measure a stored terminal the same way.
+
+  bool pt_upper = false;
+  bool pt_lower = false;
+
+  if (hashcat_ctx->hashconfig != NULL)
+  {
+    pt_upper = ((hashcat_ctx->hashconfig->opts_type & OPTS_TYPE_PT_UPPER) != 0);
+    pt_lower = ((hashcat_ctx->hashconfig->opts_type & OPTS_TYPE_PT_LOWER) != 0);
+  }
+
+  const bool built = mask_css_build (m, css, css_cnt,
+                                     (pt_lower == true) ? pcfg_byte_lower : pcfg_byte_upper,
+                                     pt_upper | pt_lower);
+
+  hcfree (css);
+
+  if (built == false)
+  {
+    hcfree (m);
+
+    gerr (global_ctx, "%s %s: more positions than a mask can hold", name, text);
+
+    return false;
+  }
+
+  *out = m;
+
+  return true;
 }
 
 bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_ctx_t **thread_ctx, hashcat_ctx_t *hashcat_ctx)
@@ -11639,7 +13189,8 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 
   const char *weights = NULL;
   const char *lookup  = NULL;
-  const char *mask    = NULL;
+  const char *mask     = NULL;
+  const char *contains = NULL;
 
   // 0 is "say nothing", which leaves the bound the hash mode already carries. They only ever narrow
   // that bound, so naming a length the kernel cannot take is not a way to ask for one.
@@ -11666,6 +13217,7 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
     { "weights",     FEED_PARAM_TYPE_STR, &weights,     0,   0,                   "share of the grammar each ruleset carries, colon separated, one per ruleset"                                                               },
     { "lookup",      FEED_PARAM_TYPE_STR, &lookup,      0,   0,                   "ask where this attack reaches a candidate instead of running it"                                                                           },
     { "mask",        FEED_PARAM_TYPE_STR, &mask,        0,   0,                   "the shape a candidate must have, in mask syntax, for an attack against one password whose length and part of whose layout are known"      },
+    { "contains",    FEED_PARAM_TYPE_STR, &contains,    0,   0,                   "what a candidate must hold somewhere, in mask syntax, for an attack where part of the password is known but not where it stands"          },
     { "pwmin",       FEED_PARAM_TYPE_U64, &pwmin,       0,   PW_MAX,              "shortest candidate to produce, 0 to take what the hash mode allows"                                                                        },
     { "pwmax",       FEED_PARAM_TYPE_U64, &pwmax,       0,   PW_MAX,              "longest candidate to produce, 0 to take what the hash mode allows. A run against a list of one known length spends nothing on the others"  },
     { NULL, 0, NULL, 0, 0, NULL }
@@ -11732,56 +13284,7 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 
   if (mask != NULL)
   {
-    if (hashcat_ctx == NULL)
-    {
-      gerr (global_ctx, "mask needs the mask processor, which this run has no context for");
-
-      return false;
-    }
-
-    cs_t *css = (cs_t *) hcmalloc (256 * sizeof (cs_t));
-
-    if (css == NULL) return false;
-
-    u32 css_cnt = 0;
-
-    if (mask_css_parse (hashcat_ctx, mask, css, 256, &css_cnt) == -1)
-    {
-      hcfree (css);
-
-      gerr (global_ctx, "mask %s: not a mask this attack can use", mask);
-
-      return false;
-    }
-
-    pg->mcss = (mask_css_t *) hcmalloc (sizeof (mask_css_t));
-
-    if (pg->mcss == NULL) { hcfree (css); return false; }
-
-    // A hash mode that hashes uppercase plaintext only, such as LM, has the mask processor capitalise the
-    // charset, so the filter has to measure a stored terminal the same way.
-
-    bool pt_upper = false;
-    bool pt_lower = false;
-
-    if (hashcat_ctx->hashconfig != NULL)
-    {
-      pt_upper = ((hashcat_ctx->hashconfig->opts_type & OPTS_TYPE_PT_UPPER) != 0);
-      pt_lower = ((hashcat_ctx->hashconfig->opts_type & OPTS_TYPE_PT_LOWER) != 0);
-    }
-
-    const bool built = mask_css_build (pg->mcss, css, css_cnt,
-                                       (pt_lower == true) ? pcfg_byte_lower : pcfg_byte_upper,
-                                       pt_upper | pt_lower);
-
-    hcfree (css);
-
-    if (built == false)
-    {
-      gerr (global_ctx, "mask %s: more positions than a mask can hold", mask);
-
-      return false;
-    }
+    if (filter_css (global_ctx, hashcat_ctx, "mask", mask, &pg->mcss) == false) return false;
 
     pg->mcss_high = mask_css_high (pg->mcss);
 
@@ -11819,9 +13322,129 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
     pg->pwmax = mlen;
   }
 
+  // The same filter with the length and the place left open: pieces every candidate has to hold
+  // somewhere. The filter walks a working mask that admits every byte until mask_filter () writes a piece
+  // into it, once for every place it can stand.
+
+  if (contains != NULL)
+  {
+    if (mask != NULL)
+    {
+      gerr (global_ctx, "contains %s cannot be combined with mask %s. A mask already fixes every position, so write the characters into it where they stand", contains, mask);
+
+      return false;
+    }
+
+    if (strlen (contains) == 0)
+    {
+      gerr (global_ctx, "contains needs at least one character");
+
+      return false;
+    }
+
+    // The pieces are split where hintwords= splits its words. A comma inside a piece is written with a
+    // charset, -1 , for one.
+
+    pg->contains_buf = hcstrdup (contains);
+
+    if (pg->contains_buf == NULL) return false;
+
+    const size_t clen = strlen (pg->contains_buf);
+
+    u32 cnt = 1;
+
+    for (size_t i = 0; i < clen; i++)
+    {
+      if (pg->contains_buf[i] == ',') cnt++;
+    }
+
+    if (cnt > PCFG_CONTAINS_MAX)
+    {
+      gerr (global_ctx, "contains %s: %u pieces, but a run takes at most %d", contains, cnt, PCFG_CONTAINS_MAX);
+
+      return false;
+    }
+
+    pg->cpiece      = (mask_css_t **) hccalloc (cnt, sizeof (mask_css_t *));
+    pg->cpiece_text = (char **)       hccalloc (cnt, sizeof (char *));
+
+    if ((pg->cpiece == NULL) || (pg->cpiece_text == NULL)) return false;
+
+    u32 at = 0;
+
+    size_t start = 0;
+
+    for (size_t i = 0; i <= clen; i++)
+    {
+      if ((pg->contains_buf[i] != ',') && (pg->contains_buf[i] != 0)) continue;
+
+      pg->contains_buf[i] = 0;
+
+      pg->cpiece_text[at] = &pg->contains_buf[start];
+
+      at++;
+
+      start = i + 1;
+    }
+
+    for (u32 k = 0; k < cnt; k++)
+    {
+      const char *text = pg->cpiece_text[k];
+
+      if (strlen (text) == 0)
+      {
+        gerr (global_ctx, "contains %s: piece %u is empty, which is what a comma at either end or two in a row leave", contains, k + 1);
+
+        return false;
+      }
+
+      // A piece named twice still only has to be in a candidate once, and filtering for it twice would make
+      // every candidate that holds it at n places come out n times n times.
+
+      for (u32 m = 0; m < k; m++)
+      {
+        if (strcmp (pg->cpiece_text[m], text) != 0) continue;
+
+        gerr (global_ctx, "contains %s: piece %s is named twice, and a candidate only has to hold it once", contains, text);
+
+        return false;
+      }
+
+      if (filter_css (global_ctx, hashcat_ctx, "contains", text, &pg->cpiece[k]) == false) return false;
+
+      pg->cpiece_cnt = k + 1;
+
+      const u32 flen = pg->cpiece[k]->cnt;
+
+      if ((pg->pwmax != 0) && (flen > pg->pwmax))
+      {
+        gerr (global_ctx, "contains %s: %u positions, but nothing longer than %u bytes is being produced", text, flen, pg->pwmax);
+
+        return false;
+      }
+
+      // A candidate shorter than a piece cannot hold it, and a raised floor drops the structures that only
+      // spell those while the grammar is read.
+
+      if (pg->pwmin < flen) pg->pwmin = flen;
+    }
+
+    pg->mcss = (mask_css_t *) hcmalloc (sizeof (mask_css_t));
+
+    if (pg->mcss == NULL) return false;
+
+    for (u32 pos = 0; pos < MASK_CSS_MAXPOS; pos++) contains_open (pg->mcss, pos);
+
+    pg->mcss->cnt = MASK_CSS_MAXPOS;
+
+    pg->mcss_high = mask_css_high (pg->mcss);
+
+    pg->contains = contains;
+  }
+
   // A charset with no mask to sit in is a run that quietly does not do what its command line says.
 
-  if (mask == NULL)
+  if ((mask == NULL) && (contains == NULL))
   {
     const user_options_t *uo = (hashcat_ctx != NULL) ? hashcat_ctx->user_options : NULL;
 
@@ -11831,7 +13454,7 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 
       if (any == true)
       {
-        gerr (global_ctx, "a custom charset belongs to a mask, and this run named no mask. Add mask= to use it");
+        gerr (global_ctx, "a custom charset belongs to a mask, and this run named neither mask= nor contains=. Add one of them to use it");
 
         return false;
       }
@@ -11861,13 +13484,13 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
   // and crack hashes the mask says are not the target. A masked run therefore drops it, and asking for it
   // by name is refused rather than answered with a run that does not do what the mask says.
 
-  if (pg->mask != NULL)
+  if (pg->mcss != NULL)
   {
     const bool omen_named = (feed_param_lookup (global_ctx->workc, global_ctx->workv, "omen") != NULL);
 
     if ((omen_named == true) && (omen != 0))
     {
-      gerr (global_ctx, "omen=1 cannot be combined with mask %s. A mask holds the grammar, and the escape has no terminals for it to hold", pg->mask);
+      gerr (global_ctx, "omen=1 cannot be combined with %s %s, which holds the grammar, and the escape has no terminals for it to hold", filter_name (pg), filter_arg (pg));
 
       return false;
     }
@@ -11952,9 +13575,9 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
   // Words taken from the hashes are not: they are a different set for every hash and the grammar is one,
   // so no filtering done once can hold for all of them.
 
-  if ((pg->mask != NULL) && (pg->hint_cnt > 0) && (pg->hint_cased == false))
+  if ((pg->mcss != NULL) && (pg->hint_cnt > 0) && (pg->hint_cased == false))
   {
-    gerr (global_ctx, "mask %s cannot be combined with hintaccount, because those words are a different set for every hash and the filter is built once", pg->mask);
+    gerr (global_ctx, "%s %s cannot be combined with hintaccount, because those words are a different set for every hash and the filter is built once", filter_name (pg), filter_arg (pg));
 
     return false;
   }
@@ -12291,7 +13914,7 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 
   if (pg->acct_cnt > 0)
   {
-    const u64 ceiling = ((u64) 1 << 62) / pg->acct_cnt;
+    const u128 ceiling = PCFG_ORDER_MAX / pg->acct_cnt;
 
     pg->acct_rounds = (pg->keyspace < ceiling) ? pg->keyspace : ceiling;
 
@@ -12344,7 +13967,7 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 
   global_ctx->source_ident = paw64 (pg->named, strlen (pg->named), global_ctx->source_ident);
 
-  global_ctx->source_ident = paw64 (&pg->keyspace, sizeof (pg->keyspace), global_ctx->source_ident);
+  global_ctx->source_ident = pcfg_ident_keyspace (pg, global_ctx->source_ident);
 
   global_ctx->source_ident = paw64 (&kbits, sizeof (kbits), global_ctx->source_ident);
 
@@ -12382,15 +14005,22 @@ void global_term (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
   hcfree (pg->hw_cost);
   hcfree (pg->hw_src);
 
-  // pg->mask itself points into the argument it was read from, so only the table built from it is ours.
+  // pg->mask and pg->contains point into the arguments they were read from, so only the tables built
+  // from them are ours.
 
   hcfree (pg->mcss);
+
+  for (u32 k = 0; k < pg->cpiece_cnt; k++) hcfree (pg->cpiece[k]);
+
+  hcfree (pg->cpiece);
+  hcfree (pg->cpiece_text);
+  hcfree (pg->contains_buf);
+  hcfree (pg->claim);
 
   hcfree (pg->lists);
 
   for (u32 i = 0; i < pg->structs_cnt; i++) hcfree (pg->structs[i].suf);
   for (u32 i = 0; i < pg->structs_cnt; i++) hcfree (pg->structs[i].usuf);
-  for (u32 i = 0; i < pg->structs_cnt; i++) hcfree (pg->structs[i].udev);
 
   for (u32 i = 0; i < pg->ulvl_cnt; i++)
   {
@@ -12436,7 +14066,7 @@ void global_term (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
   global_ctx->gbldata = NULL;
 }
 
-u64 global_keyspace (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_ctx_t **thread_ctx, MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx)
+u128 global_keyspace_u128 (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_ctx_t **thread_ctx, MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx)
 {
   const pcfg_global_t *pg = (const pcfg_global_t *) global_ctx->gbldata;
 
@@ -12445,7 +14075,8 @@ u64 global_keyspace (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thre
 
   if (pg->acct_cnt > 0) return pg->acct_rounds * pg->acct_cnt;
 
-  if (pg->keyspace >= UINT64_MAX - 1) return UINT64_MAX - 2;
+  // The ladder ends at PCFG_ORDER_MAX, so neither count reaches the two values that mean unknown and
+  // error.
 
   if (pg->units > 0) return pg->units;
 
@@ -12506,7 +14137,7 @@ int thread_next (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_
 
   if ((th->pf == NULL) || (th->pf->amp == true)) return plain_emit (pg, th, out_buf, out_size);
 
-  u64 pos = 0;
+  u128 pos = 0;
 
   const int len = pf_next (th->pf, out_buf, out_size, NULL, &pos);
 
@@ -12748,6 +14379,8 @@ static bool dev_to_host (generic_global_ctx_t *global_ctx, pcfg_global_t *pg, co
     }
 
     structs_sweep (pg, build_suffix);
+
+    if (rows_complete (global_ctx, pg, false) == false) return false;
   }
 
   // Where the escape was taken out of the index because the pool could not hold its tables, it goes
@@ -13008,6 +14641,8 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 
           structs_sweep (pg, build_suffix);
 
+          if (rows_complete (global_ctx, pg, false) == false) return false;
+
           index_free (pg);
 
           build_index (pg);
@@ -13140,7 +14775,7 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
         // pg->keyspace from the ladder it is given, so after the rebuild it is the trimmed total and
         // there is nothing left to compare it against.
 
-        const u64 all_run = pg->keyspace;
+        const u128 all_run = pg->keyspace;
 
         if (global_ctx->quiet == false) pmsg (pg, "pcfg: OMEN escape trimmed for the device, budget ceiling %u instead of %u so its tables fit the pool", dev_bmax, pg->omen[0].bmax);
 
@@ -13184,7 +14819,10 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
         {
           if (global_ctx->quiet == false)
           {
-            pmsg (pg, "pcfg: the ceiling the pool can hold leaves %" PRIu64 " candidates of %" PRIu64 ", the host engine takes the run", pg->keyspace, all_run);
+            char kept_buf[U128_DEC_SIZE];
+            char all_buf[U128_DEC_SIZE];
+
+            pmsg (pg, "pcfg: the ceiling the pool can hold leaves %s candidates of %s, the host engine takes the run", u128_to_dec (kept_buf, pg->keyspace), u128_to_dec (all_buf, all_run));
           }
 
           return dev_to_host (global_ctx, pg, pool, pool_size, il_cnt, maxword, avg, front, step, varlen, probe);
@@ -13200,10 +14838,9 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 
         omen_words = 0;
 
-        // The level index was built with the escape in it, and the escape is what stops that ladder: its
-        // keyspace saturates, so build_index () takes the first cost or two and cannot address anything
-        // past them. Dropping the escape here without rebuilding leaves those levels holding almost
-        // nothing, which is an empty device index and a run that will not start.
+        // The level index was built with the escape in it, so its levels and their totals count guesses
+        // the device will not make. Left as it is, the run's candidate total counts them, and a level
+        // that held only the escape is a level with no base word in the device index.
         //
         // So the escape goes out of the index too and the ladder is built again.
 
@@ -13371,8 +15008,8 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 
     const u32 probe = (auto_kbits == false) ? pg->kbits : PCFG_DEV_KBITS_PROBE;
 
-    const u64 lo = cut_and_count (global_ctx, pg, PCFG_DEV_MAXWORD_LO, probe);
-    const u64 hi = cut_and_count (global_ctx, pg, PCFG_DEV_MAXWORD_HI, probe);
+    const u128 lo = cut_and_count (global_ctx, pg, PCFG_DEV_MAXWORD_LO, probe);
+    const u128 hi = cut_and_count (global_ctx, pg, PCFG_DEV_MAXWORD_HI, probe);
 
     const double gain = (hi > 0) ? ((double) lo / (double) hi) : 1.0;
 
@@ -13477,7 +15114,7 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
   // two machines doing different things must not share an identity that --restore and the brain read
   // as the same attack. So the keyspace is mixed in again, here, after every cut has been made.
 
-  global_ctx->source_ident = paw64 (&pg->keyspace, sizeof (pg->keyspace), global_ctx->source_ident);
+  global_ctx->source_ident = pcfg_ident_keyspace (pg, global_ctx->source_ident);
 
   global_ctx->source_ident ^= (u64) pg->maxword * 0x9e3779b97f4a7c15ULL;
 
@@ -13505,6 +15142,8 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
   pg->built        = false;
 
   unit_suffix_build (global_ctx, pg);
+
+  if (rows_complete (global_ctx, pg, true) == false) return false;
 
   // Written here rather than inside the build, because a grammar too small to be sampled reaches
   // this with the tables the last probe round left, which are already the ones the run will use: the
@@ -13845,7 +15484,7 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
   // the real number of candidates by whatever the division dropped. The real number is already known
   // here, so it is published rather than reconstructed.
 
-  global_ctx->dev_total = pg->keyspace;
+  global_ctx->dev_total_u128 = pg->keyspace;
 
   if (pg->threads == PCFG_PF_WORKERS_AUTO) pg->threads = PCFG_PF_MAXW;
 
@@ -13994,8 +15633,11 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 
   if (getenv ("PCFG_BUCKET_STATS") != NULL)
   {
-    fprintf (stderr, "index stats: keyspace=%" PRIu64 " units=%" PRIu64 " kbits=%u candidates_a_unit=%.1f\n",
-      pg->keyspace, pg->units, pg->kbits, (pg->units > 0) ? (double) pg->keyspace / (double) pg->units : 0.0);
+    char keyspace_buf[U128_DEC_SIZE];
+    char units_buf[U128_DEC_SIZE];
+
+    fprintf (stderr, "index stats: keyspace=%s units=%s kbits=%u candidates_a_unit=%.1f\n",
+      u128_to_dec (keyspace_buf, pg->keyspace), u128_to_dec (units_buf, pg->units), pg->kbits, (pg->units > 0) ? (double) pg->keyspace / (double) pg->units : 0.0);
   }
 
   const char *rectenv = getenv ("PCFG_RECT_STATS");
@@ -14080,8 +15722,11 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 
   if (global_ctx->quiet == false)
   {
-    pmsg (pg, "pcfg: device engine il=%u, terminal pool %" PRIu64 " KiB, %" PRIu64 " base words for %" PRIu64 " candidates (x%.0f)",
-      pg->il_cnt, pg->pool_size / 1024, pg->units, pg->keyspace, (double) pg->keyspace / (double) pg->units);
+    char units_buf[U128_DEC_SIZE];
+    char keyspace_buf[U128_DEC_SIZE];
+
+    pmsg (pg, "pcfg: device engine il=%u, terminal pool %" PRIu64 " KiB, %s base words for %s candidates (x%.0f)",
+      pg->il_cnt, pg->pool_size / 1024, u128_to_dec (units_buf, pg->units), u128_to_dec (keyspace_buf, pg->keyspace), (double) pg->keyspace / (double) pg->units);
   }
 
   return true;
@@ -14095,7 +15740,7 @@ bool global_dev_init (generic_global_ctx_t *global_ctx, const u32 **pool, u64 *p
 // Only the part the card expanded is here. The slots in front of it are already assembled into the
 // base word, which --debug-mode prints beside this.
 
-int global_explain (MAYBE_UNUSED generic_global_ctx_t *global_ctx, const pcfg_cell_t *cell, const u32 *pool, MAYBE_UNUSED const u8 *base, MAYBE_UNUSED const int base_len, const u32 il_pos, MAYBE_UNUSED const u64 pos, char *out_buf, const int out_size)
+int global_explain_u128 (MAYBE_UNUSED generic_global_ctx_t *global_ctx, const pcfg_cell_t *cell, const u32 *pool, MAYBE_UNUSED const u8 *base, MAYBE_UNUSED const int base_len, const u32 il_pos, MAYBE_UNUSED const u128 pos, char *out_buf, const int out_size)
 {
   // Without a cell there is no rectangle here to walk. That is the account attack: it runs this feed on the
   // host and hands hashcat finished candidates, so what it has instead is the position, and the position
@@ -14117,7 +15762,7 @@ int global_explain (MAYBE_UNUSED generic_global_ctx_t *global_ctx, const pcfg_ce
 
     if (pg->acct_cnt == 0) return -1;
 
-    const u64 rank = pos / pg->acct_cnt;
+    const u128 rank = pos / pg->acct_cnt;
 
     pcfg_thread_t *th = (pcfg_thread_t *) hccalloc (1, sizeof (pcfg_thread_t));
 
@@ -14227,7 +15872,7 @@ int thread_next_dev (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thr
   return unit_emit (pg, th, out_buf, out_size, cell);
 }
 
-bool thread_seek (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_ctx, const u64 offset)
+bool thread_seek_u128 (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_ctx, const u128 offset)
 {
   pcfg_global_t *pg = (pcfg_global_t *) global_ctx->gbldata;
   pcfg_thread_t *th = (pcfg_thread_t *) thread_ctx->thrdata;

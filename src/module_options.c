@@ -94,7 +94,10 @@ static void module_option_entry_free (const module_option_entry_t *entry)
   hcfree (entry->file_conflict);
 }
 
-static void module_options_add (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, const module_option_t *rows, const u32 hash_mode, const char *module_file)
+// Returns false only when an option did not fit in memory. A row the checks below turn away is left
+// out and reported, and the rest still go in.
+
+static bool module_options_add (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, const module_option_t *rows, const u32 hash_mode, const char *module_file)
 {
   for (u32 i = 0; rows[i].name != NULL; i++)
   {
@@ -182,7 +185,11 @@ static void module_options_add (hashcat_ctx_t *hashcat_ctx, module_options_t *mo
 
     if (entry == NULL)
     {
-      module_options->entries = (module_option_entry_t *) hcrealloc (module_options->entries, module_options->entries_cnt * sizeof (module_option_entry_t), sizeof (module_option_entry_t));
+      module_option_entry_t *entries = (module_option_entry_t *) hcrealloc (module_options->entries, module_options->entries_cnt * sizeof (module_option_entry_t), sizeof (module_option_entry_t));
+
+      if (entries == NULL) return false;
+
+      module_options->entries = entries;
 
       entry = &module_options->entries[module_options->entries_cnt];
 
@@ -214,12 +221,18 @@ static void module_options_add (hashcat_ctx_t *hashcat_ctx, module_options_t *mo
 
     if ((entry->modes_cnt > 0) && (entry->modes[entry->modes_cnt - 1] == hash_mode)) continue;
 
-    entry->modes = (u32 *) hcrealloc (entry->modes, entry->modes_cnt * sizeof (u32), sizeof (u32));
+    u32 *modes = (u32 *) hcrealloc (entry->modes, entry->modes_cnt * sizeof (u32), sizeof (u32));
+
+    if (modes == NULL) return false;
+
+    entry->modes = modes;
 
     entry->modes[entry->modes_cnt] = hash_mode;
 
     entry->modes_cnt++;
   }
+
+  return true;
 }
 
 // An alias has to name an option of its own type that is not an alias itself, or a value given for it
@@ -285,7 +298,9 @@ static int sort_by_mode (const void *p1, const void *p2)
 // module came first: it takes a value, as text, when either row takes one, and nothing else is
 // checked.
 
-static void module_options_conflicts (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options)
+// Returns false when the hash-modes of two rows did not fit in memory together.
+
+static bool module_options_conflicts (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options)
 {
   for (u32 i = 0; i < module_options->entries_cnt; i++)
   {
@@ -317,7 +332,11 @@ static void module_options_conflicts (hashcat_ctx_t *hashcat_ctx, module_options
 
       if (other->row.type != MODULE_OPTION_TYPE_FLAG) takes_value = true;
 
-      entry->modes = (u32 *) hcrealloc (entry->modes, entry->modes_cnt * sizeof (u32), other->modes_cnt * sizeof (u32));
+      u32 *modes = (u32 *) hcrealloc (entry->modes, entry->modes_cnt * sizeof (u32), other->modes_cnt * sizeof (u32));
+
+      if (modes == NULL) return false;
+
+      entry->modes = modes;
 
       memcpy (&entry->modes[entry->modes_cnt], other->modes, other->modes_cnt * sizeof (u32));
 
@@ -362,6 +381,8 @@ static void module_options_conflicts (hashcat_ctx_t *hashcat_ctx, module_options
     entry->value    = 0;
     entry->conflict = true;
   }
+
+  return true;
 }
 
 static const char *file_base (const char *path)
@@ -417,9 +438,17 @@ static int module_file_mode (const folder_config_t *folder_config, const char *p
 
 #define MODULE_CTX_SCRATCH_SIZE (2 * sizeof (module_ctx_t))
 
-static void module_options_collect (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, module_ctx_t *module_ctx, const char *module_file, const u32 hash_mode, module_cache_writer_t *writer, const module_cache_id_t *id)
+// Returns false only when what the module registers did not fit in memory.
+
+static bool module_options_collect (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, module_ctx_t *module_ctx, const char *module_file, const u32 hash_mode, module_cache_writer_t *writer, const module_cache_id_t *id)
 {
-  const hc_dynlib_t handle = hc_dlopen (module_file);
+  // A module built against another plugin interface is not loaded at all, see hc_dlplugin_abi ().
+
+  const int plugin_abi = hc_dlplugin_abi (module_file);
+
+  const bool other_abi = (plugin_abi != -1) && (plugin_abi != HC_PLUGIN_ABI_VERSION);
+
+  const hc_dynlib_t handle = (other_abi == true) ? NULL : hc_dlopen (module_file);
 
   // A module that cannot be loaded is skipped with one warning, and what lists every hash-mode leaves
   // it out, see module_options_broken (). A run of its hash-mode still stops with the reason when it
@@ -427,9 +456,7 @@ static void module_options_collect (hashcat_ctx_t *hashcat_ctx, module_options_t
 
   if (handle == NULL)
   {
-    const int plugin_abi = hc_dlplugin_abi (module_file);
-
-    if ((plugin_abi != -1) && (plugin_abi != HC_PLUGIN_ABI_VERSION))
+    if (other_abi == true)
     {
       event_log_warning (hashcat_ctx, "Module %s was built for plugin interface %d, this hashcat provides %d.", module_file, plugin_abi, HC_PLUGIN_ABI_VERSION);
     }
@@ -438,13 +465,17 @@ static void module_options_collect (hashcat_ctx_t *hashcat_ctx, module_options_t
       event_log_warning (hashcat_ctx, "Cannot load module %s: %s", module_file, hc_dlerror ());
     }
 
-    module_options->broken = (u32 *) hcrealloc (module_options->broken, module_options->broken_cnt * sizeof (u32), sizeof (u32));
+    u32 *broken = (u32 *) hcrealloc (module_options->broken, module_options->broken_cnt * sizeof (u32), sizeof (u32));
+
+    if (broken == NULL) return false;
+
+    module_options->broken = broken;
 
     module_options->broken[module_options->broken_cnt] = hash_mode;
 
     module_options->broken_cnt++;
 
-    return;
+    return true;
   }
 
   const MODULE_INIT module_init = (MODULE_INIT) hc_dlsym (handle, "module_init");
@@ -465,20 +496,27 @@ static void module_options_collect (hashcat_ctx_t *hashcat_ctx, module_options_t
     }
   }
 
-  if (rows != NULL) module_options_add (hashcat_ctx, module_options, rows, hash_mode, module_file);
+  bool added = true;
+
+  if (rows != NULL) added = module_options_add (hashcat_ctx, module_options, rows, hash_mode, module_file);
 
   // the rows belong to the module, so they are written before it is unloaded
 
-  if (writer != NULL) module_cache_write_rows (writer, file_base (module_file), id, rows);
+  if ((writer != NULL) && (added == true)) module_cache_write_rows (writer, file_base (module_file), id, rows);
 
   hc_dlclose (handle);
+
+  return added;
 }
 
 // The rows of every module out of the cache in dir, if it holds exactly the module files there are
 // now: the same names in the same order, none of them added, removed, rebuilt or touched since. Each
 // module's rows then go through module_options_add () as if the module had been loaded.
+//
+// *oom is set when the rows did not fit in memory. The cache is then not used, and the start has to
+// stop, because the rows added before the failure are already in module_options.
 
-static bool module_options_replay (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, const folder_config_t *folder_config, const char *dir, const char *version, const int comptime, const u32 *modes, const module_cache_id_t *ids, const u32 modes_cnt)
+static bool module_options_replay (hashcat_ctx_t *hashcat_ctx, module_options_t *module_options, const folder_config_t *folder_config, const char *dir, const char *version, const int comptime, const u32 *modes, const module_cache_id_t *ids, const u32 modes_cnt, bool *oom)
 {
   module_cache_t *cache = module_cache_load (dir, version, comptime);
 
@@ -511,7 +549,13 @@ static bool module_options_replay (hashcat_ctx_t *hashcat_ctx, module_options_t 
 
       module_filename (folder_config, (int) modes[i], module_file, HCBUFSIZ_TINY);
 
-      module_options_add (hashcat_ctx, module_options, cache->modules[i].rows, modes[i], module_file);
+      if (module_options_add (hashcat_ctx, module_options, cache->modules[i].rows, modes[i], module_file) == true) continue;
+
+      *oom = true;
+
+      same = false;
+
+      break;
     }
   }
 
@@ -568,22 +612,36 @@ int module_options_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder,
   // Without a folder there are no modules and so no module options. The session reports the missing
   // module once it loads the one it needs.
 
-  char *shared_dir = NULL;
-  char *cache_dir  = NULL;
+  char *shared_dir  = NULL;
+  char *cache_dir   = NULL;
+  char *plugins_dir = NULL;
 
-  if (folder_early_dirs (install_folder, shared_folder, user_options->cache_path, &shared_dir, &cache_dir) == -1) return 0;
+  if (folder_early_dirs (&hashcat_ctx->folder_config->request, install_folder, shared_folder, hashcat_ctx->folder_config->plugins_folder, user_options->cache_path, user_options->profile_dir, user_options->plugins_dir, &shared_dir, &cache_dir, &plugins_dir) == -1) return 0;
 
   folder_config_t folder_config;
 
   memset (&folder_config, 0, sizeof (folder_config));
 
-  folder_config.shared_dir = shared_dir;
+  folder_config.shared_dir  = shared_dir;
+  folder_config.plugins_dir = plugins_dir;
 
   char *modules_dir = NULL;
 
-  hc_asprintf (&modules_dir, "%s/modules", shared_dir);
+  hc_asprintf (&modules_dir, "%s/modules", plugins_dir);
 
   char **files = scan_directory (modules_dir);
+
+  if (files == NULL)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", modules_dir, strerror (errno));
+
+    hcfree (modules_dir);
+    hcfree (cache_dir);
+    hcfree (shared_dir);
+    hcfree (plugins_dir);
+
+    return -1;
+  }
 
   hcfree (modules_dir);
 
@@ -640,13 +698,15 @@ int module_options_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder,
 
   const char *replayed_dir = NULL;
 
+  bool oom = false;
+
   if ((cache_on == true) && (user_options->module_cache_rebuild == false))
   {
-    if ((cache_dir != NULL) && (module_options_replay (hashcat_ctx, module_options, &folder_config, cache_dir, version, comptime, modes, ids, modes_cnt) == true))
+    if ((cache_dir != NULL) && (module_options_replay (hashcat_ctx, module_options, &folder_config, cache_dir, version, comptime, modes, ids, modes_cnt, &oom) == true))
     {
       replayed_dir = cache_dir;
     }
-    else if (module_options_replay (hashcat_ctx, module_options, &folder_config, shared_dir, version, comptime, modes, ids, modes_cnt) == true)
+    else if ((oom == false) && (module_options_replay (hashcat_ctx, module_options, &folder_config, shared_dir, version, comptime, modes, ids, modes_cnt, &oom) == true))
     {
       replayed_dir = shared_dir;
     }
@@ -654,7 +714,7 @@ int module_options_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder,
 
   const bool replayed = (replayed_dir != NULL);
 
-  if (replayed == false)
+  if ((replayed == false) && (oom == false))
   {
     module_cache_writer_t *writer = ((cache_on == true) && (cache_dir != NULL)) ? module_cache_write_begin (version, comptime) : NULL;
 
@@ -664,15 +724,26 @@ int module_options_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder,
     {
       module_filename (&folder_config, (int) modes[i], module_file, HCBUFSIZ_TINY);
 
-      module_options_collect (hashcat_ctx, module_options, module_ctx, module_file, modes[i], writer, &ids[i]);
+      if (module_options_collect (hashcat_ctx, module_options, module_ctx, module_file, modes[i], writer, &ids[i]) == true) continue;
+
+      oom = true;
+
+      break;
     }
 
     hcfree (module_ctx);
 
     // A module that could not be loaded leaves no file, so the next start tries every module again
     // rather than trust a list that was incomplete.
+    //
+    // A --profile-dir that is not there gets the run refused, and on Windows the cache is below it, so
+    // making the cache directory then would turn the typo into a directory.
 
-    if (writer != NULL) module_options->cache_written = module_cache_write_end (writer, cache_dir, (user_options->cache_path == NULL), (module_options->broken_cnt == 0));
+    const bool make_dir = (user_options->cache_path == NULL) && ((user_options->profile_dir == NULL) || (hc_path_is_directory (user_options->profile_dir) == true));
+
+    const bool keep = (module_options->broken_cnt == 0) && (oom == false);
+
+    if (writer != NULL) module_options->cache_written = module_cache_write_end (writer, cache_dir, make_dir, keep);
   }
 
   module_options->cache_read = replayed;
@@ -705,8 +776,24 @@ int module_options_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder,
   hcfree (modes);
   hcfree (cache_dir);
   hcfree (shared_dir);
+  hcfree (plugins_dir);
 
-  module_options_conflicts (hashcat_ctx, module_options);
+  // hcrealloc () has said that memory ran out. A start that went on would be missing options or
+  // hash-modes without saying which.
+
+  if (oom == true)
+  {
+    event_log_error (hashcat_ctx, "Cannot allocate memory for the module options.");
+
+    return -1;
+  }
+
+  if (module_options_conflicts (hashcat_ctx, module_options) == false)
+  {
+    event_log_error (hashcat_ctx, "Cannot allocate memory for the module options.");
+
+    return -1;
+  }
 
   module_options_drop_aliases (module_options);
 
@@ -945,7 +1032,9 @@ int module_options_check (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
-// The rows go into --help where the table in usage.c leaves room for them, in the same columns.
+// The rows go into --help where the table in usage.c leaves room for them, in the same columns. The
+// separators have to land at offsets 33, 40 and 91, which is what the widths below produce, so a
+// re-padding of that table has to change them here as well.
 
 void module_options_usage (const user_options_t *user_options)
 {
@@ -965,11 +1054,11 @@ void module_options_usage (const user_options_t *user_options)
 
     if (help_example[0] == 0)
     {
-      printf ("     --%-25s| %-4s | %-52s |", row->name, help_type, help);
+      printf ("     --%-26s| %-4s | %-48s |", row->name, help_type, help);
     }
     else
     {
-      printf ("     --%-25s| %-4s | %-52s | %s", row->name, help_type, help, help_example);
+      printf ("     --%-26s| %-4s | %-48s | %s", row->name, help_type, help, help_example);
     }
 
     fwrite (EOL, strlen (EOL), 1, stdout);

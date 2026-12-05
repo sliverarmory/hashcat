@@ -35,7 +35,11 @@ static int straight_ctx_add_wl (hashcat_ctx_t *hashcat_ctx, const char *dict)
 
   if (straight_ctx->dicts_avail == straight_ctx->dicts_cnt)
   {
-    straight_ctx->dicts = (char **) hcrealloc (straight_ctx->dicts, straight_ctx->dicts_avail * sizeof (char *), INCR_DICTS * sizeof (char *));
+    char **dicts = (char **) hcrealloc (straight_ctx->dicts, straight_ctx->dicts_avail * sizeof (char *), INCR_DICTS * sizeof (char *));
+
+    if (dicts == NULL) return -1;
+
+    straight_ctx->dicts = dicts;
 
     straight_ctx->dicts_avail += INCR_DICTS;
   }
@@ -228,6 +232,18 @@ static int straight_ctx_add_association_rounds (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
+// scan_directory () allocates one string per file plus the array holding them, and straight_ctx_add_wl ()
+// keeps a copy of the name rather than the pointer, so the strings go back here with the array.
+
+static void straight_dictionary_files_free (char **dictionary_files)
+{
+  if (dictionary_files == NULL) return;
+
+  for (int d = 0; dictionary_files[d] != NULL; d++) hcfree (dictionary_files[d]);
+
+  hcfree (dictionary_files);
+}
+
 // Turn a range of the work arguments into the dictionary list. A directory becomes every readable file
 // inside it, sorted by name so the keyspace is the same on every machine, and anything else is added as
 // it stands.
@@ -255,6 +271,13 @@ static int straight_ctx_add_workv (hashcat_ctx_t *hashcat_ctx, const int from, c
 
     char **dictionary_files = scan_directory (l0_filename);
 
+    if (dictionary_files == NULL)
+    {
+      event_log_error (hashcat_ctx, "%s: %s", l0_filename, strerror (errno));
+
+      return -1;
+    }
+
     if (dictionary_files != NULL)
     {
       qsort (dictionary_files, (size_t) count_dictionaries (dictionary_files), sizeof (char *), sort_by_stringptr);
@@ -267,7 +290,7 @@ static int straight_ctx_add_workv (hashcat_ctx_t *hashcat_ctx, const int from, c
         {
           event_log_error (hashcat_ctx, "%s: %s", l1_filename, strerror (errno));
 
-          hcfree (dictionary_files);
+          straight_dictionary_files_free (dictionary_files);
 
           return -1;
         }
@@ -276,7 +299,7 @@ static int straight_ctx_add_workv (hashcat_ctx_t *hashcat_ctx, const int from, c
         {
           if (straight_ctx_add_wl (hashcat_ctx, l1_filename) == -1)
           {
-            hcfree (dictionary_files);
+            straight_dictionary_files_free (dictionary_files);
 
             return -1;
           }
@@ -284,7 +307,7 @@ static int straight_ctx_add_workv (hashcat_ctx_t *hashcat_ctx, const int from, c
       }
     }
 
-    hcfree (dictionary_files);
+    straight_dictionary_files_free (dictionary_files);
   }
 
   if (straight_ctx->dicts_cnt == 0)
@@ -308,7 +331,7 @@ static int straight_ctx_add_workv (hashcat_ctx_t *hashcat_ctx, const int from, c
 // whole attack and wrong when it is one file of a directory, so the empty case is answered before the
 // feed is asked.
 
-static u64 straight_ctx_round_words (hashcat_ctx_t *hashcat_ctx, const char *dict)
+static u128 straight_ctx_round_words (hashcat_ctx_t *hashcat_ctx, const char *dict)
 {
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
@@ -324,7 +347,7 @@ static u64 straight_ctx_round_words (hashcat_ctx_t *hashcat_ctx, const char *dic
     {
       event_log_error (hashcat_ctx, "%s: %s", dict, hc_fopen_strerror ());
 
-      return GENERIC_KEYSPACE_ERROR;
+      return GENERIC_KEYSPACE_ERROR_U128;
     }
 
     struct stat st;
@@ -339,15 +362,15 @@ static u64 straight_ctx_round_words (hashcat_ctx_t *hashcat_ctx, const char *dic
     }
   }
 
-  if (generic_ctx_base_round (hashcat_ctx, dict) == -1) return GENERIC_KEYSPACE_ERROR;
+  if (generic_ctx_base_round (hashcat_ctx, dict) == -1) return GENERIC_KEYSPACE_ERROR_U128;
 
   const generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE];
 
-  if (generic_ctx->keyspace == GENERIC_KEYSPACE_UNKNOWN)
+  if (generic_ctx->keyspace == GENERIC_KEYSPACE_UNKNOWN_U128)
   {
     event_log_error (hashcat_ctx, "%s: feed cannot report a keyspace.", dict);
 
-    return GENERIC_KEYSPACE_ERROR;
+    return GENERIC_KEYSPACE_ERROR_U128;
   }
 
   return generic_ctx->keyspace;
@@ -365,13 +388,13 @@ static int straight_ctx_words_apply (hashcat_ctx_t *hashcat_ctx, const u64 words
   // are all positions in it, and it is what --keyspace answers with. The product is the number of
   // guesses, which only the progress display reads.
   //
-  // So a product too large to hold is not a reason to refuse the run. It saturates, the progress
-  // display is short of the truth in a regime no run reaches the end of anyway, and the base is
-  // stated here rather than recovered by division from a number that no longer divides.
+  // So a product too large to hold is not a reason to refuse the run. With the wide u128 the product
+  // of two u64 always fits. A 32-bit host keeps u64, where an overflow leaves the total unsized, and
+  // the base is stated here rather than recovered by division from a number that no longer divides.
 
   status_ctx->words_base_given = words_cnt;
 
-  status_ctx->words_cnt = (overflow_check_u64_mul (words_cnt, amplifier) == true) ? UINT64_MAX : (words_cnt * amplifier);
+  status_ctx->words_cnt = (overflow_check_u128_mul (words_cnt, amplifier) == true) ? KEYSPACE_UNSIZED : (((u128) words_cnt) * amplifier);
 
   return 0;
 }
@@ -392,7 +415,7 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
   // is only sized a few lines earlier, by mask_ctx_update_loop.
 
   // A pipe comes here too and is the one whose keyspace is never known, so it leaves below with
-  // words_cnt set to GENERIC_KEYSPACE_UNKNOWN and the run has no denominator.
+  // words_cnt set to KEYSPACE_UNSIZED and the run has no denominator.
 
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
@@ -423,9 +446,9 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
         logfile_sub_var_string ("rulefile", user_options->rp_files[i]);
       }
 
-      const u64 round_words = straight_ctx_round_words (hashcat_ctx, straight_ctx->dict);
+      const u128 round_words = straight_ctx_round_words (hashcat_ctx, straight_ctx->dict);
 
-      if (round_words == GENERIC_KEYSPACE_ERROR) return -1;
+      if (round_words == GENERIC_KEYSPACE_ERROR_U128) return -1;
 
       if (round_words == 0)
       {
@@ -439,9 +462,12 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
 
     const generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE];
 
-    if (generic_ctx->keyspace == GENERIC_KEYSPACE_UNKNOWN)
+    // A feed's unknown count arrives as GENERIC_KEYSPACE_UNKNOWN_U128, whichever width the feed counted
+    // in, and the core stores it as KEYSPACE_UNSIZED.
+
+    if (generic_ctx->keyspace == GENERIC_KEYSPACE_UNKNOWN_U128)
     {
-      status_ctx->words_cnt = GENERIC_KEYSPACE_UNKNOWN;
+      status_ctx->words_cnt = KEYSPACE_UNSIZED;
 
       return 0;
     }
@@ -486,38 +512,39 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
     // word and a mask together, so the feed counts the words it holds, both wordlists where the mask
     // has a ?q, and the mask is the factor it cannot count for itself.
 
-    u64 base_cnt = generic_ctx->keyspace;
+    u128 base_cnt = generic_ctx->keyspace;
 
     const mask_feed_kind_t mask_feed = mask_feed_kind (user_options);
 
     if (mask_feed == MASK_FEED_MASK) base_cnt = mask_ctx->feed_keyspace;
 
+    // The hybrid feed counts its words in 128 bits, both wordlists where the mask has a ?q, so the
+    // product is exact while it fits a u128. One that does not fit is KEYSPACE_UNSIZED, and
+    // inner2_loop () skips the round for it.
+
     if (mask_feed == MASK_FEED_HYBRID)
     {
-      base_cnt = (overflow_check_u64_mul (generic_ctx->keyspace, mask_ctx->feed_keyspace) == true) ? UINT64_MAX : (generic_ctx->keyspace * mask_ctx->feed_keyspace);
+      base_cnt = (overflow_check_u128_mul (generic_ctx->keyspace, mask_ctx->feed_keyspace) == true) ? KEYSPACE_UNSIZED : (generic_ctx->keyspace * mask_ctx->feed_keyspace);
     }
-
-    // As above: the feed's keyspace is the base and is what the run is addressed by, so a product
-    // that does not fit saturates rather than ending the run. A feed that generates its base words
-    // is the only producer whose base is large enough to reach that.
 
     status_ctx->words_base_given = base_cnt;
 
     // Where the feed knows exactly how many candidates it produces, that is the total. The amplifier
     // it would otherwise be multiplied by is a mean rounded down to an integer, so the product is
-    // always a little short and the run never quite reaches the total it is measured against.
+    // always a little short and the run never quite reaches the total it is measured against. A total
+    // that can pass 2^64 is stated in dev_total_u128, which is read first.
 
-    if (generic_ctx->global_ctx.dev_total > 0)
+    const u128 dev_total = (generic_ctx->global_ctx.dev_total_u128 > 0) ? generic_ctx->global_ctx.dev_total_u128 : generic_ctx->global_ctx.dev_total;
+
+    if (dev_total > 0)
     {
       // The rules are the one amplifier this exact count does not already hold: every candidate the
       // engine makes is tried once per rule. The mean cell is not involved, which is why this
       // multiplies by the ruleset alone rather than by the amplifier above.
 
-      const u64 dev_total = generic_ctx->global_ctx.dev_total;
-
       if (generic_ctx->global_ctx.dev_rules == true)
       {
-        status_ctx->words_cnt = (overflow_check_u64_mul (dev_total, straight_ctx->kernel_rules_cnt) == true) ? UINT64_MAX : (dev_total * straight_ctx->kernel_rules_cnt);
+        status_ctx->words_cnt = (overflow_check_u128_mul (dev_total, straight_ctx->kernel_rules_cnt) == true) ? KEYSPACE_UNSIZED : (dev_total * straight_ctx->kernel_rules_cnt);
       }
       else
       {
@@ -526,7 +553,7 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
     }
     else
     {
-      status_ctx->words_cnt = (overflow_check_u64_mul (base_cnt, amplifier) == true) ? UINT64_MAX : (base_cnt * amplifier);
+      status_ctx->words_cnt = (overflow_check_u128_mul (base_cnt, amplifier) == true) ? KEYSPACE_UNSIZED : (base_cnt * amplifier);
     }
 
     return 0;
@@ -563,7 +590,7 @@ int straight_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
     // The second is the one that matters. A run that quietly covers half its own keyspace reports
     // Exhausted having never guessed the password, and nothing in the status screen says so.
 
-    const u64 words_cnt = hashcat_ctx->generic_ctx[GENERIC_ROLE_AMP].keyspace;
+    const u64 words_cnt = generic_ctx_keyspace_u64 (hashcat_ctx, GENERIC_ROLE_AMP);
 
     if (straight_ctx_words_apply (hashcat_ctx, mask_ctx->bfs_cnt, words_cnt, straight_ctx->dict) == -1) return -1;
 
@@ -673,16 +700,19 @@ void straight_ctx_lookup_report (hashcat_ctx_t *hashcat_ctx)
 
   if ((user_options->skip != 0) || (user_options->limit != 0))
   {
-    const u64 from = user_options->skip;
-    const u64 upto = (user_options->limit > 0) ? user_options->limit : status_ctx->words_walk_base;
+    const u128 from = user_options->skip;
+    const u128 upto = (user_options->limit > 0) ? user_options->limit : status_ctx->words_walk_base;
+
+    char lk_buf1[U128_DEC_SIZE];
+    char lk_buf2[U128_DEC_SIZE];
 
     if ((index >= from) && (index < upto))
     {
-      event_log_info (hashcat_ctx, "lookup: the -s %" PRIu64 " -l %" PRIu64 " window given here covers it", from, upto - from);
+      event_log_info (hashcat_ctx, "lookup: the -s %s -l %s window given here covers it", u128_to_dec (lk_buf1, from), u128_to_dec (lk_buf2, upto - from));
     }
     else
     {
-      event_log_info (hashcat_ctx, "lookup: the -s %" PRIu64 " -l %" PRIu64 " window given here does not cover it", from, upto - from);
+      event_log_info (hashcat_ctx, "lookup: the -s %s -l %s window given here does not cover it", u128_to_dec (lk_buf1, from), u128_to_dec (lk_buf2, upto - from));
     }
   }
 }

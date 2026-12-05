@@ -26,6 +26,42 @@
 
 #ifdef WITH_BRAIN
 #include "brain.h"
+
+// A pipeline slot holds a brain connection of its own, see brain_link_t, so closing the run's links
+// walks the slots rather than the device.
+
+static void brain_links_disconnect (hc_device_param_t *device_param)
+{
+  for (int slot_pos = 0; slot_pos < PW_PIPE_SLOTS; slot_pos++)
+  {
+    brain_client_disconnect (&device_param->brain_link[slot_pos]);
+  }
+}
+
+// Open a slot's link, which the producers do the first time they need it and again whenever one has
+// dropped. Only the first link of the run is opened ahead of that, by calc (), because its reply is
+// where the keyspace this session has already covered comes from.
+//
+// A link carries one batch at a time, so each declares the server a short-term buffer for one batch.
+// That is what makes a batch's commit promote that batch and nothing else.
+
+static void brain_link_open (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, brain_link_t *link)
+{
+  const user_options_t *user_options = hashcat_ctx->user_options;
+  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
+
+  const i64 passwords_max = device_param->hardware_power * device_param->kernel_accel;
+
+  // What the server answers with is the keyspace the session has reached, and calc () has already
+  // acted on it. A reply read here is thrown away rather than acted on twice.
+
+  u64 highest = 0;
+
+  if (brain_client_connect (hashcat_ctx, device_param, link, status_ctx, user_options->brain_host, user_options->brain_port, user_options->brain_password, user_options->brain_session, user_options->brain_attack, passwords_max, &highest) == false)
+  {
+    brain_client_disconnect (link);
+  }
+}
 #endif
 
 
@@ -115,11 +151,15 @@ static void pcfg_order_batch (pw_idx_t *pws_idx, pcfg_cell_t *cells, const u64 c
   hcfree (ord);
 }
 
-static u64 get_highest_words_done (const hashcat_ctx_t *hashcat_ctx)
+// Both run with mux_dispatcher held. So does every update of words_done and words_cur while the
+// device threads run. A u128 is two stores, and a torn read would move the restore point by 2^64.
+// The setup of a round in inner2_loop () writes them without the lock.
+
+static u128 get_highest_words_done (const hashcat_ctx_t *hashcat_ctx)
 {
   const backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
 
-  u64 words_cur = 0;
+  u128 words_cur = 0;
 
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
   {
@@ -128,7 +168,7 @@ static u64 get_highest_words_done (const hashcat_ctx_t *hashcat_ctx)
     if (device_param->skipped == true) continue;
     if (device_param->skipped_warning == true) continue;
 
-    const u64 words_done = device_param->words_done;
+    const u128 words_done = device_param->words_done;
 
     if (words_done > words_cur) words_cur = words_done;
   }
@@ -136,11 +176,11 @@ static u64 get_highest_words_done (const hashcat_ctx_t *hashcat_ctx)
   return words_cur;
 }
 
-static u64 get_lowest_words_done (const hashcat_ctx_t *hashcat_ctx)
+static u128 get_lowest_words_done (const hashcat_ctx_t *hashcat_ctx)
 {
   const backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
 
-  u64 words_cur = 0xffffffffffffffff;
+  u128 words_cur = U128_MAX;
 
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
   {
@@ -149,7 +189,7 @@ static u64 get_lowest_words_done (const hashcat_ctx_t *hashcat_ctx)
     if (device_param->skipped == true) continue;
     if (device_param->skipped_warning == true) continue;
 
-    const u64 words_done = device_param->words_done;
+    const u128 words_done = device_param->words_done;
 
     if (words_done < words_cur) words_cur = words_done;
   }
@@ -210,8 +250,8 @@ static u64 get_work (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
   // are a queue of rounds and the queue is one keyspace, so a round that starts part way into the
   // window stops part way into it as well.
 
-  const u64 words_off  = status_ctx->words_off;
-  const u64 words_base = (status_ctx->words_limit == 0) ? status_ctx->words_base : MIN (status_ctx->words_limit, status_ctx->words_base);
+  const u128 words_off  = status_ctx->words_off;
+  const u128 words_base = (status_ctx->words_limit == 0) ? status_ctx->words_base : MIN (status_ctx->words_limit, status_ctx->words_base);
 
   device_param->words_off = words_off;
 
@@ -219,22 +259,24 @@ static u64 get_work (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
   // words_off can start beyond the keyspace. The brain sets it to the highest position the session
   // has already reached, and a later run of the same attack can have a smaller keyspace: fewer rules,
-  // a tighter --limit, a wordlist that shrank. Unsigned subtraction then wraps to about 1.8e19, work
-  // never runs out and the attack never finishes.
+  // a tighter --limit, a wordlist that shrank. Unsigned subtraction then wraps, work never runs out
+  // and the attack never finishes.
 
-  const u64 words_left = (words_off < words_base) ? words_base - words_off : 0;
+  const u128 words_left = (words_off < words_base) ? words_base - words_off : 0;
 
   if (words_left < kernel_power_all)
   {
     if (backend_ctx->kernel_power_final == 0)
     {
-      set_kernel_power_final (hashcat_ctx, words_left);
+      set_kernel_power_final (hashcat_ctx, u128_lo (words_left));
     }
   }
 
   const u64 kernel_power = get_power (backend_ctx, device_param);
 
-  u64 work = MIN (words_left, kernel_power);
+  // What is left of the keyspace can pass 2^64. A launch cannot, so the capped work is a u64.
+
+  u64 work = u128_lo (MIN (words_left, (u128) kernel_power));
 
   work = MIN (work, max);
 
@@ -258,7 +300,7 @@ static u64 get_work (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
     if (salts_cnt > 0)
     {
-      const u64 round_left = salts_cnt - (words_off % salts_cnt);
+      const u64 round_left = salts_cnt - u128_lo (words_off % salts_cnt);
 
       work = MIN (work, round_left);
     }
@@ -279,7 +321,7 @@ typedef struct slow_fill_state
 {
   void *extra_info;
 
-  u64       *pos;
+  u128      *pos;
   const u8  *out_buf;
   const u32 *out_len;
 
@@ -293,13 +335,25 @@ typedef struct slow_fill_state
 
   const bool *reject;          // NULL when the mode can never refuse a candidate it was asked for
 
-  u64 words_cur;
-
-  #ifdef WITH_BRAIN
-  u64 brain_highest;
-  #endif
+  u128 words_cur;
 
 } slow_fill_state_t;
+
+// The candidates from here on come from words_off onwards. Under the brain they reach the batch only
+// in the drain of fill_slow (), so the place is noted against the staging buffer, and the drain hands
+// it on to the batch.
+
+static void fill_slow_from (pw_batch_t *batch, pw_runs_t *runs_pre, const bool stage, const u64 pws_pre_cnt, const u128 words_off)
+{
+  if (stage == true)
+  {
+    pw_runs_from (runs_pre, pws_pre_cnt, words_off);
+  }
+  else
+  {
+    pw_batch_from (batch, words_off);
+  }
+}
 
 static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pw_batch_t *batch, void *state)
 {
@@ -314,6 +368,17 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
   slow_fill_state_t *sc = (slow_fill_state_t *) state;
 
+  // pws_pre holds a batch's candidates so the brain can reject some of them once the whole batch has
+  // been hashed, which it cannot know while the batch is still being built. Without the brain nothing
+  // rejects anything after the fact, so the candidate goes straight into the batch and the staging
+  // buffer is neither allocated nor written. backend_session_begin () sizes it on the same question.
+
+  #ifdef WITH_BRAIN
+  const bool stage = (user_options->brain_client == true);
+  #else
+  const bool stage = false;
+  #endif
+
   hc_timer_t timer_feed;
 
   pipe_mark (&timer_feed);
@@ -323,6 +388,20 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
   // this greatly reduces spam on hashcat console
 
   const u64 pre_rejects_ignore = get_power (backend_ctx, device_param) / 2;
+
+  // Where the last chunk this batch walked ended. A chunk that goes on from there continues the run
+  // the batch is in, and one that does not starts a run of its own.
+
+  u128 walked_fin = 0;
+
+  // where runs start in the staging buffer, see fill_slow_from (). Only the brain stages, so a build
+  // without it never writes this.
+
+  pw_runs_t runs_pre;
+
+  runs_pre.buf = NULL;
+  runs_pre.cnt = 0;
+  runs_pre.max = 0;
 
   while (pre_rejects > pre_rejects_ignore)
   {
@@ -344,6 +423,12 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
     device_param->pws_pre_cnt = 0;
 
+    runs_pre.cnt = 0;
+
+    // where the first candidate this round stages comes from, unless a run says otherwise
+
+    MAYBE_UNUSED const u128 pre_from = walked_fin;
+
     while (words_extra)
     {
       u64 work = get_work (hashcat_ctx, device_param, words_extra);
@@ -356,28 +441,20 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
       words_extra = 0;
 
-      u64 words_off = device_param->words_off;
+      u128 words_off = device_param->words_off;
 
       #ifdef WITH_BRAIN
       if (user_options->brain_client == true)
       {
-        if (device_param->brain_link_client_fd == -1)
-        {
-          const i64 passwords_max = device_param->hardware_power * device_param->kernel_accel;
-
-          if (brain_client_connect (hashcat_ctx, device_param, status_ctx, user_options->brain_host, user_options->brain_port, user_options->brain_password, user_options->brain_session, user_options->brain_attack, passwords_max, &sc->brain_highest) == false)
-          {
-            brain_client_disconnect (device_param);
-          }
-        }
+        if (batch->brain_link->client_fd == -1) brain_link_open (hashcat_ctx, device_param, batch->brain_link);
 
         if (user_options->brain_client_features & BRAIN_CLIENT_FEATURE_ATTACKS)
         {
           u64 overlap = 0;
 
-          if (brain_client_reserve (device_param, status_ctx, words_off, work, &overlap) == false)
+          if (brain_client_reserve (device_param, batch->brain_link, status_ctx, u128_lo (words_off), work, &overlap) == false)
           {
-            brain_client_disconnect (device_param);
+            brain_client_disconnect (batch->brain_link);
           }
 
           words_extra        = overlap;
@@ -390,15 +467,27 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
       }
       #endif
 
-      const u64 words_fin = words_off + work;
+      const u128 words_fin = words_off + work;
 
       // Where this batch starts in the keyspace. fill_generic () sets the same field and this did not,
       // so under --slow-candidates words_off_launch stayed 0 for every launch and everything that
       // turns a work item back into a position had only the index inside the launch. The chunk that
       // contributes the first candidate sets it, because a batch built from several chunks still
       // begins where its first candidate did.
+      //
+      // A chunk that does not go on from where the last one ended is a run of its own, see pw_run_t.
+      // Under the brain the batch is still empty for every chunk of the first round, because nothing
+      // reaches it before the drain, so a test on the batch alone let the last chunk of the round
+      // set the start of all of it. What is already staged counts as well.
 
-      if (batch->pws_cnt == 0) batch->words_off = words_off;
+      if (work > 0)
+      {
+        const bool first = (batch->pws_cnt == 0) && (device_param->pws_pre_cnt == 0);
+
+        if ((first == true) || (words_off != walked_fin)) fill_slow_from (batch, &runs_pre, stage, device_param->pws_pre_cnt, words_off);
+
+        walked_fin = words_fin;
+      }
 
       batch->words_fin = words_fin;
 
@@ -406,7 +495,7 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
       sc->words_cur = words_off;
 
-      for (u64 i = sc->words_cur; i < words_fin; i++)
+      for (u128 i = sc->words_cur; i < words_fin; i++)
       {
         sc->pos[0] = i;
 
@@ -414,10 +503,13 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
         // The source refused this one. It still occupies its offset, so the loop moves on rather
         // than fetching a replacement, and the caller counts it the way it counts a length reject.
+        // The next candidate then comes from the offset after it, see pw_run_t.
 
         if ((sc->reject != NULL) && (*sc->reject == true))
         {
           pre_rejects++;
+
+          fill_slow_from (batch, &runs_pre, stage, device_param->pws_pre_cnt, i + 1);
 
           continue;
         }
@@ -427,6 +519,8 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
           if ((sc->out_len[0] < hashconfig->pw_min) || (sc->out_len[0] > hashconfig->pw_max))
           {
             pre_rejects++;
+
+            fill_slow_from (batch, &runs_pre, stage, device_param->pws_pre_cnt, i + 1);
 
             continue;
           }
@@ -446,13 +540,20 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
         }
         #endif
 
-        if (sc->base_buf)
+        // A producer with no base word of its own leaves both of these NULL, so neither is read for it.
+
+        const int rule_idx = (sc->rule_pos) ? (int) sc->rule_pos[0] : 0;
+        const int base_len = (sc->base_len) ? (int) sc->base_len[0] : 0;
+
+        if (stage == true)
         {
-          pw_pre_add (device_param, sc->out_buf, sc->out_len[0], sc->base_buf, sc->base_len[0], (sc->rule_pos) ? (int) sc->rule_pos[0] : 0);
+          pw_pre_add (device_param, sc->out_buf, sc->out_len[0], sc->base_buf, base_len, rule_idx);
         }
         else
         {
-          pw_pre_add (device_param, sc->out_buf, sc->out_len[0], NULL, 0, 0);
+          if (sc->keep_base == true) pw_base_add (batch, device_param->kernel_power, sc->base_buf, base_len, rule_idx);
+
+          pw_add (batch, device_param->kernel_power, sc->out_buf, sc->out_len[0]);
         }
 
         if (status_ctx->run_thread_level1 == false) break;
@@ -464,59 +565,75 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
     }
 
     #ifdef WITH_BRAIN
-    if (user_options->brain_client == true)
+    if (stage == true)
     {
       if (user_options->brain_client_features & BRAIN_CLIENT_FEATURE_HASHES)
       {
-        if (brain_client_lookup (device_param, status_ctx) == false)
+        if (brain_client_lookup (device_param, batch->brain_link, status_ctx) == false)
         {
-          brain_client_disconnect (device_param);
+          brain_client_disconnect (batch->brain_link);
+
+          // Nothing was looked up for this round, or not all of it, so the verdicts below are what an
+          // earlier round left there. This round runs without dedup instead of dropping candidates
+          // that were never checked.
+
+          memset (device_param->brain_link_in_buf, 0, device_param->pws_pre_cnt);
         }
       }
 
       const u64 pws_pre_cnt = device_param->pws_pre_cnt;
 
+      u32 runs_pre_idx = 0;
+
+      // where the next staged candidate comes from
+
+      u128 pre_pos = pre_from;
+
       for (u64 pws_pre_idx = 0; pws_pre_idx < pws_pre_cnt; pws_pre_idx++)
       {
+        // a run goes to the batch before the first candidate of it does
+
+        while ((runs_pre_idx < runs_pre.cnt) && (runs_pre.buf[runs_pre_idx].pws_idx <= pws_pre_idx))
+        {
+          pre_pos = runs_pre.buf[runs_pre_idx].words_off;
+
+          pw_batch_from (batch, pre_pos);
+
+          runs_pre_idx++;
+        }
+
+        pre_pos++;
+
+        // A candidate the brain has already seen keeps its offset as a rejected word does, so the
+        // next one comes from the offset after it.
+
         if (device_param->brain_link_in_buf[pws_pre_idx] == 1)
         {
           pre_rejects++;
 
           brain_rejects_hashes++;
+
+          pw_batch_from (batch, pre_pos);
+
+          continue;
         }
-        else
-        {
-          pw_pre_t *pw_pre = device_param->pws_pre_buf + pws_pre_idx;
 
-          if (sc->keep_base == true) pw_base_add (batch, device_param->kernel_power, pw_pre);
-
-          pw_add (batch, device_param->kernel_power, (const u8 *) pw_pre->pw_buf, (const int) pw_pre->pw_len);
-        }
-      }
-    }
-    else
-    {
-      const u64 pws_pre_cnt = device_param->pws_pre_cnt;
-
-      for (u64 pws_pre_idx = 0; pws_pre_idx < pws_pre_cnt; pws_pre_idx++)
-      {
         pw_pre_t *pw_pre = device_param->pws_pre_buf + pws_pre_idx;
 
-        if (sc->keep_base == true) pw_base_add (batch, device_param->kernel_power, pw_pre);
+        if (sc->keep_base == true) pw_base_add (batch, device_param->kernel_power, (const u8 *) pw_pre->base_buf, (const int) pw_pre->base_len, (const int) pw_pre->rule_idx);
 
         pw_add (batch, device_param->kernel_power, (const u8 *) pw_pre->pw_buf, (const int) pw_pre->pw_len);
       }
-    }
-    #else
-    const u64 pws_pre_cnt = device_param->pws_pre_cnt;
 
-    for (u64 pws_pre_idx = 0; pws_pre_idx < pws_pre_cnt; pws_pre_idx++)
-    {
-      pw_pre_t *pw_pre = device_param->pws_pre_buf + pws_pre_idx;
+      // and of a chunk at the end that staged nothing, so the next round is measured from it as it is
+      // without the brain
 
-      if (sc->keep_base == true) pw_base_add (batch, device_param->kernel_power, pw_pre);
+      while (runs_pre_idx < runs_pre.cnt)
+      {
+        pw_batch_from (batch, runs_pre.buf[runs_pre_idx].words_off);
 
-      pw_add (batch, device_param->kernel_power, (const u8 *) pw_pre->pw_buf, (const int) pw_pre->pw_len);
+        runs_pre_idx++;
+      }
     }
     #endif
 
@@ -542,6 +659,8 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
     }
   }
 
+  hcfree (runs_pre.buf);
+
   pipe_acc (device_param, PIPE_FEED, &timer_feed);
 
   return 0;
@@ -558,11 +677,13 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 // later word onto the previous hash, and there is nothing to put in its place. The run stops instead
 // and says which word it was.
 
-static int fill_reject (hashcat_ctx_t *hashcat_ctx, const bool reject_fatal, pw_batch_t *batch, u64 *words_extra, const u64 word_pos, const u32 rect)
+static int fill_reject (hashcat_ctx_t *hashcat_ctx, const bool reject_fatal, pw_batch_t *batch, u64 *words_extra, const u128 word_pos, const u32 rect)
 {
   if (reject_fatal == true)
   {
-    event_log_error (hashcat_ctx, "Word %" PRIu64 " of the wordlist cannot be used as a candidate", word_pos + 1);
+    char word_buf[U128_DEC_SIZE];
+
+    event_log_error (hashcat_ctx, "Word %s of the wordlist cannot be used as a candidate", u128_to_dec (word_buf, word_pos + 1));
     event_log_error (hashcat_ctx, "Attack mode 9 pairs word N with salt N, so it has nothing to put in its place");
 
     return -1;
@@ -579,6 +700,10 @@ static int fill_reject (hashcat_ctx_t *hashcat_ctx, const bool reject_fatal, pw_
   if (batch->pcfg_cells != NULL) batch->words_extra_amp += (rect > 0) ? rect : 1;
 
   words_extra[0]++;
+
+  // and the next candidate comes from the offset after it, see pw_run_t
+
+  pw_batch_from (batch, word_pos + 1);
 
   return 0;
 }
@@ -723,7 +848,14 @@ typedef struct generic_fill_state
   // linear attack into a quadratic one.
 
   bool seek_known;
-  u64  seek_pos;
+  u128 seek_pos;
+
+  // What a flush left unread of the range get_work () gave this device. The next batch carries on in
+  // it rather than taking a new range, because get_work () cannot hand the rest out again, and the
+  // positions skipped over would count as words read for --limit and for the restore point.
+
+  u128 flush_off;
+  u64  flush_cnt;
 
 } generic_fill_state_t;
 
@@ -747,9 +879,24 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 
   bool feed_dry = false;
 
+  bool feed_flush = false;
+
   while (words_extra)
   {
-    u64 work_cnt = get_work (hashcat_ctx, device_param, words_extra);
+    u64 work_cnt = 0;
+
+    if (gf->flush_cnt > 0)
+    {
+      device_param->words_off = gf->flush_off;
+
+      work_cnt = gf->flush_cnt;
+
+      gf->flush_cnt = 0;
+    }
+    else
+    {
+      work_cnt = get_work (hashcat_ctx, device_param, words_extra);
+    }
 
     if (work_cnt == 0) break;
 
@@ -759,16 +906,24 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 
     words_extra = 0;
 
-    u64 words_off = device_param->words_off;
+    u128 words_off = device_param->words_off;
 
     #ifdef WITH_BRAIN
     if ((user_options->brain_client == true) && (user_options->brain_client_features & BRAIN_CLIENT_FEATURE_ATTACKS))
     {
+      // The second slot's link is opened here, the first time this producer reaches it, and a link
+      // that has dropped is retried the same way. Opening both up front would hold a connection and
+      // a batch worth of server buffers for a slot that an attack with no pipeline never uses.
+
+      if (batch->brain_link->client_fd == -1) brain_link_open (hashcat_ctx, device_param, batch->brain_link);
+
       u64 overlap = 0;
 
-      if (brain_client_reserve (device_param, status_ctx, words_off, work_cnt, &overlap) == false)
+      // The brain reserves u64 positions, and inner2_brain_check () stops a run that passes them.
+
+      if (brain_client_reserve (device_param, batch->brain_link, status_ctx, u128_lo (words_off), work_cnt, &overlap) == false)
       {
-        brain_client_disconnect (device_param);
+        brain_client_disconnect (batch->brain_link);
       }
 
       // The overlap is always a leading prefix of what was asked for, so the chunk starts past it and
@@ -787,11 +942,26 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 
         const u64 amplifier = user_options_extra_amplifier (hashcat_ctx);
 
+        u128 overlap_cands = overlap * amplifier;
+
+        // A feed that counts its own cells books the overlap at what those base words hold, the same
+        // way a restore point is booked. words_off is already past the overlap here.
+
+        if (user_options_extra_base_cands_exact (hashcat_ctx) == true)
+        {
+          bool overflow = false;
+
+          const u128 cands_end   = user_options_extra_base_cands (hashcat_ctx, words_off,           &overflow);
+          const u128 cands_start = user_options_extra_base_cands (hashcat_ctx, words_off - overlap, &overflow);
+
+          overlap_cands = cands_end - cands_start;
+        }
+
         hc_thread_mutex_lock (status_ctx->mux_counter);
 
         for (u32 salt_pos = 0; salt_pos < hashes->salts_cnt; salt_pos++)
         {
-          status_ctx->words_progress_rejected[salt_pos] += overlap * amplifier;
+          status_ctx->words_progress_rejected[salt_pos] += overlap_cands;
         }
 
         status_ctx->brain_rejects_attacks += overlap;
@@ -811,8 +981,12 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
     // refusing positions: several chunks are then needed to fill one batch, and the launch was left
     // reporting the last of them. A crack was named at a position millions of words past the candidate
     // that produced it. fill_slow () answers the same question the same way.
+    //
+    // A refill that does not go on from where the last chunk ended is a run of its own, because the
+    // offset of the batch does not reach it. The brain skipping a covered part does that, and so does
+    // another device taking the positions in between. See pw_run_t.
 
-    if (batch->pws_cnt == 0) batch->words_off = words_off;
+    if ((batch->pws_cnt == 0) || (words_off != batch->words_fin)) pw_batch_from (batch, words_off);
 
     if ((gf->seek_known == false) || (gf->seek_pos != words_off))
     {
@@ -826,6 +1000,12 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 
     for (work_cur = 0; work_cur < work_cnt; work_cur++)
     {
+      // A feed can be slow to answer, a word read twice from a compressed wordlist for one, and q and
+      // --runtime are only seen between chunks otherwise. Leaving now is safe: the launch loop stops
+      // too and never launches this batch, so its words do not reach the restore point.
+
+      if (status_ctx->run_thread_level1 == false) break;
+
       pw_idx_t *pw_idx = batch->pws_idx + batch->pws_cnt;
 
       u8 *pw_buf = (u8 *) (batch->pws_comp + pw_idx->off);
@@ -856,6 +1036,25 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
       else
       {
         pw_len = generic_thread_next (hashcat_ctx, GENERIC_ROLE_BASE, device_param->device_id, pw_buf, PW_MAX);
+
+        // A batch that holds nothing yet would be taken for the end of the feed if it were launched,
+        // so it waits on for the next word instead. The feed waits before it returns a flush, so this
+        // does not spin.
+
+        while ((pw_len == GENERIC_RC_FLUSH) && (batch->pws_cnt == 0) && (work_cur == 0))
+        {
+          pw_len = generic_thread_next (hashcat_ctx, GENERIC_ROLE_BASE, device_param->device_id, pw_buf, PW_MAX);
+        }
+      }
+
+      // Nothing new arrived in time. What the batch holds is cracked now, and the next batch carries
+      // on reading where this one stopped.
+
+      if (pw_len == GENERIC_RC_FLUSH)
+      {
+        feed_flush = true;
+
+        break;
       }
 
       // the feed is dry. Whatever it produced before this call still has to be launched, so the
@@ -985,6 +1184,14 @@ static int fill_generic (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_p
 
     if (feed_dry == true) break;
 
+    if (feed_flush == true)
+    {
+      gf->flush_off = words_off + work_cur;
+      gf->flush_cnt = work_cnt  - work_cur;
+
+      break;
+    }
+
     if (status_ctx->run_thread_level1 == false) break;
   }
 
@@ -1067,9 +1274,9 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
     // flush
     //
 
-    const u64 pws_cnt   = batch->pws_cnt;
-    const u64 words_off = batch->words_off;
-    const u64 words_fin = batch->words_fin;
+    const u64  pws_cnt   = batch->pws_cnt;
+    const u128 words_off = batch->words_off;
+    const u128 words_fin = batch->words_fin;
 
     device_param->pws_idx  = batch->pws_idx;
     device_param->pws_comp = batch->pws_comp;
@@ -1088,6 +1295,8 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
     // for the one being launched here.
 
     device_param->words_off_launch = words_off;
+    device_param->runs_launch_buf  = batch->runs.buf;
+    device_param->runs_launch_cnt  = batch->runs.cnt;
 
     if (slow == true) device_param->pws_base_buf = batch->pws_base;
 
@@ -1109,7 +1318,7 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
       pipe_acc (device_param, PIPE_COPY, &timer_copy);
 
-      const u64 pws_pos = (slow == true) ? (u64) -1 : words_off;
+      const u128 pws_pos = (slow == true) ? U128_MAX : words_off;
 
       if (run_cracker (hashcat_ctx, device_param, pws_pos, pws_cnt) == -1)
       {
@@ -1120,6 +1329,10 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
       // Not gated on the producer any more. Keyspace reservation runs on the device-side feed path
       // too, and a reservation that is never committed is released when this client disconnects.
+      //
+      // This has to stay ahead of the pw_pipe_release () below. The slot's link is the one thing the
+      // producer and this thread both touch, and the release is what lets the producer have the slot
+      // back: moving the commit after it would put a reserve and this commit on one socket at once.
 
       #ifdef WITH_BRAIN
       if (user_options->brain_client == true)
@@ -1130,9 +1343,9 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
          && (status_ctx->devices_status != STATUS_BYPASS)
          && (status_ctx->devices_status != STATUS_ERROR))
         {
-          if (brain_client_commit (device_param, status_ctx) == false)
+          if (brain_client_commit (device_param, batch->brain_link, status_ctx) == false)
           {
-            brain_client_disconnect (device_param);
+            brain_client_disconnect (batch->brain_link);
           }
         }
       }
@@ -1150,9 +1363,13 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
     if (status_ctx->run_thread_level2 == true)
     {
+      hc_thread_mutex_lock (status_ctx->mux_dispatcher);
+
       device_param->words_done = MAX (device_param->words_done, words_fin);
 
       status_ctx->words_cur = (slow == true) ? get_highest_words_done (hashcat_ctx) : get_lowest_words_done (hashcat_ctx);
+
+      hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
     }
 
     if (status_ctx->run_thread_level1 == false) break;
@@ -1174,7 +1391,7 @@ static int pipe_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
   return rc_final;
 }
 
-static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
+static int calc_run (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 {
   user_options_t       *user_options       = hashcat_ctx->user_options;
   user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
@@ -1206,20 +1423,20 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
   u64 highest = 0;
 
-  brain_client_disconnect (device_param);
+  brain_links_disconnect (device_param);
 
   if (user_options->brain_client == true)
   {
-    const i64 passwords_max = device_param->hardware_power * device_param->kernel_accel;
-
     // this is the first connect of the run. A brain that is not there now means the whole attack
     // runs with no dedup at all, which is what the user asked for by passing -z, so it is an error
     // rather than a degradation. A link that drops later is different: the work already deduped
     // stays deduped, so that one only warns and keeps going.
 
-    if (brain_client_connect (hashcat_ctx, device_param, status_ctx, user_options->brain_host, user_options->brain_port, user_options->brain_password, brain_session, brain_attack, passwords_max, &highest) == false)
+    const i64 passwords_max = device_param->hardware_power * device_param->kernel_accel;
+
+    if (brain_client_connect (hashcat_ctx, device_param, &device_param->brain_link[0], status_ctx, user_options->brain_host, user_options->brain_port, user_options->brain_password, brain_session, brain_attack, passwords_max, &highest) == false)
     {
-      brain_client_disconnect (device_param);
+      brain_links_disconnect (device_param);
 
       return -1;
     }
@@ -1239,9 +1456,20 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
         const u64 amplifier = user_options_extra_amplifier (hashcat_ctx);
 
+        u128 prefix_cands = status_ctx->words_off * amplifier;
+
+        // and a feed that counts its own cells books the prefix at what it holds, as a restore does
+
+        if (user_options_extra_base_cands_exact (hashcat_ctx) == true)
+        {
+          bool overflow = false;
+
+          prefix_cands = user_options_extra_base_cands (hashcat_ctx, status_ctx->words_off, &overflow);
+        }
+
         for (u32 salt_pos = 0; salt_pos < hashes->salts_cnt; salt_pos++)
         {
-          status_ctx->words_progress_rejected[salt_pos] = status_ctx->words_off * amplifier;
+          status_ctx->words_progress_rejected[salt_pos] = prefix_cands;
         }
 
         // the brain reported a contiguous prefix of the keyspace as already done, so the run starts
@@ -1290,17 +1518,9 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
       sc.keep_base  = keep_base;
       sc.words_cur  = 0;
 
-      bool pipe_serial = false;
-
-      #ifdef WITH_BRAIN
-      sc.brain_highest = highest;
-
-      pipe_serial = user_options->brain_client;
-      #endif
-
       pw_pipe_t pipe;
 
-      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc, pipe_serial);
+      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc);
 
       const int rc_final = pipe_run (hashcat_ctx, device_param, &pipe, true, 0);
 
@@ -1337,17 +1557,9 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
       sc.keep_base  = keep_base;
       sc.words_cur  = 0;
 
-      bool pipe_serial = false;
-
-      #ifdef WITH_BRAIN
-      sc.brain_highest = highest;
-
-      pipe_serial = user_options->brain_client;
-      #endif
-
       pw_pipe_t pipe;
 
-      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc, pipe_serial);
+      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc);
 
       const int rc_final = pipe_run (hashcat_ctx, device_param, &pipe, true, 0);
 
@@ -1378,17 +1590,9 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
       sc.keep_base  = false;
       sc.words_cur  = 0;
 
-      bool pipe_serial = false;
-
-      #ifdef WITH_BRAIN
-      sc.brain_highest = highest;
-
-      pipe_serial = user_options->brain_client;
-      #endif
-
       pw_pipe_t pipe;
 
-      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc, pipe_serial);
+      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_slow, &sc);
 
       const int rc_final = pipe_run (hashcat_ctx, device_param, &pipe, true, 0);
 
@@ -1398,7 +1602,7 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
     #ifdef WITH_BRAIN
     if (user_options->brain_client == true)
     {
-      brain_client_disconnect (device_param);
+      brain_links_disconnect (device_param);
     }
     #endif
   }
@@ -1416,30 +1620,56 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
       MAYBE_UNUSED const u64 amplifier = user_options_extra_amplifier (hashcat_ctx);
 
+      // when the link was last opened again, see the reserve below
+
+      #ifdef WITH_BRAIN
+      hc_timer_t brain_retry;
+
+      bool brain_retried = false;
+      #endif
+
       while (status_ctx->run_thread_level1 == true)
       {
         const u64 work = get_work (hashcat_ctx, device_param, -1);
 
         if (work == 0) break;
 
-        u64 words_off = device_param->words_off;
+        u128 words_off = device_param->words_off;
 
         // Where this chunk ends, which is what the keyspace has been advanced past once the launch
         // returns. It is the whole chunk rather than the part that survived the brain, because ground
         // the brain already covered is still ground this run does not have to come back to.
 
-        const u64 words_fin = words_off + work;
+        const u128 words_fin = words_off + work;
 
         u64 work_cur = work;
 
         #ifdef WITH_BRAIN
         if ((user_options->brain_client == true) && (user_options->brain_client_features & BRAIN_CLIENT_FEATURE_ATTACKS))
         {
+          // A link that dropped is opened again for a later chunk, so one outage does not end
+          // dedup for the rest of the attack. This loop is the launch, with nothing to overlap a
+          // connect that has to time out, so after a failed attempt the next one waits for
+          // BRAIN_CLIENT_RECONNECT_INTERVAL seconds. An unreachable server then costs the device
+          // one connect timeout per interval rather than one per chunk.
+
+          if (device_param->brain_link[0].client_fd == -1)
+          {
+            if ((brain_retried == false) || (hc_timer_get (brain_retry) >= (BRAIN_CLIENT_RECONNECT_INTERVAL * 1000.0)))
+            {
+              hc_timer_set (&brain_retry);
+
+              brain_retried = true;
+
+              brain_link_open (hashcat_ctx, device_param, &device_param->brain_link[0]);
+            }
+          }
+
           u64 overlap = 0;
 
-          if (brain_client_reserve (device_param, status_ctx, words_off, work_cur, &overlap) == false)
+          if (brain_client_reserve (device_param, &device_param->brain_link[0], status_ctx, u128_lo (words_off), work_cur, &overlap) == false)
           {
-            brain_client_disconnect (device_param);
+            brain_client_disconnect (&device_param->brain_link[0]);
           }
 
           // The overlap the server answers with is always a leading prefix of what was asked for, and
@@ -1473,9 +1703,13 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
           {
             if (status_ctx->run_thread_level2 == true)
             {
+              hc_thread_mutex_lock (status_ctx->mux_dispatcher);
+
               device_param->words_done = MAX (device_param->words_done, words_fin);
 
               status_ctx->words_cur = get_lowest_words_done (hashcat_ctx);
+
+              hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
             }
 
             continue;
@@ -1494,6 +1728,7 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
         // rather than left behind, because what reads it cannot tell the two paths apart.
 
         device_param->words_off_launch = words_off;
+        device_param->runs_launch_cnt  = 0;
 
         // The mask producer has a loop of its own, and the copy is timed in it for the same reason as
         // in pipe_run ().
@@ -1521,9 +1756,9 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
            && (status_ctx->devices_status != STATUS_BYPASS)
            && (status_ctx->devices_status != STATUS_ERROR))
           {
-            if (brain_client_commit (device_param, status_ctx) == false)
+            if (brain_client_commit (device_param, &device_param->brain_link[0], status_ctx) == false)
             {
-              brain_client_disconnect (device_param);
+              brain_client_disconnect (&device_param->brain_link[0]);
             }
           }
         }
@@ -1535,9 +1770,13 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
         if (status_ctx->run_thread_level2 == true)
         {
+          hc_thread_mutex_lock (status_ctx->mux_dispatcher);
+
           device_param->words_done = MAX (device_param->words_done, words_fin);
 
           status_ctx->words_cur = get_lowest_words_done (hashcat_ctx);
+
+          hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
         }
       }
     }
@@ -1558,19 +1797,12 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
       gf.seek_known = false;
       gf.seek_pos   = 0;
 
+      gf.flush_off = 0;
+      gf.flush_cnt = 0;
+
       pw_pipe_t pipe;
 
-      // reserve () runs on the producer thread and commit () on the launch thread, both over the one
-      // socket this device holds, so the brain has to take the pipeline out of lock-step exactly as
-      // it does for the slow producers.
-
-      bool pipe_serial = false;
-
-      #ifdef WITH_BRAIN
-      pipe_serial = user_options->brain_client;
-      #endif
-
-      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_generic, &gf, pipe_serial);
+      pw_pipe_start (&pipe, hashcat_ctx, device_param, fill_generic, &gf);
 
       // One rejected base word stood for a whole amplifier's worth of candidates, and which amplifier
       // depends on the kernel exactly as it does for the wordlist reader.
@@ -1595,14 +1827,6 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
     }
   }
 
-  // The link was opened for this run and every producer that used it has finished, so it closes
-  // here. Leaving it open would hold this client's uncommitted reservations on the server for as
-  // long as the process lives.
-
-  #ifdef WITH_BRAIN
-  brain_client_disconnect (device_param);
-  #endif
-
   device_param->kernel_accel_prev   = device_param->kernel_accel;
   device_param->kernel_loops_prev   = device_param->kernel_loops;
   device_param->kernel_threads_prev = device_param->kernel_threads;
@@ -1618,6 +1842,21 @@ static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
   device_param->kernel_threads = 0;
 
   return 0;
+}
+
+// A run closes the links it opened on every way out of it, an error included. Every producer that
+// used them has finished by then, and a link left open would hold this client's uncommitted
+// reservations on the server until the next run or the end of the process.
+
+static int calc (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
+{
+  const int rc = calc_run (hashcat_ctx, device_param);
+
+  #ifdef WITH_BRAIN
+  brain_links_disconnect (device_param);
+  #endif
+
+  return rc;
 }
 
 HC_THREAD_FUNC thread_calc (void *p)
@@ -1679,9 +1918,7 @@ HC_THREAD_FUNC thread_calc (void *p)
 
   if (calc (hashcat_ctx, device_param) == -1)
   {
-    status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
-
-    status_ctx->devices_status = STATUS_ERROR;
+    myerror (hashcat_ctx);
   }
 
   // Out of work for this round. The status display reads this to distinguish an idle device from a

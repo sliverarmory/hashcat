@@ -9,13 +9,13 @@ are all simplifications.
 
 ## 1. How the bridge runs your plugin
 
-hashcat starts one Python process per CPU thread. Each one loads your plugin and then answers batches
-of candidates over a pipe until the run ends. hashcat itself links no Python library and is built
+Hashcat starts one Python process per CPU thread. Each one loads your plugin and then answers batches
+of candidates over a pipe until the run ends. Hashcat itself links no Python library and is built
 without Python headers.
 
 Each process is an ordinary interpreter started from `PATH`, so your plugin runs under the environment
 you activated, imports whatever an ordinary script could import, and needs no locking of its own. The
-processes share nothing, which is what lets them use every core whatever your plugin imports.
+processes share nothing, allowing them to use every core regardless of what your plugin imports.
 
 ```
 hashcat                           Python/hcworker.py x N
@@ -42,10 +42,10 @@ ST_PASS = "<the password that produces it>"
 ```
 
 `calc_hash()` computes one password against one salt and returns the part of the hash line before the
-`*`, as hashcat will compare it. Returning a list of up to 32 values instead is allowed, for a
+`*`. That is the value hashcat compares. Returning a list of up to 32 values instead is allowed, for a
 password that can match in more than one form.
 
-`ST_HASH` and `ST_PASS` are the self-test pair. hashcat runs it on every unit before the run and
+`ST_HASH` and `ST_PASS` are the self-test pair. Hashcat runs it on every unit before the run and
 refuses to start without them, because a plugin that computes the wrong thing otherwise looks like a
 run that cracks nothing.
 
@@ -55,7 +55,7 @@ run that cracks nothing.
 def extract_esalts(esalts_buf: bytes) -> list:
 ```
 
-Converts the mode's esalt buffer into one Python object per hash. The generic modes keep the hash line
+Converts the mode's esalt buffer into one Python object per hash. Mode 73000 keeps the hash line
 and its salt there, and the shipped plugin has the unpacking for it. A mode with no esalt can leave
 this out.
 
@@ -86,8 +86,8 @@ unpacks it and the fields sit at the top level of the dictionary your `calc_hash
 
 ```python
 salt["salt_buf"]      salt["salt_buf_pc"]   salt["salt_iter"]    salt["salt_iter2"]
-salt["salt_sign"]     salt["salt_repeats"]  salt["orig_pos"]     salt["digests_cnt"]
-salt["scrypt_N"]      salt["scrypt_r"]      salt["scrypt_p"]
+salt["salt_iter3"]    salt["salt_sign"]     salt["salt_repeats"] salt["orig_pos"]
+salt["digests_cnt"]   salt["scrypt_N"]      salt["scrypt_r"]     salt["scrypt_p"]
 ```
 
 `hcshared` has a reader for each, for example `hcshared.get_salt_iter(salt)`.
@@ -98,9 +98,7 @@ Anything the fixed fields cannot hold goes in the mode's own esalt, whose layout
 defines. `extract_esalts()` turns it into Python objects, and the result lands under `salt["esalt"]`.
 Fixed fields stay at the top level, so the two namespaces do not collide.
 
-The generic modes are the case worth knowing. Their C module stores the real salt in the esalt and
-keeps only a 16 byte surrogate in `salt_buf` for grouping hashes. For them the salt you want is the
-esalt's, which is what `hcshared.get_salt_buf()` returns:
+Mode 73000 keeps a 16-byte surrogate in `salt_buf` for grouping hashes. The original hash and salt strings are retained at their actual lengths and packed for the worker, where `extract_esalts()` puts the real data under `salt["esalt"]`. `hcshared.get_salt_buf()` returns that salt:
 
 ```python
 def calc_hash(password: bytes, salt: dict) -> str:
@@ -119,31 +117,30 @@ which layout is in force, for a plugin that needs to know.
 
 ### A worked esalt
 
-The generic modes pass this structure from C:
+Mode 73000 keeps an eight-byte descriptor per hash in the core:
 
 ```c
 typedef struct {
-  u32 hash_buf[256];
   u32 hash_len;
-  u32 salt_buf[256];
   u32 salt_len;
 } generic_io_t;
 ```
 
-Each `u32` array is 1024 bytes, so the format string is:
+`OPTS_TYPE_HASH_COPY` retains the original strings and owns their cleanup. The bridge packs each descriptor followed by exactly `hash_len` hash bytes and `salt_len` salt bytes, without padding or terminators. The lengths use native-endian 32-bit integers because the worker runs on the same host. The payload contains no process pointers.
+
+The salt validation limit is 131072 bytes (128 KiB), but a short salt occupies only its actual length. The descriptors for 200000 hashes occupy about 1.5 MiB, plus the original strings and worker copies of the actual data.
+
+Python plugins opt into the shared decoder, which checks record boundaries:
 
 ```python
+GENERIC_ESALT_FORMAT = "packed"
+
+
 def extract_esalts(esalts_buf: bytes) -> list:
-  esalts = []
-
-  for hash_buf, hash_len, salt_buf, salt_len in struct.iter_unpack("1024s I 1024s I", esalts_buf):
-    esalts.append({ "hash_buf": hash_buf[0:hash_len], "salt_buf": salt_buf[0:salt_len] })
-
-  return esalts
+  return hcshared.extract_generic_esalts(esalts_buf)
 ```
 
-The format has to match the C structure exactly. `iter_unpack` refuses a buffer that is not a whole
-number of records, which catches most mistakes on the first run.
+Existing Python plugin copies continue to receive the fixed `1024s I 1024s I` records, including the original `esalt_size` in their initialization context. To accept longer salts, set `GENERIC_ESALT_FORMAT = "packed"` and use `hcshared.extract_generic_esalts()` as above. A fixed-format plugin receives a clear error for fields longer than 1024 bytes. Mode 74000 and Rust plugin records retain their fixed layout.
 
 ## 5. Choosing the plugin
 
@@ -161,8 +158,8 @@ Keep your work in a file of your own. `Python/generic_hash.py` is a template tha
 
 ## 6. A generic mode or a mode of your own
 
-A generic mode is for prototyping. It avoids writing any C, at the cost of a hash line that carries
-the original encoded format on both sides of a `*`, and of having no mode number of its own.
+A generic mode is for prototyping. It avoids writing C. In exchange, the hash line carries the
+original encoded format on both sides of a `*`, and the algorithm has no mode number of its own.
 
 A dedicated mode is a C module plus this bridge. It decodes the hash line into fields, reassembles the
 correct format after a crack, gets a mode number that tests can name, and can tune its own workload.
@@ -188,12 +185,12 @@ print(myplugin.calc_hash(b"hashcat", salt))
 That is the whole harness. For a mode with a real esalt, build the same dictionary your
 `extract_esalts()` would have produced.
 
-Inside hashcat there is nothing to turn on: an exception prints its traceback and stops the run, and
-anything your plugin prints goes to standard error rather than into the protocol.
+Inside hashcat, no additional setting is needed: an exception prints its traceback and stops the
+run, and anything your plugin prints goes to standard error rather than into the protocol.
 
 ## 8. Upgrading from hashcat 7
 
-hashcat 7 had two Python modes with different parallel designs, and a plugin had to be written against
+Hashcat 7 had two Python modes with different parallel designs, and a plugin had to be written against
 one of them. Hashcat 8 has one bridge, which starts an ordinary interpreter per CPU thread. The
 following is what that changes.
 
@@ -274,8 +271,9 @@ needed to cross compile for Windows, and no `python3-dev` is needed on Linux.
 
 ### What it is worth
 
-Measured with the shipped plugin, which is `sha256(salt + password)` and then 10000 rounds of sha256.
-Each figure is the range over three runs, and the interpreter is the same on both sides of a row.
+The measurements use the shipped plugin, which computes `sha256(salt + password)` and then 10000
+rounds of sha256. Each figure is the range over three runs, and the interpreter is the same on both
+sides of a row.
 
 ```
                                                     hashcat 7   hashcat 8
@@ -291,20 +289,20 @@ would load a free-threaded interpreter. On such an interpreter hashcat 7's 73000
 72000's figure was not hashcat's fault: hashlib's OpenSSL bindings hold a lock, so free threads inside
 one interpreter ran barely faster than one. Every other row is 73000 against 73000.
 
-Windows moved most. Mode 73000's `multiprocessing` pool could not be used there, so it reported
-"falling back to single-threaded mode" and ran on one core. macOS had the same fallback, which is why
-its only hashcat 7 figure comes from 72000.
+Windows showed the largest gain. Mode 73000's `multiprocessing` pool could not be used there, so it
+reported "falling back to single-threaded mode" and ran on one core. macOS had the same fallback,
+which is why its only hashcat 7 figure comes from 72000.
 
 The last row has no before figure because there was nothing to run. With only the system Python present,
 hashcat 7's build skipped both Python bridges and said "Python headers not found", so the mode did not
 exist on that machine. It runs there now, and as fast as it does on the pyenv interpreter above it.
 
-A plugin whose candidates are cheap gains more again, from the batch size rather than from the process
-model. Mode 72000 handed a unit 8 candidates per launch, and one launch is one round trip, so a plugin
-computing a single sha256 spent its time in the protocol. The limit is 1024 now. On the same 28 threads
-that is 611 kH/s against 16 kH/s under a limit of 8, and mode 74000's Rust bridge had the same limit and
-gains the same way.
+A plugin with cheap candidate computations gains even more from the batch size rather than the
+process model. Mode 72000 handed a unit 8 candidates per launch, and one launch is one round trip, so
+a plugin computing a single sha256 spent its time in the protocol. The limit is 1024 now. On the same
+28 threads, throughput is 611 kH/s with the new limit, compared with 16 kH/s under a limit of 8.
+Mode 74000's Rust bridge had the same limit and gains the same way.
 
-Worth knowing if you are tuning: autotune settles at about seven tenths of that limit, and it gets there
+When tuning, note that autotune settles at about seven tenths of that limit, and it gets there
 by timing the mode's loop kernel, which for a bridged mode is empty. So the figure does not depend on
 what your plugin costs, and `-n` with `--force` is what overrides it.

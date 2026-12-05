@@ -10,15 +10,28 @@ import hashlib
 
 from Crypto.Cipher import AES
 
-from lib.test_helpers import random_bytes, random_hex_string
+from lib.test_helpers import random_bytes, random_hex_string, test_iteration_parameters
 
 # Exodus wallet: scrypt(word, salt) gives the AES-256-GCM key that unwraps a 32 byte secret. When a
 # stored ciphertext and tag are present the tag is checked; a mismatch or a fresh generate wraps
 # random bytes instead, so the emitted line is self consistent either way.
 
 
-def module_constraints():
-  return [[4, 256], [64, 64], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [4, 256],
+        'salt_length': [64, 64],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'scrypt_n': 1024}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None, scrypt_n=16384, scrypt_r=8, scrypt_p=1, iv=None, data=None, tag=None):

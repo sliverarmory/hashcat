@@ -104,6 +104,38 @@ int sort_by_salt (const void *v1, const void *v2)
     if (s1->salt_buf_pc[n] < s2->salt_buf_pc[n]) return -1;
   }
 
+  // Hashes that compare equal here become one salt, and the kernel runs all of them with the salt_t
+  // of the first. So every salt_t field that a kernel or its launch reads is compared. salt_sign is
+  // left out, because only the encoders read it. bcrypt keeps the first six characters of the line
+  // there, such as $2a$05 or $2y$05, and a potfile line has to match the hash in either spelling.
+  //
+  // The fields below come last. hc_radix_sort_by_salt () builds its keys from the fields above, and
+  // its order has to agree with this function.
+
+  if (s1->salt_len_pc > s2->salt_len_pc) return  1;
+  if (s1->salt_len_pc < s2->salt_len_pc) return -1;
+
+  if (s1->salt_iter2 > s2->salt_iter2) return  1;
+  if (s1->salt_iter2 < s2->salt_iter2) return -1;
+
+  if (s1->salt_iter3 > s2->salt_iter3) return  1;
+  if (s1->salt_iter3 < s2->salt_iter3) return -1;
+
+  if (s1->salt_dimy > s2->salt_dimy) return  1;
+  if (s1->salt_dimy < s2->salt_dimy) return -1;
+
+  if (s1->salt_repeats > s2->salt_repeats) return  1;
+  if (s1->salt_repeats < s2->salt_repeats) return -1;
+
+  if (s1->scrypt_N > s2->scrypt_N) return  1;
+  if (s1->scrypt_N < s2->scrypt_N) return -1;
+
+  if (s1->scrypt_r > s2->scrypt_r) return  1;
+  if (s1->scrypt_r < s2->scrypt_r) return -1;
+
+  if (s1->scrypt_p > s2->scrypt_p) return  1;
+  if (s1->scrypt_p < s2->scrypt_p) return -1;
+
   return 0;
 }
 
@@ -736,6 +768,18 @@ static void apply_permutation_hash_inplace (hash_t *hashes_buf, u32 *indices, co
 {
   char *dbase = (char *) digests_buf;
 
+  // scratch for one digest during each cycle rotation, sized to dgst_size so it tracks the mode
+  // instead of a fixed cap (mode 99999 has dgst_size 320, past the old DGST_SIZE_4_64 = 256 max)
+
+  u8 *tmp_d = NULL;
+
+  if (dbase != NULL)
+  {
+    tmp_d = (u8 *) hcmalloc (dgst_size);
+
+    if (tmp_d == NULL) return;
+  }
+
   for (u32 i = 0; i < count; i++)
   {
     if (indices[i] == i) continue;
@@ -743,8 +787,6 @@ static void apply_permutation_hash_inplace (hash_t *hashes_buf, u32 *indices, co
     hash_t tmp_h;
 
     memcpy (&tmp_h, &hashes_buf[i], sizeof (hash_t));
-
-    u8 tmp_d[256]; // max dgst_size is DGST_SIZE_4_64 = 256
 
     if (dbase != NULL)
     {
@@ -786,6 +828,8 @@ static void apply_permutation_hash_inplace (hash_t *hashes_buf, u32 *indices, co
       hashes_buf[i].digest = dbase + (u64) i * dgst_size;
     }
   }
+
+  hcfree (tmp_d);
 }
 
 static void apply_permutation_hash (hash_t **hashes_buf_ptr, u32 *indices, const u32 count, void **digests_buf_ptr, const u32 dgst_size, const bool uniform)
@@ -1586,9 +1630,13 @@ int hash_encode (const user_options_t *user_options, const hashconfig_t *hashcon
   char       *hook_salts_buf_ptr = (char *) hook_salts_buf;
   hashinfo_t *hash_info_ptr      = NULL;
 
+  // hashes_group_thread () keeps one hook salt per salt, unless the module asks for one per digest
+
+  const u32 hook_salt_cur = (hashconfig->opts_type & OPTS_TYPE_HOOK_SALT_PER_DIGEST) ? digest_cur : salt_pos;
+
   digests_buf_ptr    += (u64) digest_cur * hashconfig->dgst_size;
   esalts_buf_ptr     += (u64) digest_cur * hashconfig->esalt_size;
-  hook_salts_buf_ptr += (u64) digest_cur * hashconfig->hook_salt_size;
+  hook_salts_buf_ptr += (u64) hook_salt_cur * hashconfig->hook_salt_size;
 
   if (hash_info) hash_info_ptr = hash_info[digest_cur];
 
@@ -1799,7 +1847,6 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
   const loopback_ctx_t  *loopback_ctx  = hashcat_ctx->loopback_ctx;
   const module_ctx_t    *module_ctx    = hashcat_ctx->module_ctx;
   const pubkey_ctx_t    *pubkey_ctx    = hashcat_ctx->pubkey_ctx;
-  const user_options_t  *user_options  = hashcat_ctx->user_options;
 
   const u32 salt_pos    = plain->salt_pos;
   const u32 digest_pos  = plain->digest_pos;  // relative
@@ -1902,7 +1949,7 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
 
   int plain_len = 0;
 
-  build_plain (hashcat_ctx, device_param, plain, (u32 *) plain_buf, &plain_len, false);
+  build_plain (hashcat_ctx, device_param, plain, (u32 *) plain_buf, &plain_len);
 
   if (module_ctx->module_build_plain_postprocess != MODULE_DEFAULT)
   {
@@ -1958,7 +2005,7 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
 
   // crackpos
 
-  u64 crackpos = 0;
+  u128 crackpos = 0;
 
   build_crackpos (hashcat_ctx, device_param, plain, &crackpos);
 
@@ -1989,7 +2036,7 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
 
   EVENT_DATA (EVENT_CRACKER_HASH_CRACKED, tmp_buf, tmp_len);
 
-  outfile_write_close (hashcat_ctx);
+  const int rc_outfile = outfile_write_close (hashcat_ctx);
 
   // potfile
   // we can have either used-defined hooks or reuse the same format as input format
@@ -2031,9 +2078,13 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
     char       *hook_salts_buf_ptr = (char *) hook_salts_buf;
     hashinfo_t *hash_info_ptr      = NULL;
 
+    // the same hook salt hash_encode () picks
+
+    const u32 hook_salt_cur = (hashconfig->opts_type & OPTS_TYPE_HOOK_SALT_PER_DIGEST) ? digest_cur : salt_pos;
+
     digests_buf_ptr    += (u64) digest_cur * hashconfig->dgst_size;
     esalts_buf_ptr     += (u64) digest_cur * hashconfig->esalt_size;
-    hook_salts_buf_ptr += (u64) digest_cur * hashconfig->hook_salt_size;
+    hook_salts_buf_ptr += (u64) hook_salt_cur * hashconfig->hook_salt_size;
 
     if (hash_info) hash_info_ptr = hash_info[digest_cur];
 
@@ -2060,7 +2111,7 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
     out_buf[out_len] = 0;
   }
 
-  potfile_write_append (hashcat_ctx, (char *) out_buf, out_len, plain_ptr, plain_len);
+  const int rc_potfile = potfile_write_append (hashcat_ctx, (char *) out_buf, out_len, plain_ptr, plain_len);
 
   // if enabled, update also the loopback file
 
@@ -2083,19 +2134,14 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
       // of. build_crackpos takes the same number and multiplies it by the amplifier; debug mode 5
       // wants it before that.
 
-      u64 word_pos = device_param->words_off_launch + gidvid_to_feed_pos (device_param, plain->gidvid);
+      u128 word_pos = gidvid_to_word_pos (device_param, plain->gidvid);
 
-      // --slow-candidates expands the amplifier on the host, so a position in that keyspace counts
-      // candidates where the feed's segment table counts lines. Dividing brings the two back into the
-      // same unit, and without it a candidate index past the first wordlist's line count names the
-      // second wordlist for words that came out of the first.
+      // A run position can count more than the feed's own positions, which are what its segment table
+      // counts: every candidate under --slow-candidates, every mask value under the hybrid feed.
+      // Without the conversion a position past where the second wordlist begins names it for words
+      // that came out of the first.
 
-      if (user_options->slow_candidates == true)
-      {
-        const u64 amplifier = status_get_amplifier_cnt (hashcat_ctx);
-
-        if (amplifier > 1) word_pos = word_pos / amplifier;
-      }
+      word_pos = status_get_base_word (hashcat_ctx, word_pos);
 
       debugfile_write_append (hashcat_ctx, debug_rule_buf, debug_rule_len, plain_ptr, plain_len, debug_plain_ptr, debug_plain_len, word_pos);
     }
@@ -2110,6 +2156,9 @@ int check_hash (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pla
       if (hc_clReleaseEvent (hashcat_ctx, opencl_event) == -1) return -1;
     }
   }
+
+  if (rc_outfile == -1) return -1;
+  if (rc_potfile == -1) return -1;
 
   return 0;
 }
@@ -2336,10 +2385,15 @@ int check_cracked (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
   // every path out of the loop above, the break included, lands here
 
-  potfile_batch_end (hashcat_ctx);
-  outfile_batch_end (hashcat_ctx);
+  const int rc_potfile = potfile_batch_end (hashcat_ctx);
+  const int rc_outfile = outfile_batch_end (hashcat_ctx);
 
   hc_thread_mutex_unlock (status_ctx->mux_display);
+
+  // the lines of this launch are lost when either file could not be written, and the run stops
+
+  if (rc_potfile == -1) rc = -1;
+  if (rc_outfile == -1) rc = -1;
 
   hcfree (cracked);
 
@@ -2352,14 +2406,23 @@ int check_cracked (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
   {
     hc_thread_mutex_lock (status_ctx->mux_display);
 
-    cpt_ctx->cpt_buf[cpt_ctx->cpt_pos].timestamp = time (NULL);
-    cpt_ctx->cpt_buf[cpt_ctx->cpt_pos].cracked   = cpt_cracked;
+    const time_t now = time (NULL);
 
-    cpt_ctx->cpt_pos++;
+    // The history is indexed by the second it stands for rather than filled in order, so a run that
+    // cracks in very many batches no longer walks over its own earlier seconds. A slot still holding
+    // an older second is stale and starts again instead of adding to a count from a day ago.
+
+    cpt_t *slot = &cpt_ctx->cpt_buf[(u64) now % CPT_SECONDS];
+
+    if (slot->timestamp != now)
+    {
+      slot->timestamp = now;
+      slot->cracked   = 0;
+    }
+
+    slot->cracked += cpt_cracked;
 
     cpt_ctx->cpt_total += cpt_cracked;
-
-    if (cpt_ctx->cpt_pos == CPT_CACHE) cpt_ctx->cpt_pos = 0;
 
     hc_thread_mutex_unlock (status_ctx->mux_display);
   }
@@ -2389,6 +2452,32 @@ int check_cracked (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
   }
 
   return 0;
+}
+
+// A mode whose binary hash file is optional reads a hash file as lines of text, and an hccapx file is
+// not text: the key information of every key version 2 frame holds a 0x0a byte, and the records
+// follow each other with no line break. Only a regular file is looked at, because reading the front
+// of a pipe would take those bytes away from the line reader.
+
+static bool hashfile_is_hccapx (const char *path)
+{
+  if (hc_path_is_file (path) == false) return false;
+
+  HCFILE fp;
+
+  if (hc_fopen (&fp, path, "rb") == false) return false;
+
+  u8 sig[4];
+
+  const size_t nread = hc_fread (sig, 1, sizeof (sig), &fp);
+
+  hc_fclose (&fp);
+
+  if (nread != sizeof (sig)) return false;
+
+  const bool is_hccapx = (memcmp (sig, "HCPX", sizeof (sig)) == 0);
+
+  return is_hccapx;
 }
 
 int hashes_init_filename (hashcat_ctx_t *hashcat_ctx)
@@ -2433,6 +2522,10 @@ int hashes_init_filename (hashcat_ctx_t *hashcat_ctx)
         if (hashes->hashlist_mode == HL_MODE_FILE_PLAIN)
         {
           hashes->hashfile = user_options_extra->hc_hash;
+
+          if ((hashconfig->opts_type & OPTS_TYPE_BINARY_HASHFILE_DIRECT) != 0) hashes->hashlist_mode = HL_MODE_FILE_BINARY;
+
+          if (hashfile_is_hccapx (hashes->hashfile) == true) hashes->hashlist_mode = HL_MODE_FILE_BINARY;
         }
       }
     }
@@ -2538,11 +2631,8 @@ static void hashes_init_entry (const hashconfig_t *hashconfig, hashes_t *hashes,
   }
 }
 
-// parse the hash list on every core
-//
-// only for a plain hashcat format file of unsalted digests carrying no per hash side data, which is
-// the shape every list big enough to care about has. everything else keeps the loop in
-// hashes_init_stage1, which is still the only implementation of every case this one turns away.
+// Parse eligible plain hashcat-format files in parallel. The parser supports both unsalted
+// hashes and salted hashes with per-record esalt and hook-salt data.
 
 #define HASHLIST_BLOCK_SIZE (64 * 1024 * 1024)
 #define HASHLIST_PARSE_MIN  (256 * 1024)
@@ -3013,8 +3103,6 @@ static bool hashlist_parse_threaded_ok (hashcat_ctx_t *hashcat_ctx, const u32 ha
   const module_ctx_t   *module_ctx   = hashcat_ctx->module_ctx;
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  if (hashes_avail < HASHLIST_PARSE_MIN) return false;
-
   if (hashlist_format != HLFMT_HASHCAT) return false;
 
   if (hashconfig->opts_type & OPTS_TYPE_HASH_COPY)  return false;
@@ -3026,6 +3114,10 @@ static bool hashlist_parse_threaded_ok (hashcat_ctx_t *hashcat_ctx, const u32 ha
   if (user_options->dynamic_x   == true) return false;
   if (user_options->hash_copy   == true) return false;
   if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION) return false;
+
+  const u64 min_hashes = ((hashconfig->opts_type & OPTS_TYPE_HASH_DECODE_EXPENSIVE) != 0) ? 2 : HASHLIST_PARSE_MIN;
+
+  if (hashes_avail < min_hashes) return false;
 
   return true;
 }
@@ -3040,6 +3132,7 @@ static bool hashlist_parse_threaded (hashcat_ctx_t *hashcat_ctx, HCFILE *fp, u32
   int chunks_cnt = hc_get_processor_count ();
 
   if (chunks_cnt < 1) chunks_cnt = 1;
+  if ((u64) chunks_cnt > hashes_avail) chunks_cnt = (int) hashes_avail;
 
   char             *block   = (char *)             hcmalloc (HASHLIST_BLOCK_SIZE + 2);
   hashlist_chunk_t *chunks  = (hashlist_chunk_t *) hcmalloc ((size_t) chunks_cnt * sizeof (hashlist_chunk_t));
@@ -3859,6 +3952,108 @@ static int hashes_check_hashfile (hashcat_ctx_t *hashcat_ctx)
   return -1;
 }
 
+static int hashes_override_iterations (hashcat_ctx_t *hashcat_ctx, hash_t *hashes_buf, const u32 hashes_cnt)
+{
+  const char *value = getenv ("HASHCAT_ITER_OVERRIDE");
+
+  if (value == NULL) return 0;
+
+  u64 iterations = 0;
+
+  for (u32 i = 0; value[i] != 0; i++)
+  {
+    if ((value[i] < '0') || (value[i] > '9'))
+    {
+      event_log_error (hashcat_ctx, "HASHCAT_ITER_OVERRIDE must be an integer from 0 to 4294967295.");
+
+      return -1;
+    }
+
+    iterations = iterations * 10 + (value[i] - '0');
+
+    if (iterations > 0xffffffffULL)
+    {
+      event_log_error (hashcat_ctx, "HASHCAT_ITER_OVERRIDE must be an integer from 0 to 4294967295.");
+
+      return -1;
+    }
+  }
+
+  if (value[0] == 0)
+  {
+    event_log_error (hashcat_ctx, "HASHCAT_ITER_OVERRIDE must be an integer from 0 to 4294967295.");
+
+    return -1;
+  }
+
+  event_log_warning (hashcat_ctx, "HASHCAT_ITER_OVERRIDE=%u: test-only iteration override requested.", (u32) iterations);
+
+  const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
+
+  if (hashcat_ctx->user_options->remove == true)
+  {
+    event_log_error (hashcat_ctx, "HASHCAT_ITER_OVERRIDE cannot be used with --remove.");
+
+    return -1;
+  }
+
+  if ((hashconfig->opts_type & (OPTS_TYPE_ITERATION_OVERRIDE | OPTS_TYPE_SCRYPT_OVERRIDE)) == 0)
+  {
+    event_log_error (hashcat_ctx, "Hash mode %u does not support HASHCAT_ITER_OVERRIDE.", hashconfig->hash_mode);
+
+    return -1;
+  }
+
+  if (iterations == 0) return 0;
+
+  // Only loaded salts are changed. The startup self-test has its own salt.
+
+  for (u32 i = 0; i < hashes_cnt; i++)
+  {
+    salt_t *salt = hashes_buf[i].salt;
+
+    if ((hashconfig->opts_type & OPTS_TYPE_SCRYPT_OVERRIDE) != 0)
+    {
+      u32 n = 1024;
+
+      while (((u64) n * 2) <= iterations) n *= 2;
+
+      const u32 original_n = salt->scrypt_N;
+
+      if (n > original_n) n = original_n;
+
+      salt->scrypt_N = n;
+
+      if (salt->salt_iter  == original_n) salt->salt_iter  = n;
+      if (salt->salt_iter2 == original_n) salt->salt_iter2 = n;
+
+      continue;
+    }
+
+    if (salt->salt_iter  > iterations) salt->salt_iter  = (u32) iterations;
+    if (salt->salt_iter2 > iterations) salt->salt_iter2 = (u32) iterations;
+  }
+
+  return 0;
+}
+
+// The copy of a hash that OPTS_TYPE_HASH_COPY and --hash-copy keep for the potfile and the outfile.
+// hlfmt_hash () hands back a pointer into the line and a length, and in a passwd, shadow or pwdump
+// line the line goes on after the hash, so the copy is bounded by that length.
+
+static char *hash_copy_orig (const char *hash_buf, const int hash_len)
+{
+  char *orig = (char *) hcmalloc ((size_t) hash_len + 1);
+
+  if (orig == NULL) return NULL;
+
+  memcpy (orig, hash_buf, (size_t) hash_len);
+
+  orig[hash_len] = 0;
+
+  return orig;
+}
+
 int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
 {
   hashconfig_t          *hashconfig         = hashcat_ctx->hashconfig;
@@ -4234,7 +4429,7 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
 
           hcfree (hash_info_tmp->orighash);
 
-          hash_info_tmp->orighash = hcstrdup (hash_buf);
+          hash_info_tmp->orighash = hash_copy_orig (hash_buf, hash_len);
         }
 
         if (hashconfig->is_salted == true)
@@ -4486,7 +4681,7 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
               }
             }
 
-            hashes_cnt++;
+            if (parser_status == PARSER_OK) hashes_cnt++;
           }
           else
           {
@@ -4673,7 +4868,7 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
 
           hcfree (hash_info_tmp->orighash);
 
-          hash_info_tmp->orighash = hcstrdup (hash_buf);
+          hash_info_tmp->orighash = hash_copy_orig (hash_buf, hash_len);
         }
 
         if (hashconfig->is_salted == true)
@@ -5017,6 +5212,8 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
 
       if (module_ctx->module_hash_binary_parse != MODULE_DEFAULT)
       {
+        hashes->hashes_cnt = hashes_avail;
+
         const int hashes_parsed = module_ctx->module_hash_binary_parse (hashconfig, user_options, user_options_extra, hashes);
 
         if (hashes_parsed > 0)
@@ -5033,8 +5230,7 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
           // exactly as they came. The modes that take a hash rather than a container were unaffected,
           // which is why the option works for some of them and not others.
           //
-          // A hash the hook rejects is reported and kept, which is what the hash given on the command
-          // line does a few lines below.
+          // A hash the hook rejects is reported and kept.
           //
           // It is not dropped, because dropping means closing the gap and the entries cannot simply be
           // moved. Entry i's digest points into a slab at digests_buf + i * dgst_size, and
@@ -5111,6 +5307,8 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
   }
 
   hashes->hashes_cnt = hashes_cnt;
+
+  if (hashes_override_iterations (hashcat_ctx, hashes_buf, hashes_cnt) == -1) return -1;
 
   if (hashes_cnt)
   {
@@ -5356,20 +5554,33 @@ static HC_THREAD_FUNC hashes_group_thread (void *p)
       salt_buf->digests_done   = 0;
       salt_buf->digests_offset = offsets[salt_idx];
 
-      if (hook_salt_size > 0)
-      {
-        memcpy (param->hook_salts_buf_new + ((u64) salt_idx * hook_salt_size), hashes_buf[i].hook_salt, hook_salt_size);
-      }
-
       hashes_buf[i].salt = salt_buf;
-
-      if (hook_salt_size > 0) hashes_buf[i].hook_salt = param->hook_salts_buf_new + ((u64) salt_idx * hook_salt_size);
     }
     else if (hashconfig->is_salted == true)
     {
       hashes_buf[i].salt = &salts_buf_new[salt_idx];
+    }
 
-      if (hook_salt_size > 0) hashes_buf[i].hook_salt = param->hook_salts_buf_new + ((u64) salt_idx * hook_salt_size);
+    if (hook_salt_size > 0)
+    {
+      if (hashconfig->opts_type & OPTS_TYPE_HOOK_SALT_PER_DIGEST)
+      {
+        // the slot stays with the digest, not the salt: digests that share a salt keep
+        // their own hook data
+
+        memcpy (param->hook_salts_buf_new + ((u64) i * hook_salt_size), hashes_buf[i].hook_salt, hook_salt_size);
+
+        hashes_buf[i].hook_salt = param->hook_salts_buf_new + ((u64) i * hook_salt_size);
+      }
+      else
+      {
+        if (i == offsets[salt_idx])
+        {
+          memcpy (param->hook_salts_buf_new + ((u64) salt_idx * hook_salt_size), hashes_buf[i].hook_salt, hook_salt_size);
+        }
+
+        hashes_buf[i].hook_salt = param->hook_salts_buf_new + ((u64) salt_idx * hook_salt_size);
+      }
     }
 
     if (param->digests_buf_new != NULL)
@@ -5766,6 +5977,104 @@ int hashes_init_stage3 (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
+// Where a kernel keeps password and salt in one buffer, a long salt leaves less room for the password
+// than hashconfig->pw_max says. What each salt leaves is worked out here, from the module's own count
+// of password and salt, so that the frontend can say how far the salts in this run lower the limit.
+
+static void hashes_combined_len (hashcat_ctx_t *hashcat_ctx)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const module_ctx_t         *module_ctx         = hashcat_ctx->module_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  hashes_t *hashes = hashcat_ctx->hashes;
+
+  if (hashconfig->combined_len_max == 0) return;
+  if (hashconfig->is_salted == false) return;
+
+  const u32 combined_len_max = hashconfig->combined_len_max;
+
+  const u32 pw_min = hashconfig->pw_min;
+  const u32 pw_max = hashconfig->pw_max;
+
+  if (pw_min > pw_max) return;
+
+  // what a password counts does not depend on the salt beside it
+
+  u32 *pw_counts = (u32 *) hccalloc (pw_max + 1, sizeof (u32));
+
+  for (u32 pw_len = pw_min; pw_len <= pw_max; pw_len++)
+  {
+    pw_counts[pw_len] = module_ctx->module_combined_len_pw (hashconfig, user_options, user_options_extra, pw_len);
+  }
+
+  u32 salts_cnt   = 0;
+  u32 salts_short = 0;
+
+  u32 salt_len_min = 0;
+  u32 salt_len_max = 0;
+  u32 pw_len_min   = 0;
+  u32 pw_len_max   = 0;
+
+  for (u32 salt_pos = 0; salt_pos < hashes->salts_cnt; salt_pos++)
+  {
+    if (hashes->salts_shown[salt_pos] == 1) continue;
+
+    const salt_t *salt = &hashes->salts_buf[salt_pos];
+
+    const void *esalt = NULL;
+
+    if (hashconfig->esalt_size > 0) esalt = &((const u8 *) hashes->esalts_buf)[salt->digests_offset * hashconfig->esalt_size];
+
+    const u32 salt_count = module_ctx->module_combined_len_salt (hashconfig, user_options, user_options_extra, salt, esalt);
+
+    // the longest password that still fits beside this salt, from the top, and 0 when none does
+
+    u32 pw_len_fit = 0;
+
+    for (u32 i = 0; i <= (pw_max - pw_min); i++)
+    {
+      const u32 pw_len = pw_max - i;
+
+      if ((pw_counts[pw_len] + salt_count) > combined_len_max) continue;
+
+      pw_len_fit = pw_len;
+
+      break;
+    }
+
+    // the range reported is what the salt takes of the shared buffer as the module counts it, which
+    // is not always salt_len
+
+    if (salts_cnt == 0)
+    {
+      salt_len_min = salt_count;
+      salt_len_max = salt_count;
+      pw_len_min   = pw_len_fit;
+      pw_len_max   = pw_len_fit;
+    }
+
+    salt_len_min = MIN (salt_len_min, salt_count);
+    salt_len_max = MAX (salt_len_max, salt_count);
+    pw_len_min   = MIN (pw_len_min,   pw_len_fit);
+    pw_len_max   = MAX (pw_len_max,   pw_len_fit);
+
+    salts_cnt++;
+
+    if (pw_len_fit < pw_max) salts_short++;
+  }
+
+  hcfree (pw_counts);
+
+  hashes->combined_salts_cnt    = salts_cnt;
+  hashes->combined_salts_short  = salts_short;
+  hashes->combined_salt_len_min = salt_len_min;
+  hashes->combined_salt_len_max = salt_len_max;
+  hashes->combined_pw_len_min   = pw_len_min;
+  hashes->combined_pw_len_max   = pw_len_max;
+}
+
 int hashes_init_stage4 (hashcat_ctx_t *hashcat_ctx)
 {
   hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
@@ -5832,15 +6141,27 @@ int hashes_init_stage4 (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
-  // test iteration count in association attack
+  // An association attack launches every salt at once, with the loops of the first one. Its kernels
+  // take each work item's own salt, but the host runs every loop and repeat as salt 0 asks, so a hash
+  // with other counts would never crack.
 
   if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
   {
-    salt_t *salts_buf = hashes->salts_buf;
+    const salt_t *salts_buf = hashes->salts_buf;
 
     for (u32 salt_idx = 1; salt_idx < hashes->salts_cnt; salt_idx++)
     {
-      if (salts_buf[salt_idx - 1].salt_iter != salts_buf[salt_idx].salt_iter)
+      const salt_t *prev = &salts_buf[salt_idx - 1];
+      const salt_t *salt = &salts_buf[salt_idx];
+
+      bool mixed = false;
+
+      if (prev->salt_iter    != salt->salt_iter)    mixed = true;
+      if (prev->salt_iter2   != salt->salt_iter2)   mixed = true;
+      if (prev->salt_iter3   != salt->salt_iter3)   mixed = true;
+      if (prev->salt_repeats != salt->salt_repeats) mixed = true;
+
+      if (mixed == true)
       {
         event_log_error (hashcat_ctx, "Mixed iteration counts are not supported in association attack-mode.");
 
@@ -5874,6 +6195,8 @@ int hashes_init_stage4 (hashcat_ctx_t *hashcat_ctx)
   u8 *tmp_buf = (u8 *) hcmalloc (HCBUFSIZ_LARGE);
 
   hashes->tmp_buf = tmp_buf;
+
+  hashes_combined_len (hashcat_ctx);
 
   // brain session
 
@@ -6242,6 +6565,10 @@ int hashes_init_zerohash (hashcat_ctx_t *hashcat_ctx)
 
     if (rc == 0)
     {
+      // the potfile already cracked this hash, keep its pw_buf and do not count it twice
+
+      if (next->cracked_pot == 1) continue;
+
       next->pw_buf = (char *) hcmalloc (1);
       next->pw_len = 0;
 

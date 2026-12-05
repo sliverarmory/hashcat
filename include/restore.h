@@ -24,13 +24,24 @@
 // failure it would let through is silent.
 
 #define RESTORE_VERSION_MIN 720
-#define RESTORE_VERSION_CUR 720
+
+// 810 keeps the high half of a position past 2^64 in the argv slot, see restore_data_t. A 720 file
+// has no high half, which is right for every position it can hold, so the minimum stays.
+
+// 820 adds the working directory at its full length at the end of the file. The fixed field in
+// the header is 256 bytes, which a deep enough directory does not fit into.
+
+#define RESTORE_VERSION_CUR  820
+#define RESTORE_VERSION_WIDE 810
+#define RESTORE_VERSION_CWD  820
+
+void restore_keep_earlier (hashcat_ctx_t *hashcat_ctx);
 
 int cycle_restore (hashcat_ctx_t *hashcat_ctx);
 
 void unlink_restore (hashcat_ctx_t *hashcat_ctx);
 
-int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv);
+int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv, const char *install_folder, const char *shared_folder);
 
 void restore_ctx_destroy (hashcat_ctx_t *hashcat_ctx);
 

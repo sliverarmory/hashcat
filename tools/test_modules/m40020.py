@@ -8,7 +8,7 @@
 import base64
 import hashlib
 
-from lib.test_helpers import split_hash_word
+from lib.test_helpers import split_hash_word, test_iteration_parameters
 
 # Drupal 7: 2^cost rounds of sha512 over the running digest and the password, from sha512(salt.pass),
 # then the phpass base64 of the digest cut to 43 characters, behind $S$ and the cost character.
@@ -45,8 +45,21 @@ def encode64(raw):
   return out
 
 
-def module_constraints():
-  return [[0, 256], [8, 8], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [8, 8],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

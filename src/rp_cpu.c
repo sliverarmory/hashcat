@@ -10,7 +10,9 @@
 #include "rp.h"
 #include "rp_cpu.h"
 
-#define NEXT_RULEPOS(rp)      if (++(rp) == rule_len) return (RULE_RC_SYNTAX_ERROR)
+// _old_apply_rule () reads the rule after its \xHH escapes are decoded, so it ends at rule_len_new
+
+#define NEXT_RULEPOS(rp)      if (++(rp) == rule_len_new) return (RULE_RC_SYNTAX_ERROR)
 #define NEXT_RPTOI(r,rp,up)   if (((up) = conv_pos ((r)[(rp)], pos_mem)) == -1) return (RULE_RC_SYNTAX_ERROR)
 
 static int conv_pos (const u8 c, const int pos_mem)
@@ -63,31 +65,22 @@ static void MANGLE_SHIFT_CASE (char *arr, const int pos)
 
 static int mangle_toggle_at_sep (char arr[RP_PASSWORD_SIZE], int arr_len, char c, int upos)
 {
-  int toggle_next = 0;
-  int occurrence  = 0;
+  int occurrence = 0;
 
   for (int pos = 0; pos < arr_len; pos++)
   {
-    if (arr[pos] == c)
-    {
-      if (occurrence == upos)
-      {
-        toggle_next = 1;
-      }
-      else
-      {
-        occurrence++;
-      }
+    if (arr[pos] != c) continue;
 
-      continue;
-    }
-
-    if (toggle_next == 1)
+    if (occurrence == upos)
     {
-      MANGLE_TOGGLE_AT (arr, pos);
+      // the byte right after occurrence N, also where that byte is X again, as on the device
+
+      if ((pos + 1) < arr_len) MANGLE_TOGGLE_AT (arr, pos + 1);
 
       break;
     }
+
+    occurrence++;
   }
 
   return arr_len;
@@ -372,6 +365,27 @@ static int mangle_replace (char arr[RP_PASSWORD_SIZE], int arr_len, char oldc, c
     if (arr[arr_pos] != oldc) continue;
 
     arr[arr_pos] = newc;
+  }
+
+  return arr_len;
+}
+
+static int mangle_replace_nth (char arr[RP_PASSWORD_SIZE], int arr_len, int occurrence, char oldc, char newc)
+{
+  int cnt = 0;
+
+  for (int arr_pos = 0; arr_pos < arr_len; arr_pos++)
+  {
+    if (arr[arr_pos] != oldc) continue;
+
+    if (cnt == occurrence)
+    {
+      arr[arr_pos] = newc;
+
+      break;
+    }
+
+    cnt++;
   }
 
   return arr_len;
@@ -757,17 +771,26 @@ static int mangle_title_sep_class_l (char arr[RP_PASSWORD_SIZE], int arr_len)
 
   for (int pos = 0; pos < arr_len; pos++)
   {
-    const int upper = upper_next;
-
-    upper_next = class_lower (arr[pos]);
-
-    MANGLE_LOWER_AT (arr, pos);
-
-    if (upper)
+    if (class_lower (arr[pos]))
     {
+      upper_next = 1;
+
+      continue;
+    }
+
+    if (upper_next)
+    {
+      upper_next = 0;
+
       MANGLE_UPPER_AT (arr, pos);
     }
+    else
+    {
+      MANGLE_LOWER_AT (arr, pos);
+    }
   }
+
+  MANGLE_UPPER_AT (arr, 0);
 
   return arr_len;
 }
@@ -778,17 +801,26 @@ static int mangle_title_sep_class_u (char arr[RP_PASSWORD_SIZE], int arr_len)
 
   for (int pos = 0; pos < arr_len; pos++)
   {
-    const int upper = upper_next;
-
-    upper_next = class_upper (arr[pos]);
-
-    MANGLE_LOWER_AT (arr, pos);
-
-    if (upper)
+    if (class_upper (arr[pos]))
     {
+      upper_next = 1;
+
+      continue;
+    }
+
+    if (upper_next)
+    {
+      upper_next = 0;
+
       MANGLE_UPPER_AT (arr, pos);
     }
+    else
+    {
+      MANGLE_LOWER_AT (arr, pos);
+    }
   }
+
+  MANGLE_UPPER_AT (arr, 0);
 
   return arr_len;
 }
@@ -829,17 +861,26 @@ static int mangle_title_sep_class_lh (char arr[RP_PASSWORD_SIZE], int arr_len)
 
   for (int pos = 0; pos < arr_len; pos++)
   {
-    const int upper = upper_next;
-
-    upper_next = class_lower_hex (arr[pos]);
-
-    MANGLE_LOWER_AT (arr, pos);
-
-    if (upper)
+    if (class_lower_hex (arr[pos]))
     {
+      upper_next = 1;
+
+      continue;
+    }
+
+    if (upper_next)
+    {
+      upper_next = 0;
+
       MANGLE_UPPER_AT (arr, pos);
     }
+    else
+    {
+      MANGLE_LOWER_AT (arr, pos);
+    }
   }
+
+  MANGLE_UPPER_AT (arr, 0);
 
   return arr_len;
 }
@@ -850,17 +891,26 @@ static int mangle_title_sep_class_uh (char arr[RP_PASSWORD_SIZE], int arr_len)
 
   for (int pos = 0; pos < arr_len; pos++)
   {
-    const int upper = upper_next;
-
-    upper_next = class_upper_hex (arr[pos]);
-
-    MANGLE_LOWER_AT (arr, pos);
-
-    if (upper)
+    if (class_upper_hex (arr[pos]))
     {
+      upper_next = 1;
+
+      continue;
+    }
+
+    if (upper_next)
+    {
+      upper_next = 0;
+
       MANGLE_UPPER_AT (arr, pos);
     }
+    else
+    {
+      MANGLE_LOWER_AT (arr, pos);
+    }
   }
+
+  MANGLE_UPPER_AT (arr, 0);
 
   return arr_len;
 }
@@ -1287,7 +1337,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
           // the same expansion cpu_rule_to_kernel_rule () compiles, so this reference and the
           // device run the identical sequence of byte operations
 
-          const u32 mb = rule_utf8_len (rule_new, rule_len, rule_pos);
+          const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           for (u32 i = 0; i < mb; i++)
           {
@@ -1301,7 +1351,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
       case RULE_OP_MANGLE_PREPEND:
         NEXT_RULEPOS (rule_pos);
         {
-          const u32 mb = rule_utf8_len (rule_new, rule_len, rule_pos);
+          const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           // backwards, so the character comes out forwards
 
@@ -1344,12 +1394,63 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         out_len = mangle_omit (out, out_len, upos, ulen);
         break;
 
+      case RULE_OP_MANGLE_INSERT_STRING:
+        {
+          // AN"STR": the character after N opens the string and its next occurrence closes it,
+          // after \xHH is decoded. cpu_rule_to_kernel_rule () compiles the same string into one
+          // append, prepend or insert per byte, and this runs those in the same order, so the host
+          // and the device also agree where the length limit cuts.
+
+          if ((rule_pos + 2) >= rule_len_new) return (RULE_RC_SYNTAX_ERROR);
+
+          const bool at_end = (rule_new[rule_pos + 1] == 'z');
+
+          upos = (at_end == true) ? 0 : conv_ctoi (rule_new[rule_pos + 1]);
+
+          if (upos == -1) return (RULE_RC_SYNTAX_ERROR);
+
+          const char quote = rule_new[rule_pos + 2];
+
+          const int str_pos = rule_pos + 3;
+
+          int str_end = str_pos;
+
+          while ((str_end < rule_len_new) && (rule_new[str_end] != quote)) str_end++;
+
+          if (str_end == rule_len_new) return (RULE_RC_SYNTAX_ERROR);
+
+          const int str_len = str_end - str_pos;
+
+          // positions above 35 have no character to write them back with
+
+          if ((at_end == false) && (str_len > 0) && ((upos + str_len - 1) > 35)) return (RULE_RC_SYNTAX_ERROR);
+
+          for (int i = 0; i < str_len; i++)
+          {
+            if (at_end == true)
+            {
+              out_len = mangle_append (out, out_len, rule_new[str_pos + i]);
+            }
+            else if (upos == 0)
+            {
+              out_len = mangle_prepend (out, out_len, rule_new[str_end - 1 - i]);
+            }
+            else
+            {
+              out_len = mangle_insert (out, out_len, upos + i, rule_new[str_pos + i]);
+            }
+          }
+
+          rule_pos = str_end;
+        }
+        break;
+
       case RULE_OP_MANGLE_INSERT:
         NEXT_RULEPOS (rule_pos);
         NEXT_RPTOI (rule_new, rule_pos, upos);
         NEXT_RULEPOS (rule_pos);
         {
-          const u32 mb = rule_utf8_len (rule_new, rule_len, rule_pos);
+          const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           for (u32 i = 0; i < mb; i++)
           {
@@ -1365,7 +1466,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         NEXT_RPTOI (rule_new, rule_pos, upos);
         NEXT_RULEPOS (rule_pos);
         {
-          const u32 mb = rule_utf8_len (rule_new, rule_len, rule_pos);
+          const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           for (u32 i = 0; i < mb; i++)
           {
@@ -1381,7 +1482,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         NEXT_RPTOI (rule_new, rule_pos, upos);
         NEXT_RULEPOS (rule_pos);
         {
-          const u32 mb = rule_utf8_len (rule_new, rule_len, rule_pos);
+          const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           for (u32 i = 0; i < mb; i++)
           {
@@ -1402,6 +1503,14 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         NEXT_RULEPOS (rule_pos);
         NEXT_RULEPOS (rule_pos);
         out_len = mangle_replace (out, out_len, rule_new[rule_pos - 1], rule_new[rule_pos]);
+        break;
+
+      case RULE_OP_MANGLE_REPLACE_NTH:
+        NEXT_RULEPOS (rule_pos);
+        NEXT_RPTOI (rule_new, rule_pos, upos);
+        NEXT_RULEPOS (rule_pos);
+        NEXT_RULEPOS (rule_pos);
+        out_len = mangle_replace_nth (out, out_len, upos, rule_new[rule_pos - 1], rule_new[rule_pos]);
         break;
 
       case RULE_OP_MANGLE_PURGECHAR:

@@ -9,7 +9,7 @@ import hashlib
 
 from Crypto.Cipher import AES
 
-from lib.test_helpers import kernel_charset, random_bytes, random_number, utf16le
+from lib.test_helpers import kernel_charset, random_bytes, random_number, utf16le, runtime_iterations
 
 # BitLocker. The optimized kernels widen each password byte instead of decoding the UTF-8, and
 # module_01000.c documents that as deliberate, so the two kernel families disagree on a multi byte
@@ -24,8 +24,18 @@ MAC_LEN  = 16
 VMK_LEN  = 44  # note: MAC_LEN + VMK_LEN = 60
 
 
-def module_constraints():
-  return [[6, 256], [16, 16], [-1, -1], [-1, -1], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [6, 256],
+        'salt_length': [16, 16],
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+    'runtime': {'limit': 1024},
+  }
 
 
 def bitlocker_kdf(initial_hash, salt):
@@ -36,7 +46,7 @@ def bitlocker_kdf(initial_hash, salt):
   buf[32:64] = initial_hash
   buf[64:80] = salt
 
-  for i in range(0x100000):
+  for i in range(runtime_iterations(ITER)):
     buf[80:88] = i.to_bytes(8, "little")
 
     buf[0:32] = hashlib.sha256(buf).digest()

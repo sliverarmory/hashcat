@@ -5,6 +5,7 @@
 ## License.....: MIT
 ##
 
+from Crypto.Hash import MD4
 from lib import netntlmv2
 from lib.test_helpers import pack_hex
 
@@ -12,8 +13,22 @@ from lib.test_helpers import pack_hex
 # packed the hex twice, once itself and once in generate; the python one packs it once.
 
 
-def module_constraints():
-  return [[32, 32], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
+
+def module_get_random_password(word):
+  return MD4.new(word.decode("latin-1").encode("utf-16-le")).hexdigest().encode()
+
+
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [32, 32],
+        'salt_length': None,
+      },
+      'optimized': None,
+      'combined_length': None,
+    },
+  }
 
 
 def module_generate_hash(word, salt, iterations=None, domain=None, srv_ch=None, cli_ch=None):

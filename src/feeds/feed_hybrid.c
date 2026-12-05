@@ -76,10 +76,16 @@ typedef struct hybrid_thread
 
   // Where this thread is, and whether it has been put there yet. A chunk begins with a seek and is
   // read forward from it, so the walk below is what runs and the seek is rare.
+  //
+  // A position is a u128, but the walk does not keep one. It keeps the base word, the mask value and
+  // the ?q word that the position stands for, each a u64, so a step is u64 arithmetic and only placing
+  // the thread works in 128 bits. seek_pos is where the last seek asked for, until the next read
+  // places the thread there.
 
   bool placed;
-  u64  pos;
+  u128 seek_pos;
 
+  u64  base_idx;
   u64  mask_pos;
   u64  word_idx;
 
@@ -95,7 +101,31 @@ typedef struct hybrid_thread
   u8   word_buf[PW_MAX];
   u32  word_len;
 
+  // Where an error message writes the position it names. A buffer on the stack of thread_next () would
+  // make the stack protector guard every call of it, and it runs once per candidate.
+
+  char pos_buf[U128_DEC_SIZE];
+
 } hybrid_thread_t;
+
+// Every count the feed keeps is a u64, so on a 64-bit host the product of two of them is exact in a
+// u128. The keyspace and the divisor that splits a position are both such products. On a 32-bit host
+// a u128 is a u64, and there either can pass it.
+//
+// A plain product would wrap to a smaller count. That splits a position past the wrapped divisor into
+// the wrong base word, and divides by zero where the divisor wraps to 0. So the divisor saturates
+// instead. A position below the saturated value divides exactly as it would by the true count,
+// because the true count is larger than any such position. The keyspace is refused instead where it
+// does not fit, see global_keyspace_u128 ().
+
+static u128 hybrid_mul (const u128 a, const u128 b)
+{
+  if (overflow_check_u128_mul (a, b) == true) return U128_MAX;
+
+  const u128 r = a * b;
+
+  return r;
+}
 
 // One rule over one word, which is what pw_transform_apply () does for the producers inside the
 // core. Spelled out here because a plugin cannot reach that one, and kept to the same two calls so
@@ -154,28 +184,32 @@ static bool hybrid_base_fetch (hybrid_global_t *hybrid_global, generic_thread_ct
 // Put the thread at a position. Everything it needs is a function of that position, so this is three
 // divisions and two seeks, and it happens once per chunk rather than once per candidate.
 
-static bool hybrid_place (hybrid_global_t *hybrid_global, generic_thread_ctx_t *thread_ctx, hybrid_thread_t *hybrid_thread, const u64 pos)
+static bool hybrid_place (hybrid_global_t *hybrid_global, generic_thread_ctx_t *thread_ctx, hybrid_thread_t *hybrid_thread, const u128 pos)
 {
-  const u64 mask_cnt = mask_feed_keyspace (&hybrid_global->mask);
+  const u128 mask_cnt = mask_feed_keyspace (&hybrid_global->mask);
 
   if (mask_cnt == 0) return false;
 
-  const u64 combs = mask_cnt * hybrid_global->amp_cnt;
+  const u128 combs = hybrid_mul (mask_cnt, hybrid_global->amp_cnt);
 
-  const u64 base_idx = pos / combs;
-  const u64 comb_idx = pos % combs;
+  const u128 base_idx = pos / combs;
+  const u128 comb_idx = pos % combs;
 
-  hybrid_thread->mask_pos = comb_idx / hybrid_global->amp_cnt;
-  hybrid_thread->word_idx = comb_idx % hybrid_global->amp_cnt;
+  // comb_idx is below mask_cnt times amp_cnt, and the mask processor refuses a hybrid mask past 2^64,
+  // so the mask value and the ?q word fit a u64. A base word past the last one is the end of the round
+  // whatever its index, so it is held at base_cnt.
 
-  if (hybrid_base_fetch (hybrid_global, thread_ctx, hybrid_thread, base_idx) == false) return false;
+  hybrid_thread->base_idx = (base_idx >= hybrid_global->base_cnt) ? hybrid_global->base_cnt : u128_lo (base_idx);
+  hybrid_thread->mask_pos = u128_lo (comb_idx / hybrid_global->amp_cnt);
+  hybrid_thread->word_idx = u128_lo (comb_idx % hybrid_global->amp_cnt);
+
+  if (hybrid_base_fetch (hybrid_global, thread_ctx, hybrid_thread, hybrid_thread->base_idx) == false) return false;
 
   if (hybrid_global->has_q == true)
   {
     if (wordlist_seek (&hybrid_global->amp, thread_ctx, hybrid_thread->amp, hybrid_thread->word_idx) == false) return false;
   }
 
-  hybrid_thread->pos    = pos;
   hybrid_thread->placed = true;
 
   return true;
@@ -186,8 +220,6 @@ static bool hybrid_place (hybrid_global_t *hybrid_global, generic_thread_ctx_t *
 
 static bool hybrid_advance (hybrid_global_t *hybrid_global, generic_thread_ctx_t *thread_ctx, hybrid_thread_t *hybrid_thread)
 {
-  hybrid_thread->pos++;
-
   hybrid_thread->word_idx++;
 
   if (hybrid_thread->word_idx < hybrid_global->amp_cnt) return true;
@@ -212,9 +244,9 @@ static bool hybrid_advance (hybrid_global_t *hybrid_global, generic_thread_ctx_t
   // forward from where the last one left off rather than seeked to, which is what makes a base word
   // cheap.
 
-  const u64 base_idx = hybrid_thread->pos / (mask_feed_keyspace (&hybrid_global->mask) * hybrid_global->amp_cnt);
+  hybrid_thread->base_idx++;
 
-  if (hybrid_base_fetch (hybrid_global, thread_ctx, hybrid_thread, base_idx) == false) return false;
+  if (hybrid_base_fetch (hybrid_global, thread_ctx, hybrid_thread, hybrid_thread->base_idx) == false) return false;
 
   return true;
 }
@@ -264,6 +296,11 @@ bool global_init (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
   if (hybrid_global->has_q == true)
   {
     if (wordlist_init (global_ctx, &hybrid_global->amp, hashcat_ctx, base_to, global_ctx->workc) == false) return false;
+
+    // Each wordlist_init () names the status line after its own first source. The base is what names
+    // this attack, the way it does without a ?q, so its name goes back over the ?q wordlist's.
+
+    snprintf (global_ctx->guess_base, sizeof (global_ctx->guess_base), "%s", hybrid_global->base.sources[0].path);
   }
 
   // What the status line calls this attack. The mask says more than the feed's name does, and the
@@ -300,14 +337,14 @@ void global_term (generic_global_ctx_t *global_ctx, MAYBE_UNUSED generic_thread_
 // this runs before the first round, so the mask is the factor straight_ctx_update_loop () supplies
 // afterwards and the product of the two is the run's base.
 
-u64 global_keyspace (generic_global_ctx_t *global_ctx, generic_thread_ctx_t **thread_ctx, hashcat_ctx_t *hashcat_ctx)
+u128 global_keyspace_u128 (generic_global_ctx_t *global_ctx, generic_thread_ctx_t **thread_ctx, hashcat_ctx_t *hashcat_ctx)
 {
   hybrid_global_t *hybrid_global = global_ctx->gbldata;
 
   hybrid_global->base_cnt = wordlist_keyspace (global_ctx, thread_ctx[0], hashcat_ctx, &hybrid_global->base);
 
-  if (hybrid_global->base_cnt == GENERIC_KEYSPACE_ERROR)   return GENERIC_KEYSPACE_ERROR;
-  if (hybrid_global->base_cnt == GENERIC_KEYSPACE_UNKNOWN) return GENERIC_KEYSPACE_UNKNOWN;
+  if (hybrid_global->base_cnt == GENERIC_KEYSPACE_ERROR)   return GENERIC_KEYSPACE_ERROR_U128;
+  if (hybrid_global->base_cnt == GENERIC_KEYSPACE_UNKNOWN) return GENERIC_KEYSPACE_UNKNOWN_U128;
 
   hybrid_global->amp_cnt = 1;
 
@@ -315,20 +352,40 @@ u64 global_keyspace (generic_global_ctx_t *global_ctx, generic_thread_ctx_t **th
   {
     hybrid_global->amp_cnt = wordlist_keyspace (global_ctx, thread_ctx[0], hashcat_ctx, &hybrid_global->amp);
 
-    if (hybrid_global->amp_cnt == GENERIC_KEYSPACE_ERROR)   return GENERIC_KEYSPACE_ERROR;
-    if (hybrid_global->amp_cnt == GENERIC_KEYSPACE_UNKNOWN) return GENERIC_KEYSPACE_UNKNOWN;
+    if (hybrid_global->amp_cnt == GENERIC_KEYSPACE_ERROR)   return GENERIC_KEYSPACE_ERROR_U128;
+    if (hybrid_global->amp_cnt == GENERIC_KEYSPACE_UNKNOWN) return GENERIC_KEYSPACE_UNKNOWN_U128;
 
     if (hybrid_global->amp_cnt == 0)
     {
       error_set (global_ctx, "the ?q wordlist holds no words.");
 
-      return GENERIC_KEYSPACE_ERROR;
+      return GENERIC_KEYSPACE_ERROR_U128;
     }
   }
 
-  const u64 keyspace = hybrid_global->base_cnt * hybrid_global->amp_cnt;
+  // Each count above published where its own sources begin, in lines, and the ?q count replaced the
+  // base's table with its own. The table to keep is the base's, because the base is what a position
+  // names a source of, and in this keyspace one base line is worth a position per ?q word. The round's
+  // mask is not in these units: it is the factor straight_ctx_update_loop () multiplies in, and
+  // status_get_base_word () divides it back out of a run position.
 
-  return keyspace;
+  wordlist_segments_publish (global_ctx, &hybrid_global->base, hybrid_global->amp_cnt);
+
+  // Two u64 counts always multiply into a u128 on a 64-bit host, below both of the values that mean
+  // unknown and error. On a 32-bit host a u128 is a u64, and a product that saturates or lands on one
+  // of those two is a keyspace this build cannot number. A count capped short of it would be walked
+  // without anything saying the rest was left out, so it is refused instead.
+
+  const u128 words = hybrid_mul (hybrid_global->base_cnt, hybrid_global->amp_cnt);
+
+  if (words >= GENERIC_KEYSPACE_ERROR_U128)
+  {
+    error_set (global_ctx, "the wordlists hold more candidates than a 32-bit build can count.");
+
+    return GENERIC_KEYSPACE_ERROR_U128;
+  }
+
+  return words;
 }
 
 bool thread_init (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_ctx)
@@ -399,15 +456,15 @@ int thread_next (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_
 
   if (hybrid_thread->placed == false)
   {
-    if (hybrid_place (hybrid_global, thread_ctx, hybrid_thread, hybrid_thread->pos) == false)
+    if (hybrid_place (hybrid_global, thread_ctx, hybrid_thread, hybrid_thread->seek_pos) == false)
     {
-      thread_error_set (thread_ctx, "cannot place the producer at offset %" PRIu64, hybrid_thread->pos);
+      thread_error_set (thread_ctx, "cannot place the producer at offset %s", u128_to_dec (hybrid_thread->pos_buf, hybrid_thread->seek_pos));
 
       return GENERIC_RC_ERROR;
     }
   }
 
-  const u64 mask_cnt = mask_feed_keyspace (&hybrid_global->mask);
+  const u128 mask_cnt = mask_feed_keyspace (&hybrid_global->mask);
 
   if (mask_cnt == 0)
   {
@@ -416,7 +473,9 @@ int thread_next (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_
     return GENERIC_RC_ERROR;
   }
 
-  if (hybrid_thread->pos >= (hybrid_global->base_cnt * mask_cnt * hybrid_global->amp_cnt)) return GENERIC_RC_EOF;
+  // The round ends where its base words do.
+
+  if (hybrid_thread->base_idx >= hybrid_global->base_cnt) return GENERIC_RC_EOF;
 
   bool usable = hybrid_thread->base_usable;
 
@@ -464,7 +523,7 @@ int thread_next (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_
 
   if (hybrid_advance (hybrid_global, thread_ctx, hybrid_thread) == false)
   {
-    thread_error_set (thread_ctx, "cannot advance the producer past offset %" PRIu64, hybrid_thread->pos);
+    thread_error_set (thread_ctx, "cannot advance the producer past base word %" PRIu64, hybrid_thread->base_idx);
 
     return GENERIC_RC_ERROR;
   }
@@ -472,15 +531,15 @@ int thread_next (generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_
   return out_len;
 }
 
-bool thread_seek (MAYBE_UNUSED generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_ctx, const u64 offset)
+bool thread_seek_u128 (MAYBE_UNUSED generic_global_ctx_t *global_ctx, generic_thread_ctx_t *thread_ctx, const u128 offset)
 {
   hybrid_thread_t *hybrid_thread = thread_ctx->thrdata;
 
   // Placed on the next read rather than here, because the mask this round walks is what a position
   // divides by and a seek can arrive before the round has sized it.
 
-  hybrid_thread->pos    = offset;
-  hybrid_thread->placed = false;
+  hybrid_thread->seek_pos = offset;
+  hybrid_thread->placed   = false;
 
   return true;
 }

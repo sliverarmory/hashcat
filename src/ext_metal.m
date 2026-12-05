@@ -1274,9 +1274,10 @@ static void hc_mtlCompilerGaveUp (void *hashcat_ctx, const char *func_name, cons
 // call when the timeout hits, so it touches only the objects it holds, and what it made belongs to
 // whichever of the two is done last: the caller when the build ends in time, the block otherwise.
 // With lookup the archive is asked and a miss is reported in place of a build. With add, Metal 3
-// puts the built pipeline into the archive.
+// puts the built pipeline into the archive. Without report a failed build prints nothing, for an
+// attempt that has another one after it.
 
-static int hc_mtlBuildRound (void *hashcat_ctx, mtl_device_id metal_device, mtl_function mtl_func, id pipeline_desc, mtl_compiler compiler, mtl_archive archive, const bool lookup, const bool add, const char *func_name, mtl_pipeline *pipeline, bool *missed, bool *added)
+static int hc_mtlBuildRound (void *hashcat_ctx, mtl_device_id metal_device, mtl_function mtl_func, id pipeline_desc, mtl_compiler compiler, mtl_archive archive, const bool lookup, const bool add, const bool report, const char *func_name, mtl_pipeline *pipeline, bool *missed, bool *added)
 {
   __block mtl_pipeline mtl_pipe    = nil;
   __block NSError     *build_error = nil;
@@ -1370,7 +1371,7 @@ static int hc_mtlBuildRound (void *hashcat_ctx, mtl_device_id metal_device, mtl_
 
   if (build_error != nil)
   {
-    event_log_error (hashcat_ctx, "%s(): failed to create '%s' pipeline, %s", __func__, func_name, [[build_error localizedDescription] UTF8String]);
+    if (report == true) event_log_error (hashcat_ctx, "%s(): failed to create '%s' pipeline, %s", __func__, func_name, [[build_error localizedDescription] UTF8String]);
 
     #if !__has_feature(objc_arc)
     [build_error release];
@@ -1383,6 +1384,183 @@ static int hc_mtlBuildRound (void *hashcat_ctx, mtl_device_id metal_device, mtl_
   *pipeline = mtl_pipe;
   *missed   = was_missed;
   *added    = was_added;
+
+  return 0;
+}
+
+static int hc_mtlCreateLibraryWithSource_inner (void *hashcat_ctx, void *device_param_ptr, mtl_device_id metal_device, const char *kernel_sources, const char *build_options_buf, const char *cpath, mtl_library *metal_library, const bool opt_size);
+
+// The file next to a program's cache file that names, one per line, the kernels of the program the
+// default level could not build. It is keyed by the cache file, so a change to the source or the
+// options leaves it behind.
+
+static char *hc_mtlOptSizeMarker (const char *cached_file)
+{
+  char *marker = NULL;
+
+  hc_asprintf (&marker, "%s.size", cached_file);
+
+  return marker;
+}
+
+char *hc_mtlOptSizeKernels (const char *cached_file, const bool cache_disable)
+{
+  if (cache_disable == true) return NULL;
+
+  char *marker = hc_mtlOptSizeMarker (cached_file);
+
+  FILE *fp = fopen (marker, "rb");
+
+  hcfree (marker);
+
+  if (fp == NULL) return NULL;
+
+  char buf[4096];
+
+  const size_t len = fread (buf, 1, sizeof (buf) - 1, fp);
+
+  fclose (fp);
+
+  buf[len] = 0;
+
+  // a newline in front, so that every name in the list reads "\n<name>\n"
+
+  char *kernels = NULL;
+
+  hc_asprintf (&kernels, "\n%s", buf);
+
+  return kernels;
+}
+
+static bool hc_mtlOptSizeListed (const hc_device_param_t *device_param, const int program, const char *func_name)
+{
+  if (device_param->metal_program_size_kernels[program] == NULL) return false;
+
+  char *needle = NULL;
+
+  hc_asprintf (&needle, "\n%s\n", func_name);
+
+  const bool listed = (strstr (device_param->metal_program_size_kernels[program], needle) != NULL);
+
+  hcfree (needle);
+
+  return listed;
+}
+
+static void hc_mtlOptSizeRemember (const hc_device_param_t *device_param, const int program, const char *func_name)
+{
+  if (device_param->metal_archive_file[program] == NULL) return;
+
+  char *marker = hc_mtlOptSizeMarker (device_param->metal_archive_file[program]);
+
+  FILE *fp = fopen (marker, "ab");
+
+  hcfree (marker);
+
+  if (fp == NULL) return;
+
+  fprintf (fp, "%s\n", func_name);
+
+  fclose (fp);
+}
+
+// The program's library at the size level, built on first use from the source and the options the
+// program keeps.
+
+static mtl_library hc_mtlOptSizeLibrary (void *hashcat_ctx, hc_device_param_t *device_param, mtl_device_id metal_device, const int program)
+{
+  if (device_param->metal_library_size[program] != nil) return device_param->metal_library_size[program];
+
+  const folder_config_t *folder_config = ((hashcat_ctx_t *) hashcat_ctx)->folder_config;
+
+  mtl_library metal_library = nil;
+
+  if (hc_mtlCreateLibraryWithSource_inner (hashcat_ctx, device_param, metal_device, device_param->metal_program_source[program], device_param->metal_program_options[program], folder_config->cpath_real, &metal_library, true) == -1) return nil;
+
+  device_param->metal_library_size[program] = metal_library;
+
+  return metal_library;
+}
+
+// One attempt at a kernel's pipeline from one library: 0 when it is built, -1 or -2 when the
+// compiler failed or timed out, -3 for anything a second attempt cannot change.
+
+static int hc_mtlCreateKernelFrom (void *hashcat_ctx, hc_device_param_t *device_param, mtl_device_id metal_device, mtl_library metal_library, const int program, const int slot, const char *func_name, NSString *f_name, const bool report, mtl_function *metal_function, mtl_pipeline *metal_pipeline, bool *pipeline_added)
+{
+  mtl_function mtl_func = [metal_library newFunctionWithName: f_name];
+
+  if (mtl_func == nil)
+  {
+    event_log_error (hashcat_ctx, "%s(): failed to create '%s' function", __func__, func_name);
+
+    return -3;
+  }
+
+  // The slot is kept with its program so that the flush can tell which pipelines of the program
+  // the archive to be written still lacks.
+
+  device_param->metal_function_program[slot]  = program;
+  device_param->metal_function_archived[slot] = false;
+
+  // Metal 4 builds the pipeline from a descriptor naming the function; the MTLFunction is made all
+  // the same, so the kernel slot holds the same thing on both paths.
+
+  id pipeline_desc = (device_param->use_metal4 == true) ? hc_mtl4_pipeline_desc (metal_library, f_name) : nil;
+
+  // An archive read from the cache is asked first, and answers nil for a pipeline it does not
+  // hold, which an archive from another OS build does for every pipeline. The program then goes
+  // back to a fresh archive, builds as a first run would, and the flush rewrites the file.
+
+  bool lookup = (device_param->metal_archive[program] != nil) && (device_param->metal_archive_write[program] == false);
+
+  mtl_pipeline mtl_pipe = nil;
+
+  bool added = false;
+
+  int rc = 0;
+
+  for (int round = 0; round < 2; round++)
+  {
+    const bool add = (lookup == false) && (device_param->metal_archive_write[program] == true);
+
+    mtl_compiler compiler = (device_param->metal_program_compiler[program] != nil) ? device_param->metal_program_compiler[program] : device_param->metal_compiler;
+
+    bool missed = false;
+
+    rc = hc_mtlBuildRound (hashcat_ctx, metal_device, mtl_func, pipeline_desc, compiler, device_param->metal_archive[program], lookup, add, report, func_name, &mtl_pipe, &missed, &added);
+
+    if ((rc != 0) || (missed == false)) break;
+
+    hc_mtlArchiveStale (hashcat_ctx, device_param, program);
+
+    lookup = false;
+  }
+
+  #if !__has_feature(objc_arc)
+  if (pipeline_desc != nil) [pipeline_desc release];
+  #endif
+
+  if ((rc == 0) && (mtl_pipe == nil))
+  {
+    if (report == true) event_log_error (hashcat_ctx, "%s(): failed to create '%s' pipeline", __func__, func_name);
+
+    rc = -1;
+  }
+
+  if (rc != 0)
+  {
+    // the function is handed out only together with its pipeline
+
+    #if !__has_feature(objc_arc)
+    [mtl_func release];
+    #endif
+
+    return rc;
+  }
+
+  *metal_function = mtl_func;
+  *metal_pipeline = mtl_pipe;
+  *pipeline_added = added;
 
   return 0;
 }
@@ -1427,61 +1605,51 @@ static int hc_mtlCreateKernel_inner (void *hashcat_ctx, void *device_param_ptr, 
     return -1;
   }
 
-  mtl_function mtl_func = [metal_library newFunctionWithName: f_name];
+  // A program its module asks to build at the size level is built there whole, see
+  // load_kernel_program (). Otherwise each kernel is built at the default level, and a kernel whose
+  // pipeline the compiler cannot build there gets a second attempt at the size level, so the first
+  // attempt stays quiet about its failure. A kernel that needed the size level is listed next to the
+  // cache file, and later runs build it there straight away. That way every run builds a kernel at
+  // the same level, and its pipeline in the archive stays the one the next run asks for.
+  //
+  // A timeout gets the second attempt as well. On a Radeon Pro W5700X the default level can end the
+  // same kernel in a compiler error on one run and run past the timeout on the next, while the size
+  // level builds it in seconds. The timed out build goes on in the background and may still add its
+  // pipeline to the program's archive, so the archive is dropped first and this run writes none.
 
-  if (mtl_func == nil)
-  {
-    event_log_error (hashcat_ctx, "%s(): failed to create '%s' function", __func__, func_name);
+  const bool can_fall_back = (device_param->metal_program_opt_size[program] == false) && (device_param->metal_program_source[program] != NULL);
 
-    return -1;
-  }
-
-  // The slot is kept with its program so that the flush can tell which pipelines of the program
-  // the archive to be written still lacks.
-
-  device_param->metal_function_program[slot]  = program;
-  device_param->metal_function_archived[slot] = false;
-
-  // Metal 4 builds the pipeline from a descriptor naming the function; the MTLFunction is made all
-  // the same, so the kernel slot holds the same thing on both paths.
-
-  id pipeline_desc = (device_param->use_metal4 == true) ? hc_mtl4_pipeline_desc (metal_library, f_name) : nil;
-
-  // An archive read from the cache is asked first, and answers nil for a pipeline it does not
-  // hold, which an archive from another OS build does for every pipeline. The program then goes
-  // back to a fresh archive, builds as a first run would, and the flush rewrites the file.
-
-  bool lookup = (device_param->metal_archive[program] != nil) && (device_param->metal_archive_write[program] == false);
-
+  mtl_function mtl_func = nil;
   mtl_pipeline mtl_pipe = nil;
 
   bool added = false;
 
-  int rc = 0;
+  int rc = -1;
 
-  for (int round = 0; round < 2; round++)
+  if ((can_fall_back == true) && (hc_mtlOptSizeListed (device_param, program, func_name) == true))
   {
-    const bool add = (lookup == false) && (device_param->metal_archive_write[program] == true);
+    mtl_library library_size = hc_mtlOptSizeLibrary (hashcat_ctx, device_param, metal_device, program);
 
-    mtl_compiler compiler = (device_param->metal_program_compiler[program] != nil) ? device_param->metal_program_compiler[program] : device_param->metal_compiler;
-
-    bool missed = false;
-
-    rc = hc_mtlBuildRound (hashcat_ctx, metal_device, mtl_func, pipeline_desc, compiler, device_param->metal_archive[program], lookup, add, func_name, &mtl_pipe, &missed, &added);
-
-    if ((rc != 0) || (missed == false)) break;
-
-    hc_mtlArchiveStale (hashcat_ctx, device_param, program);
-
-    lookup = false;
+    if (library_size != nil) rc = hc_mtlCreateKernelFrom (hashcat_ctx, device_param, metal_device, library_size, program, slot, func_name, f_name, true, &mtl_func, &mtl_pipe, &added);
   }
+  else
+  {
+    rc = hc_mtlCreateKernelFrom (hashcat_ctx, device_param, metal_device, metal_library, program, slot, func_name, f_name, (can_fall_back == false), &mtl_func, &mtl_pipe, &added);
 
-  #if !__has_feature(objc_arc)
-  if (pipeline_desc != nil) [pipeline_desc release];
+    if ((rc == -2) && (can_fall_back == true) && (device_param->metal_archive_write[program] == true)) hc_mtlArchiveAbandon (hashcat_ctx, device_param, program, func_name);
 
-  // the function is handed out only together with its pipeline
-  if ((rc != 0) || (mtl_pipe == nil)) [mtl_func release];
-  #endif
+    if (((rc == -1) || (rc == -2)) && (can_fall_back == true))
+    {
+      mtl_library library_size = hc_mtlOptSizeLibrary (hashcat_ctx, device_param, metal_device, program);
+
+      if (library_size != nil)
+      {
+        rc = hc_mtlCreateKernelFrom (hashcat_ctx, device_param, metal_device, library_size, program, slot, func_name, f_name, true, &mtl_func, &mtl_pipe, &added);
+
+        if (rc == 0) hc_mtlOptSizeRemember (device_param, program, func_name);
+      }
+    }
+  }
 
   if (rc == -2)
   {
@@ -1499,12 +1667,7 @@ static int hc_mtlCreateKernel_inner (void *hashcat_ctx, void *device_param_ptr, 
     return -1;
   }
 
-  if (mtl_pipe == nil)
-  {
-    event_log_error (hashcat_ctx, "%s(): failed to create '%s' pipeline", __func__, func_name);
-
-    return -1;
-  }
+  if (rc != 0) return -1;
 
   // A pipeline built through the program's compiler is in its serializer on Metal 4; on Metal 3 it
   // is in the archive only if the add went through, and a refusal ends the writing of the archive.
@@ -1994,12 +2157,10 @@ static int hc_mtlMemcpyDtoD_inner (void *hashcat_ctx, void *device_param_ptr, mt
 
   [blit_encoder copyFromBuffer: mem_src.buf_ptr sourceOffset: mem_src_off toBuffer: mem_dst.buf_ptr destinationOffset: mem_dst_off size: size];
 
-  if (mem_dst.buf_mode == MTL_STORAGE_MODE_MANAGED)
-  {
-    // synchronize needed with MANAGED only
-
-    [blit_encoder synchronizeResource: mem_dst.buf_ptr];
-  }
+  // A Managed destination is not synchronized here. synchronizeResource: brings the whole buffer back
+  // to the host, not the range written, and the pws buffers this copy fills are sized for the largest
+  // launch. hc_mtlMemcpyDtoH synchronizes a Managed buffer before it reads from one, and nothing else
+  // reads the host copy.
 
   // finish encoding and start the data transfer
 
@@ -2842,13 +3003,601 @@ int hc_mtlEncodeComputeCommand_abort (void *hashcat_ctx, void *device_param_ptr,
   }
 }
 
-static int hc_mtlCreateLibraryWithSource_inner (void *hashcat_ctx, void *device_param_ptr, mtl_device_id metal_device, const char *kernel_sources, const char *build_options_buf, const char *cpath, mtl_library *metal_library)
+// Apple's runtime compiler opens the files a kernel includes itself, through the absolute path in
+// INCLUDE_PATH. On macOS 27 (Metal 383) it only opens files below the directory of the executable
+// that asks for the build: an #include of any other file that exists fails with "file not found".
+// A build tree, with OpenCL/ next to the hashcat binary, still works, but an installed hashcat, with
+// the kernels in share/hashcat/OpenCL and the binary in bin/, builds no kernel at all (#5072). The
+// includes are therefore resolved here, in hashcat's process, and the compiler is handed one source
+// that includes nothing but the compiler's own headers, such as <metal_stdlib>. Where the compiler
+// still reads the files, it gets the same text it would have read, so the result is the same there.
+//
+// A kernel names a file in one of three ways: M2S(INCLUDE_PATH/inc_x) from a kernel, "inc_x" from
+// one header to another, and a macro defined as M2S(INCLUDE_PATH/inc_x) further up, such as
+// COMPARE_M. Each is replaced by the contents of the file, framed in #line, so that a build error
+// still names the file and the line it is in. An #include in a block the preprocessor skips takes
+// its closing #line with it, so the line count is given again after each #else, #elif and #endif as
+// well, which is what clang's -frewrite-includes does for the same reason.
+//
+// A file is expanded wherever it is included, since its include guard decides what it adds there,
+// but not inside its own expansion: the guard would leave it empty there anyway, and the expansion
+// would not end. An #include in a comment or on a line that a backslash splices with another is
+// left alone, and so is an include in angle brackets, a name that is not a plain file name, a macro
+// defined as two different files, and a file that cannot be read or holds a NUL byte, so that the
+// compiler reports those as before.
+
+#define MTL_INCLUDE_DEPTH_MAX  32
+#define MTL_INCLUDE_MACROS_MAX 64
+#define MTL_INCLUDE_NAME_LEN   256
+
+typedef struct mtl_include
+{
+  const char *include_path;
+
+  char  *buf;
+  size_t len;
+  size_t sz;
+
+  char *macro_name[MTL_INCLUDE_MACROS_MAX];
+  char *macro_file[MTL_INCLUDE_MACROS_MAX];
+  int   macro_cnt;
+
+  const char *stack[MTL_INCLUDE_DEPTH_MAX];
+  int         depth;
+
+} mtl_include_t;
+
+static int hc_mtlIncludeAppend (mtl_include_t *inc, const char *s, const size_t n)
+{
+  if ((inc->len + n + 1) > inc->sz)
+  {
+    const size_t add = (inc->sz > (n + 1)) ? inc->sz : (n + 1);
+
+    char *buf = (char *) hcrealloc (inc->buf, inc->sz, add);
+
+    if (buf == NULL) return -1;
+
+    inc->buf = buf;
+    inc->sz += add;
+  }
+
+  memcpy (inc->buf + inc->len, s, n);
+
+  inc->len += n;
+
+  inc->buf[inc->len] = 0;
+
+  return 0;
+}
+
+static const char *hc_mtlIncludeSkipSpace (const char *p, const char *end)
+{
+  while ((p < end) && ((*p == ' ') || (*p == '\t') || (*p == '\r'))) p++;
+
+  return p;
+}
+
+static const char *hc_mtlIncludeWord (const char *p, const char *end, const char *word)
+{
+  const size_t word_len = strlen (word);
+
+  // p past end would turn the length left into a huge one
+
+  if ((p > end) || ((size_t) (end - p) < word_len)) return NULL;
+
+  if (memcmp (p, word, word_len) != 0) return NULL;
+
+  return p + word_len;
+}
+
+static const char *hc_mtlIncludeIdent (const char *p, const char *end, char *out, const size_t out_sz)
+{
+  size_t n = 0;
+
+  while ((p < end) && (isalnum ((unsigned char) *p) || (*p == '_')))
+  {
+    if ((n + 1) >= out_sz) return NULL;
+
+    out[n++] = *p++;
+  }
+
+  out[n] = 0;
+
+  if ((n == 0) || isdigit ((unsigned char) out[0])) return NULL;
+
+  return p;
+}
+
+// a plain file name in the kernel directory, nothing that reaches out of it
+
+static const char *hc_mtlIncludeFile (const char *p, const char *end, const char stop, char *out, const size_t out_sz)
+{
+  size_t n = 0;
+
+  while ((p < end) && (*p != stop))
+  {
+    const char c = *p;
+
+    if ((isalnum ((unsigned char) c) == 0) && (c != '_') && (c != '-') && (c != '.')) return NULL;
+
+    if ((n + 1) >= out_sz) return NULL;
+
+    out[n++] = *p++;
+  }
+
+  out[n] = 0;
+
+  if ((p == end) || (n == 0) || (out[0] == '.')) return NULL;
+
+  return p + 1;
+}
+
+// M2S(INCLUDE_PATH/name)
+
+static const char *hc_mtlIncludeM2S (const char *p, const char *end, char *out, const size_t out_sz)
+{
+  if ((p = hc_mtlIncludeWord (p, end, "M2S")) == NULL) return NULL;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  if ((p = hc_mtlIncludeWord (p, end, "(")) == NULL) return NULL;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  if ((p = hc_mtlIncludeWord (p, end, "INCLUDE_PATH")) == NULL) return NULL;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  if ((p = hc_mtlIncludeWord (p, end, "/")) == NULL) return NULL;
+
+  return hc_mtlIncludeFile (p, end, ')', out, out_sz);
+}
+
+// A name defined as two different files is not resolved at all: which of the two is in force can
+// depend on a condition only the preprocessor decides, so an #include of it is left to the compiler.
+
+static void hc_mtlIncludeDefine (mtl_include_t *inc, const char *name, const char *file)
+{
+  for (int i = 0; i < inc->macro_cnt; i++)
+  {
+    if (strcmp (inc->macro_name[i], name) != 0) continue;
+
+    if ((inc->macro_file[i] != NULL) && (strcmp (inc->macro_file[i], file) != 0))
+    {
+      hcfree (inc->macro_file[i]);
+
+      inc->macro_file[i] = NULL;
+    }
+
+    return;
+  }
+
+  if (inc->macro_cnt == MTL_INCLUDE_MACROS_MAX) return;
+
+  inc->macro_name[inc->macro_cnt] = hcstrdup (name);
+  inc->macro_file[inc->macro_cnt] = hcstrdup (file);
+
+  inc->macro_cnt++;
+}
+
+// Whether the line is an #include of a file in the kernel directory, and which. A #define of a name
+// as M2S(INCLUDE_PATH/name) is remembered on the way, for an #include of that name further down.
+
+static bool hc_mtlIncludeTarget (mtl_include_t *inc, const char *line, const char *end, char *file, const size_t file_sz)
+{
+  const char *p = hc_mtlIncludeSkipSpace (line, end);
+
+  if ((p = hc_mtlIncludeWord (p, end, "#")) == NULL) return false;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  const char *q = NULL;
+
+  if ((q = hc_mtlIncludeWord (p, end, "define")) != NULL)
+  {
+    char name[MTL_INCLUDE_NAME_LEN];
+
+    q = hc_mtlIncludeSkipSpace (q, end);
+
+    if ((q = hc_mtlIncludeIdent (q, end, name, sizeof (name))) == NULL) return false;
+
+    q = hc_mtlIncludeSkipSpace (q, end);
+
+    if ((q = hc_mtlIncludeM2S (q, end, file, file_sz)) == NULL) return false;
+
+    if (hc_mtlIncludeSkipSpace (q, end) != end) return false;
+
+    hc_mtlIncludeDefine (inc, name, file);
+
+    return false;
+  }
+
+  if ((p = hc_mtlIncludeWord (p, end, "include")) == NULL) return false;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  if ((p < end) && (*p == '"'))
+  {
+    p = hc_mtlIncludeFile (p + 1, end, '"', file, file_sz);
+  }
+  else if ((q = hc_mtlIncludeM2S (p, end, file, file_sz)) != NULL)
+  {
+    p = q;
+  }
+  else
+  {
+    char name[MTL_INCLUDE_NAME_LEN];
+
+    p = hc_mtlIncludeIdent (p, end, name, sizeof (name));
+
+    if (p == NULL) return false;
+
+    int i;
+
+    for (i = 0; i < inc->macro_cnt; i++)
+    {
+      if (strcmp (inc->macro_name[i], name) == 0) break;
+    }
+
+    if (i == inc->macro_cnt) return false;
+
+    if (inc->macro_file[i] == NULL) return false;
+
+    if (strlen (inc->macro_file[i]) >= file_sz) return false;
+
+    strcpy (file, inc->macro_file[i]);
+  }
+
+  if (p == NULL) return false;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  if ((p != end) && (hc_mtlIncludeWord (p, end, "//") == NULL)) return false;
+
+  return true;
+}
+
+// Whether the line is an #else, #elif or #endif. The #line that follows an expanded file is skipped
+// with it when the #include is in a block the preprocessor skips, so the line count is given again
+// after each of these, where a skipped block ends.
+
+static bool hc_mtlIncludeEndsBlock (const char *line, const char *end)
+{
+  const char *p = hc_mtlIncludeSkipSpace (line, end);
+
+  if ((p = hc_mtlIncludeWord (p, end, "#")) == NULL) return false;
+
+  p = hc_mtlIncludeSkipSpace (p, end);
+
+  char name[MTL_INCLUDE_NAME_LEN];
+
+  if (hc_mtlIncludeIdent (p, end, name, sizeof (name)) == NULL) return false;
+
+  if (strcmp (name, "else")     == 0) return true;
+  if (strcmp (name, "elif")     == 0) return true;
+  if (strcmp (name, "elifdef")  == 0) return true;
+  if (strcmp (name, "elifndef") == 0) return true;
+  if (strcmp (name, "endif")    == 0) return true;
+
+  return false;
+}
+
+// Whether the line ends in a backslash, which splices the next line onto it: the next line then
+// continues this one and starts no directive of its own, and nothing can be put after this one
+// without being spliced onto it. Blanks after the backslash still splice, with a warning, in clang
+// and gcc alike.
+
+static bool hc_mtlIncludeSpliced (const char *line, const char *end)
+{
+  while ((end > line) && ((end[-1] == '\r') || (end[-1] == ' ') || (end[-1] == '\t'))) end--;
+
+  return (end > line) && (end[-1] == '\\');
+}
+
+// The comments a line leaves open for the next one: a block comment, or a line comment that a
+// backslash at its end carries on to the next line. Both come in as what the line before left open.
+
+static void hc_mtlIncludeComments (const char *p, const char *end, bool *block_comment, bool *line_comment)
+{
+  const bool spliced = hc_mtlIncludeSpliced (p, end);
+
+  if (*line_comment == true)
+  {
+    // the whole line belongs to the line comment of the line before it
+
+    *line_comment = spliced;
+
+    return;
+  }
+
+  char quote = 0;
+
+  while (p < end)
+  {
+    if (*block_comment == true)
+    {
+      if (((end - p) >= 2) && (p[0] == '*') && (p[1] == '/'))
+      {
+        *block_comment = false;
+
+        p += 2;
+      }
+      else
+      {
+        p++;
+      }
+    }
+    else if (quote != 0)
+    {
+      // an escape takes the character after it along, if the line has one, so that p never goes
+      // past end
+
+      if ((*p == '\\') && ((end - p) >= 2)) p++;
+      else if (*p == quote) quote = 0;
+
+      p++;
+    }
+    else if ((*p == '"') || (*p == '\''))
+    {
+      quote = *p++;
+    }
+    else if (((end - p) >= 2) && (p[0] == '/') && (p[1] == '/'))
+    {
+      *line_comment = spliced;
+
+      return;
+    }
+    else if (((end - p) >= 2) && (p[0] == '/') && (p[1] == '*'))
+    {
+      *block_comment = true;
+
+      p += 2;
+    }
+    else
+    {
+      p++;
+    }
+  }
+}
+
+static char *hc_mtlIncludeRead (const char *include_path, const char *file)
+{
+  char *path = NULL;
+
+  hc_asprintf (&path, "%s/%s", include_path, file);
+
+  FILE *fp = fopen (path, "rb");
+
+  hcfree (path);
+
+  if (fp == NULL) return NULL;
+
+  struct stat st;
+
+  if ((fstat (fileno (fp), &st) != 0) || (S_ISREG (st.st_mode) == 0))
+  {
+    fclose (fp);
+
+    return NULL;
+  }
+
+  const size_t len = (size_t) st.st_size;
+
+  char *buf = (char *) hcmalloc (len + 1);
+
+  if (buf == NULL)
+  {
+    fclose (fp);
+
+    return NULL;
+  }
+
+  const size_t num_read = fread (buf, 1, len, fp);
+
+  fclose (fp);
+
+  // a NUL byte would end the source there without a word, so such a file is left to the compiler
+
+  if ((num_read != len) || (memchr (buf, 0, len) != NULL))
+  {
+    hcfree (buf);
+
+    return NULL;
+  }
+
+  buf[len] = 0;
+
+  return buf;
+}
+
+static int hc_mtlIncludeExpand (void *hashcat_ctx, mtl_include_t *inc, const char *name, const char *source)
+{
+  if (inc->depth == MTL_INCLUDE_DEPTH_MAX)
+  {
+    event_log_error (hashcat_ctx, "%s(): includes nested deeper than %d at %s", __func__, MTL_INCLUDE_DEPTH_MAX, name);
+
+    return -1;
+  }
+
+  inc->stack[inc->depth++] = name;
+
+  bool block_comment = false;
+  bool line_comment  = false;
+
+  // whether the line before ended in a backslash
+
+  bool spliced = false;
+
+  // the line count only drifts once a file has been expanded into this one
+
+  bool expanded = false;
+
+  // a #line owed by an #else, #elif or #endif, given once the directive and any comment it opened
+  // have ended, so that it is neither spliced onto the directive nor put inside the comment
+
+  bool line_due = false;
+
+  u32 line_nr = 0;
+
+  const char *line = source;
+
+  while (*line != 0)
+  {
+    const char *eol  = strchr (line, '\n');
+    const char *next = (eol != NULL) ? eol + 1 : line + strlen (line);
+
+    if (eol == NULL) eol = next;
+
+    line_nr++;
+
+    char file[MTL_INCLUDE_NAME_LEN];
+
+    // A directive is only looked for on a line that starts a line of its own: not in a comment and
+    // not spliced onto the line before it. An #include is only resolved where the line is not
+    // spliced with the line after it either: that line belongs to the #include, its comment for
+    // instance, and would become a line of its own once the #include is replaced.
+
+    const bool splices_next = hc_mtlIncludeSpliced (line, eol);
+
+    const bool starts = (block_comment == false) && (line_comment == false) && (spliced == false);
+
+    const bool is_include = (starts == true) && (splices_next == false) && (hc_mtlIncludeTarget (inc, line, eol, file, sizeof (file)) == true);
+
+    if ((starts == true) && (expanded == true) && (hc_mtlIncludeEndsBlock (line, eol) == true)) line_due = true;
+
+    hc_mtlIncludeComments (line, eol, &block_comment, &line_comment);
+
+    spliced = splices_next;
+
+    bool in_stack = false;
+
+    if (is_include == true)
+    {
+      for (int i = 0; i < inc->depth; i++)
+      {
+        if (strcmp (inc->stack[i], file) == 0) in_stack = true;
+      }
+    }
+
+    char *content = ((is_include == true) && (in_stack == false)) ? hc_mtlIncludeRead (inc->include_path, file) : NULL;
+
+    int rc = 0;
+
+    if (in_stack == true)
+    {
+      // the include guard leaves it empty here, an empty line keeps the line numbers
+
+      rc = hc_mtlIncludeAppend (inc, "\n", 1);
+    }
+    else if (content == NULL)
+    {
+      rc = hc_mtlIncludeAppend (inc, line, next - line);
+
+      if ((rc == 0) && (line_due == true) && (splices_next == false) && (block_comment == false))
+      {
+        line_due = false;
+
+        char *marker = NULL;
+
+        // a last line without a newline gets one before the #line
+
+        hc_asprintf (&marker, "%s#line %u \"%s\"\n", (eol == next) ? "\n" : "", line_nr + 1, name);
+
+        rc = hc_mtlIncludeAppend (inc, marker, strlen (marker));
+
+        hcfree (marker);
+      }
+    }
+    else
+    {
+      char *marker = NULL;
+
+      expanded = true;
+
+      hc_asprintf (&marker, "#line 1 \"%s\"\n", file);
+
+      rc = hc_mtlIncludeAppend (inc, marker, strlen (marker));
+
+      hcfree (marker);
+
+      if (rc == 0) rc = hc_mtlIncludeExpand (hashcat_ctx, inc, file, content);
+
+      hcfree (content);
+
+      if (rc == 0)
+      {
+        hc_asprintf (&marker, "\n#line %u \"%s\"\n", line_nr + 1, name);
+
+        rc = hc_mtlIncludeAppend (inc, marker, strlen (marker));
+
+        hcfree (marker);
+      }
+    }
+
+    if (rc == -1)
+    {
+      inc->depth--;
+
+      return -1;
+    }
+
+    line = next;
+  }
+
+  inc->depth--;
+
+  return 0;
+}
+
+// The source with its includes resolved, to be freed by the caller, or NULL with the error reported
+
+static char *hc_mtlResolveIncludes (void *hashcat_ctx, const char *kernel_sources, const char *include_path)
+{
+  if (include_path == NULL) return hcstrdup (kernel_sources);
+
+  mtl_include_t inc;
+
+  memset (&inc, 0, sizeof (inc));
+
+  inc.include_path = include_path;
+
+  // "program_source" is the name the compiler gives the source it is handed
+
+  int rc = hc_mtlIncludeAppend (&inc, "", 0);
+
+  if (rc == 0) rc = hc_mtlIncludeExpand (hashcat_ctx, &inc, "program_source", kernel_sources);
+
+  for (int i = 0; i < inc.macro_cnt; i++)
+  {
+    hcfree (inc.macro_name[i]);
+    hcfree (inc.macro_file[i]);
+  }
+
+  if (rc == -1)
+  {
+    event_log_error (hashcat_ctx, "%s(): failed to resolve the includes of the kernel source", __func__);
+
+    hcfree (inc.buf);
+
+    return NULL;
+  }
+
+  return inc.buf;
+}
+
+static int hc_mtlCreateLibraryWithSource_inner (void *hashcat_ctx, void *device_param_ptr, mtl_device_id metal_device, const char *kernel_sources, const char *build_options_buf, const char *cpath, mtl_library *metal_library, const bool opt_size)
 {
   hc_device_param_t *device_param = (hc_device_param_t *) device_param_ptr;
 
   NSError *error = nil;
 
-  NSString *k_string = [NSString stringWithCString: kernel_sources encoding: NSUTF8StringEncoding];
+  char *source_resolved = hc_mtlResolveIncludes (hashcat_ctx, kernel_sources, cpath);
+
+  if (source_resolved == NULL) return -1;
+
+  NSString *k_string = [NSString stringWithCString: source_resolved encoding: NSUTF8StringEncoding];
+
+  hcfree (source_resolved);
 
   if (k_string != nil)
   {
@@ -2885,21 +3634,25 @@ static int hc_mtlCreateLibraryWithSource_inner (void *hashcat_ctx, void *device_
       */
     }
 
-    // Apple's shader compiler runs out of room on our larger kernels at the default optimization
-    // level. Building a pipeline for one of those ends with the compiler service dying and the
-    // framework reporting XPC_ERROR_CONNECTION_INTERRUPTED, which reaches the user as a kernel
-    // create failure rather than as anything it could act on. The size level asks for less
+    // Apple's shader compiler runs out of room on some of our larger kernels at the default
+    // optimization level. Building a pipeline for one of those ends with the compiler service dying
+    // and the framework reporting XPC_ERROR_CONNECTION_INTERRUPTED. The size level asks for less
     // aggressive inlining and unrolling of code we already unroll by hand, which is enough to bring
-    // those kernels back under whatever the limit is, and it also cuts the time a kernel that did
-    // build takes to compile.
+    // most of those kernels back under the limit. It is not the default because kernels that look
+    // up tables in shared memory run up to 5.6 times slower at it on a Radeon Pro W5700X. A kernel
+    // is built at the size level when its module asks for it with METAL_OPT_SIZE or when its
+    // pipeline failed at the default level, see hc_mtlCreateKernel_inner.
 
     // optimizationLevel arrived in the macOS 13 SDK, so an older SDK has to build without it. That
     // is the same version the backend refuses to use Metal below, so it comes from the same place.
 
     #ifdef MAC_OS_VERSION_13_0
-    if (@available (HC_MIN_MACOS, *))
+    if (opt_size == true)
     {
-      compileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize;
+      if (@available (HC_MIN_MACOS, *))
+      {
+        compileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize;
+      }
     }
     #endif
 
@@ -3004,11 +3757,11 @@ static int hc_mtlCreateLibraryWithSource_inner (void *hashcat_ctx, void *device_
   return -1;
 }
 
-int hc_mtlCreateLibraryWithSource (void *hashcat_ctx, void *device_param_ptr, mtl_device_id metal_device, const char *kernel_sources, const char *build_options_buf, const char *cpath, mtl_library *metal_library)
+int hc_mtlCreateLibraryWithSource (void *hashcat_ctx, void *device_param_ptr, mtl_device_id metal_device, const char *kernel_sources, const char *build_options_buf, const char *cpath, mtl_library *metal_library, const bool opt_size)
 {
   @autoreleasepool
   {
-    return hc_mtlCreateLibraryWithSource_inner (hashcat_ctx, device_param_ptr, metal_device, kernel_sources, build_options_buf, cpath, metal_library);
+    return hc_mtlCreateLibraryWithSource_inner (hashcat_ctx, device_param_ptr, metal_device, kernel_sources, build_options_buf, cpath, metal_library, opt_size);
   }
 }
 

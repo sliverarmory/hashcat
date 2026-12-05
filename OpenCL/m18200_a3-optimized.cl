@@ -19,12 +19,14 @@
 
 typedef struct krb5asrep
 {
-  u32 account_info[512];
+  u32 raw_token[512];
   u32 checksum[4];
   u32 edata2[5120];
   u32 edata2_len;
   u32 format;
 
+  u32 user[128];
+  u32 realm[128];
 } krb5asrep_t;
 
 DECLSPEC void hmac_md5_pad (PRIVATE_AS u32 *w0, PRIVATE_AS u32 *w1, PRIVATE_AS u32 *w2, PRIVATE_AS u32 *w3, PRIVATE_AS u32 *ipad, PRIVATE_AS u32 *opad)
@@ -326,7 +328,7 @@ DECLSPEC int asrep_early_check (LOCAL_AS u32 *S, const u32 edata2_2, const u32 e
 
   RC4_STEP_BYTE_CARRIED (tmp);
 
-  if ((((u32) tmp ^ edata2_2) & 0xff) != 0x79) return 0;
+  if ((((u32) tmp ^ edata2_2) & 0xff) != 0x79 && (((u32) tmp ^ edata2_2) & 0xff) != 0x7a) return 0;
 
   RC4_STEP_BYTE (tmp);
 

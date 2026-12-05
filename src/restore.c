@@ -13,11 +13,15 @@
 #include "path.h"
 #include "pidfile.h"
 #include "folder.h"
+#include "thread.h"
 #include "restore.h"
 
-static int init_restore (hashcat_ctx_t *hashcat_ctx)
+#include <time.h>
+
+static void init_restore (hashcat_ctx_t *hashcat_ctx)
 {
-  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+  const folder_config_t *folder_config = hashcat_ctx->folder_config;
+  restore_ctx_t         *restore_ctx   = hashcat_ctx->restore_ctx;
 
   restore_data_t *rd = (restore_data_t *) hcmalloc (sizeof (restore_data_t));
 
@@ -28,14 +32,7 @@ static int init_restore (hashcat_ctx_t *hashcat_ctx)
   rd->argc = restore_ctx->argc;
   rd->argv = restore_ctx->argv;
 
-  if (getcwd (rd->cwd, 255) == NULL)
-  {
-    event_log_error (hashcat_ctx, "getcwd(): %s", strerror (errno));
-
-    return -1;
-  }
-
-  return 0;
+  restore_ctx->cwd = hcstrdup (folder_config->cwd);
 }
 
 // Everything that comes out of the restore file is shown to the user before it is acted on, and the
@@ -176,6 +173,22 @@ static char *restore_shell_quote (const char *src)
       continue;
     }
 
+    // fish reads \\ and \' inside single quotes as escapes, so a backslash left inside them can
+    // swallow the closing quote there. Like the single quote, it is written outside the quotes,
+    // where every shell reads \\ as one backslash.
+
+    if (c == '\\')
+    {
+      dst[dst_len + 0] = '\'';
+      dst[dst_len + 1] = '\\';
+      dst[dst_len + 2] = '\\';
+      dst[dst_len + 3] = '\'';
+
+      dst_len += 4;
+
+      continue;
+    }
+
     dst[dst_len] = c;
 
     dst_len++;
@@ -193,11 +206,13 @@ static char *restore_shell_quote (const char *src)
 }
 
 // No quoting makes a byte the terminal reads as a command safe to hand back to the user as something
-// to paste, so a file holding one gets no pasteable line at all. On Windows three printable
+// to paste, so a file holding one gets no pasteable line at all. On Windows five printable
 // characters join that list. cmd.exe expands %VAR% inside double quotes and there is no quoting that
 // stops it. With delayed expansion enabled the same happens to !VAR!. And cmd.exe does not let a
 // backslash escape a double quote, so a double quote inside an argument would end the quoted region
-// and hand the rest of the argument to the shell. A restore file hashcat wrote holds none of them.
+// and hand the rest of the argument to the shell. PowerShell, the default shell on current Windows,
+// expands $name and $(...) inside double quotes and reads a backtick as an escape, including one in
+// front of the closing quote. No double quoting is safe in both shells, so these are refused too.
 
 static bool restore_str_is_pasteable (const char *src)
 {
@@ -214,6 +229,8 @@ static bool restore_str_is_pasteable (const char *src)
     if (c == '%') return false;
     if (c == '!') return false;
     if (c == '"') return false;
+    if (c == '$') return false;
+    if (c == '`') return false;
     #endif
   }
 
@@ -291,9 +308,200 @@ static bool restore_arg_is_ours (const char *arg)
   return false;
 }
 
-static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir);
+static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir, MAYBE_UNUSED const char *install_folder, const char *shared_folder);
 
-static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const bool with_chdir)
+// The check value ties the argv slot to this low half. An older hashcat writes a pointer back there
+// when that hashcat resumes the file and saves it again, and the check keeps it from being taken for a
+// high half. That older hashcat cannot hold a position past 2^64, so a slot it rewrote is read as a
+// high half of zero.
+
+#ifdef U128_WIDE
+static u32 restore_words_cur_check (const u64 lo, const u64 hi)
+{
+  const u64 mix = lo ^ (hi * 0x9e3779b97f4a7c15ULL) ^ 0x31323862ULL;
+
+  const u32 check = (u32) (mix >> 32) ^ (u32) (mix >> 0);
+
+  return check;
+}
+#endif
+
+static u64 restore_read_words_cur_hi (MAYBE_UNUSED const restore_data_t *rd)
+{
+  #ifdef U128_WIDE
+  if (rd->version < RESTORE_VERSION_WIDE) return 0;
+
+  u64 hi = 0;
+
+  memcpy (&hi, &rd->argv, sizeof (hi));
+
+  if (rd->words_cur_check != restore_words_cur_check (rd->words_cur, hi)) return 0;
+
+  return hi;
+  #else
+  return 0;
+  #endif
+}
+
+// Since RESTORE_VERSION_CWD the working directory is kept at the end of the file, as its bytes, a u32
+// length and the four bytes of restore_cwd_magic, in that order. It is found from the end, so the
+// argument lines before it are never counted, and an argument holding a newline cannot move it. A
+// file without it ends in the newline of its last argument, which the magic does not end in.
+//
+// The fixed field in the header still holds the directory when it fits, for an older hashcat, which
+// stops reading after the argument lines. When it does not fit the field is left empty, and an older
+// hashcat refuses the file rather than entering a shortened path.
+//
+// A writer takes the directory from folder_config_init (), whose getcwd () buffer holds at most
+// HCBUFSIZ_TINY - 2 bytes of it, so a longer one did not come from hashcat.
+
+static const u8 restore_cwd_magic[4] = { 'h', 'c', 'w', 'd' };
+
+static int read_restore_cwd (hashcat_ctx_t *hashcat_ctx, HCFILE *fp)
+{
+  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+
+  const char *eff_restore_file = restore_ctx->eff_restore_file;
+
+  // The argument lines start here, and the read goes back here once the directory is read.
+
+  const off_t argv_pos = hc_ftell (fp);
+
+  if ((argv_pos == -1) || (hc_fseek (fp, 0, SEEK_END) == -1))
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  const off_t file_size = hc_ftell (fp);
+
+  const off_t tail_size = (off_t) (sizeof (u32) + sizeof (restore_cwd_magic));
+
+  if (file_size < (argv_pos + tail_size))
+  {
+    event_log_error (hashcat_ctx, "No working directory within restore file %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if (hc_fseek (fp, file_size - tail_size, SEEK_SET) == -1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  u32 cwd_len = 0;
+
+  u8 magic[sizeof (restore_cwd_magic)];
+
+  if (hc_fread (&cwd_len, sizeof (cwd_len), 1, fp) != 1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if (hc_fread (magic, sizeof (magic), 1, fp) != 1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if (memcmp (magic, restore_cwd_magic, sizeof (magic)) != 0)
+  {
+    event_log_error (hashcat_ctx, "No working directory within restore file %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if ((cwd_len == 0) || (cwd_len > (HCBUFSIZ_TINY - 2)))
+  {
+    event_log_error (hashcat_ctx, "Invalid working directory length within restore file %s", eff_restore_file);
+
+    return -1;
+  }
+
+  // The writer ends every argument line with a newline and writes at least one, so the directory
+  // starts right after a newline that is not part of the header. A length that is off by a few bytes
+  // lands somewhere else.
+
+  const off_t cwd_pos = file_size - tail_size - (off_t) cwd_len;
+
+  if ((cwd_pos - 1) < argv_pos)
+  {
+    event_log_error (hashcat_ctx, "Invalid working directory length within restore file %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if (hc_fseek (fp, cwd_pos - 1, SEEK_SET) == -1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  u8 sep = 0;
+
+  if (hc_fread (&sep, sizeof (sep), 1, fp) != 1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    return -1;
+  }
+
+  if (sep != '\n')
+  {
+    event_log_error (hashcat_ctx, "Invalid working directory length within restore file %s", eff_restore_file);
+
+    return -1;
+  }
+
+  char *cwd = (char *) hcmalloc (cwd_len + 1);
+
+  if (hc_fread (cwd, cwd_len, 1, fp) != 1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    hcfree (cwd);
+
+    return -1;
+  }
+
+  // A zero inside would end the string there, and everything that prints or enters the directory
+  // would then use less of it than the file holds.
+
+  if (memchr (cwd, 0, cwd_len) != NULL)
+  {
+    event_log_error (hashcat_ctx, "Invalid working directory within restore file %s", eff_restore_file);
+
+    hcfree (cwd);
+
+    return -1;
+  }
+
+  cwd[cwd_len] = 0;
+
+  if (hc_fseek (fp, argv_pos, SEEK_SET) == -1)
+  {
+    event_log_error (hashcat_ctx, "Cannot read %s", eff_restore_file);
+
+    hcfree (cwd);
+
+    return -1;
+  }
+
+  hcfree (restore_ctx->cwd);
+
+  restore_ctx->cwd = cwd;
+
+  return 0;
+}
+
+static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const bool with_chdir, const char *install_folder, const char *shared_folder)
 {
   restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
 
@@ -321,11 +529,36 @@ static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const
     return -1;
   }
 
+  // This comes before anything else in the file is used. Under --restore-position the end of this
+  // function enters the recorded directory and writes the pid file again.
+
+  if (rd->version < RESTORE_VERSION_MIN)
+  {
+    event_log_error (hashcat_ctx, "Incompatible restore-file version.");
+
+    hc_fclose (&fp);
+
+    return -1;
+  }
+
+  restore_ctx->words_cur_hi = restore_read_words_cur_hi (rd);
+
   // cwd is read straight out of the file and everything below reads it as a string. Nothing in the
   // file guarantees a zero appears anywhere in those 256 bytes, and a path filling all of them would
   // run chdir and the error messages off the end of the struct.
 
   rd->cwd[sizeof (rd->cwd) - 1] = 0;
+
+  hcfree (restore_ctx->cwd);
+
+  restore_ctx->cwd = hcstrdup (rd->cwd);
+
+  if ((rd->version >= RESTORE_VERSION_CWD) && (read_restore_cwd (hashcat_ctx, &fp) == -1))
+  {
+    hc_fclose (&fp);
+
+    return -1;
+  }
 
   // Under --restore-position only the position is wanted, so the argv in the file is never read and
   // never parsed. The read above overwrote argc and the argv pointer with what the file said, so
@@ -338,7 +571,7 @@ static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const
 
     hc_fclose (&fp);
 
-    return check_restore_cwd (hashcat_ctx, with_chdir);
+    return check_restore_cwd (hashcat_ctx, with_chdir, install_folder, shared_folder);
   }
 
   // we only use these 2 checks to avoid "tainted string" warnings
@@ -394,9 +627,35 @@ static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const
       return -1;
     }
 
-    size_t len = strlen (buf);
+    // Every writer ends each argument with a newline, so a line without one is not a whole argument.
+    // It is the end of a file cut short, a line longer than the buffer or a line holding a zero byte,
+    // and cutting its last byte would give a command line the session never ran.
 
-    if (len) buf[len - 1] = 0;
+    const size_t len = strlen (buf);
+
+    if ((len == 0) || (buf[len - 1] != '\n'))
+    {
+      if (hc_feof (&fp) != 0)
+      {
+        event_log_error (hashcat_ctx, "Truncated argument line within restore file %s", eff_restore_file);
+      }
+      else
+      {
+        event_log_error (hashcat_ctx, "Invalid argument line within restore file %s", eff_restore_file);
+      }
+
+      hc_fclose (&fp);
+
+      hcfree (buf);
+
+      for (u32 j = 0; j < i; j++) hcfree (rd->argv[j]);
+
+      hcfree (rd->argv);
+
+      return -1;
+    }
+
+    buf[len - 1] = 0;
 
     rd->argv[i] = hcstrdup (buf);
   }
@@ -411,57 +670,79 @@ static int read_restore (hashcat_ctx_t *hashcat_ctx, const bool with_argv, const
 
   hc_fclose (&fp);
 
-  return check_restore_cwd (hashcat_ctx, with_chdir);
+  return check_restore_cwd (hashcat_ctx, with_chdir, install_folder, shared_folder);
 }
 
-static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir)
+static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir, MAYBE_UNUSED const char *install_folder, const char *shared_folder)
 {
   restore_ctx_t   *restore_ctx   = hashcat_ctx->restore_ctx;
   folder_config_t *folder_config = hashcat_ctx->folder_config;
-
-  restore_data_t *rd = restore_ctx->rd;
 
   // Under --restore nothing is run and the directory is only printed, so a session whose directory
   // has since been moved or deleted still gets its command line shown rather than an error.
 
   if (with_chdir == false) return 0;
 
-  if (hc_path_exist (rd->cwd) == false)
-  {
-    char *cwd = restore_str_escape (rd->cwd);
+  // The directory can be up to 4094 bytes and grows when escaped, while the event log cuts a message
+  // at HCBUFSIZ_SMALL. Every line that names it is therefore printed here directly, so it is never cut.
+  // Warnings go where main_log_warning () sends them, which keeps a --stdout candidate stream clean.
 
-    event_log_error (hashcat_ctx, "%s: %s", cwd, strerror (errno));
+  FILE *warn_fp = (hashcat_ctx->user_options->stdout_flag == true) ? stderr : stdout;
+
+  if (hc_path_exist (restore_ctx->cwd) == false)
+  {
+    const int path_errno = errno;
+
+    char *cwd = restore_str_escape (restore_ctx->cwd);
+
+    fprintf (stderr, "%s: %s\n", cwd, strerror (path_errno));
 
     hcfree (cwd);
 
     return -1;
   }
 
-  if (hc_path_is_directory (rd->cwd) == false)
+  if (hc_path_is_directory (restore_ctx->cwd) == false)
   {
-    char *cwd = restore_str_escape (rd->cwd);
+    const int path_errno = errno;
 
-    event_log_error (hashcat_ctx, "%s: %s", cwd, strerror (errno));
+    char *cwd = restore_str_escape (restore_ctx->cwd);
+
+    fprintf (stderr, "%s: %s\n", cwd, strerror (path_errno));
 
     hcfree (cwd);
 
     return -1;
   }
 
-  if (strncmp (rd->cwd, folder_config->cwd, sizeof (rd->cwd)) != 0) // check if we need to change the current working directory
+  if (strcmp (restore_ctx->cwd, folder_config->cwd) != 0) // check if we need to change the current working directory
   {
-    char *cwd = restore_str_escape (rd->cwd);
+    char *cwd = restore_str_escape (restore_ctx->cwd);
 
-    event_log_warning (hashcat_ctx, "Changing current working directory to '%s'", cwd);
-    event_log_warning (hashcat_ctx, NULL);
+    fprintf (warn_fp, "Changing current working directory to '%s'\n\n", cwd);
+
+    fflush (warn_fp);
 
     hcfree (cwd);
 
-    if (chdir (rd->cwd))
+    // The folders are set up again below from the ones the session was given. What the first set up
+    // made of them would give a copy that runs from its own folder the installed layout. The install
+    // folder is resolved before the chdir (), as the first set up resolved it, so that a relative one
+    // names the same folder. One that did not resolve was taken as / then, and NULL is / as well.
+
+    char *install_folder_real = NULL;
+
+    #if defined (_POSIX)
+    if (install_folder != NULL) install_folder_real = realpath (install_folder, NULL);
+    #endif
+
+    if (chdir (restore_ctx->cwd))
     {
-      char *cwd_err = restore_str_escape (rd->cwd);
+      hcfree (install_folder_real);
 
-      event_log_error (hashcat_ctx, "Directory '%s' needed to restore the session was not found.", cwd_err);
+      char *cwd_err = restore_str_escape (restore_ctx->cwd);
+
+      fprintf (stderr, "Directory '%s' needed to restore the session was not found.\n", cwd_err);
 
       hcfree (cwd_err);
 
@@ -480,17 +761,11 @@ static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir)
      * updated folders
      */
 
-    // copy the paths of INSTALL_FOLDER and SHARED_FOLDER from the folder config:
-
-    char *install_folder = hcstrdup (folder_config->install_dir);
-    char *shared_folder  = hcstrdup (folder_config->shared_dir);
-
     folder_config_destroy (hashcat_ctx);
 
-    const int rc_folder_config_init = folder_config_init (hashcat_ctx, install_folder, shared_folder);
+    const int rc_folder_config_init = folder_config_init (hashcat_ctx, install_folder_real, shared_folder);
 
-    hcfree (install_folder);
-    hcfree (shared_folder);
+    hcfree (install_folder_real);
 
     if (rc_folder_config_init == -1) return -1;
 
@@ -506,11 +781,19 @@ static int check_restore_cwd (hashcat_ctx_t *hashcat_ctx, const bool with_chdir)
   return 0;
 }
 
-static int write_restore (hashcat_ctx_t *hashcat_ctx)
+static void write_restore_failed (hashcat_ctx_t *hashcat_ctx, const char *path, const char *reason)
+{
+  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+
+  if (restore_ctx->write_failed == false) event_log_error (hashcat_ctx, "%s: %s", path, reason);
+
+  restore_ctx->write_failed = true;
+}
+
+static int write_restore (hashcat_ctx_t *hashcat_ctx, const u128 words_cur)
 {
   const mask_ctx_t     *mask_ctx     = hashcat_ctx->mask_ctx;
   const restore_ctx_t  *restore_ctx  = hashcat_ctx->restore_ctx;
-  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
   const straight_ctx_t *straight_ctx = hashcat_ctx->straight_ctx;
 
   if (restore_ctx->enabled == false) return 0;
@@ -519,7 +802,32 @@ static int write_restore (hashcat_ctx_t *hashcat_ctx)
 
   rd->masks_pos = mask_ctx->masks_pos;
   rd->dicts_pos = straight_ctx->dicts_pos;
-  rd->words_cur = status_ctx->words_cur;
+  rd->words_cur = u128_lo (words_cur);
+  rd->version   = RESTORE_VERSION_CUR;
+
+  // What goes into the file: the high half of the position in the argv slot, see restore_data_t.
+  // The struct in memory keeps its own argv, which the lines below still write out.
+
+  restore_data_t rd_disk = *rd;
+
+  // The fixed field gets the working directory only when all of it fits, see read_restore_cwd ().
+
+  const size_t cwd_len = strlen (restore_ctx->cwd);
+
+  const bool cwd_fits = (cwd_len < sizeof (rd_disk.cwd));
+
+  memset (rd_disk.cwd, 0, sizeof (rd_disk.cwd));
+
+  if (cwd_fits == true) memcpy (rd_disk.cwd, restore_ctx->cwd, cwd_len);
+
+  #ifdef U128_WIDE
+  const u64 words_cur_hi = u128_hi (words_cur);
+
+  memset (&rd_disk.argv, 0, sizeof (rd_disk.argv));
+  memcpy (&rd_disk.argv, &words_cur_hi, sizeof (words_cur_hi));
+
+  rd_disk.words_cur_check = restore_words_cur_check (rd_disk.words_cur, words_cur_hi);
+  #endif
 
   char *new_restore_file = restore_ctx->new_restore_file;
 
@@ -527,40 +835,141 @@ static int write_restore (hashcat_ctx_t *hashcat_ctx)
 
   if (hc_fopen (&fp, new_restore_file, "wb") == false)
   {
-    event_log_error (hashcat_ctx, "%s: %s", new_restore_file, hc_fopen_strerror ());
+    write_restore_failed (hashcat_ctx, new_restore_file, hc_fopen_strerror ());
 
     return -1;
   }
 
   if (setvbuf (fp.pfp, NULL, _IONBF, 0))
   {
-    event_log_error (hashcat_ctx, "setvbuf file '%s': %s", new_restore_file, strerror (errno));
+    write_restore_failed (hashcat_ctx, new_restore_file, strerror (errno));
 
     hc_fclose (&fp);
 
     return -1;
   }
 
-  hc_fwrite (rd, sizeof (restore_data_t), 1, &fp);
+  // A full disk lets the open through and fails the writes. The stream is unbuffered, so each write
+  // reports its own result, and cycle_restore () must not replace the last restore file with a short
+  // one.
+
+  bool written = (hc_fwrite (&rd_disk, sizeof (restore_data_t), 1, &fp) == 1);
 
   for (u32 i = 0; i < rd->argc; i++)
   {
-    hc_fprintf (&fp, "%s", rd->argv[i]);
+    if (written == false) break;
 
-    hc_fputc ('\n', &fp);
+    if (hc_fprintf (&fp, "%s", rd->argv[i]) < 0) written = false;
+
+    if (hc_fputc ('\n', &fp) == EOF) written = false;
   }
 
-  hc_fflush (&fp);
+  // The working directory goes last, with its length and the magic after it, see read_restore_cwd ().
 
-  hc_fsync (&fp);
+  const u32 cwd_len32 = (u32) cwd_len;
 
-  hc_fclose (&fp);
+  if ((written == true) && (hc_fwrite (restore_ctx->cwd,  cwd_len,                    1, &fp) != 1)) written = false;
+  if ((written == true) && (hc_fwrite (&cwd_len32,        sizeof (cwd_len32),         1, &fp) != 1)) written = false;
+  if ((written == true) && (hc_fwrite (restore_cwd_magic, sizeof (restore_cwd_magic), 1, &fp) != 1)) written = false;
+
+  if (written == true) hc_fflush (&fp);
+
+  if ((written == true) && (hc_fsync (&fp) == -1)) written = false;
+
+  // no call has run since the one that failed, so errno is still the reason
+
+  const int write_errno = errno;
+
+  const int close_rc = hc_fclose (&fp);
 
   rd->masks_pos = 0;
   rd->dicts_pos = 0;
   rd->words_cur = 0;
 
+  if (written == false)
+  {
+    write_restore_failed (hashcat_ctx, new_restore_file, strerror (write_errno));
+
+    return -1;
+  }
+
+  if (close_rc == -1)
+  {
+    write_restore_failed (hashcat_ctx, new_restore_file, strerror (errno));
+
+    return -1;
+  }
+
   return 0;
+}
+
+// A new session takes the restore file name of an earlier one of the same name, and its first
+// update would replace what that session left. The earlier file is moved aside instead, named after
+// the time it was last written, so a run started again by mistake loses nothing of the session it
+// interrupted. This runs once during startup rather than at the first update, which was a point in
+// the middle of the run that moved with the speed of the attack. A file that cannot be moved aside
+// turns the restore file off for this run rather than being replaced.
+
+void restore_keep_earlier (hashcat_ctx_t *hashcat_ctx)
+{
+  restore_ctx_t        *restore_ctx  = hashcat_ctx->restore_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (restore_ctx->enabled == false) return;
+
+  // A run under --restore-position continues the file it read, so that is the one it replaces.
+
+  if (user_options->restore_position == true) return;
+
+  const char *eff_restore_file = restore_ctx->eff_restore_file;
+
+  struct stat st;
+
+  if (stat (eff_restore_file, &st) == -1) return;
+
+  struct tm tm;
+
+  char stamp[32];
+
+  if ((localtime_r (&st.st_mtime, &tm) == NULL) || (strftime (stamp, sizeof (stamp), "%Y-%m-%d_%H-%M-%S", &tm) == 0))
+  {
+    strncpy (stamp, "old", sizeof (stamp));
+  }
+
+  char *kept = NULL;
+
+  hc_asprintf (&kept, "%s.%s", eff_restore_file, stamp);
+
+  for (u32 i = 2; hc_path_exist (kept) == true; i++)
+  {
+    hcfree (kept);
+
+    hc_asprintf (&kept, "%s.%s-%u", eff_restore_file, stamp, i);
+  }
+
+  if (rename (eff_restore_file, kept) == -1)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", eff_restore_file, strerror (errno));
+    event_log_error (hashcat_ctx, "This is the restore file of an earlier session, and it could not be moved aside. This run writes no restore file.");
+
+    hcfree (kept);
+
+    // restore_ctx_destroy () gives nothing back once the context is disabled.
+
+    hcfree (restore_ctx->cwd);
+
+    restore_ctx->cwd = NULL;
+
+    restore_ctx->enabled = false;
+
+    return;
+  }
+
+  event_log_warning (hashcat_ctx, "Moved the restore file of an earlier session %s to %s.", user_options->session, kept);
+  event_log_warning (hashcat_ctx, "To continue that session, run hashcat with --restore-file-path %s --restore.", kept);
+  event_log_warning (hashcat_ctx, NULL);
+
+  hcfree (kept);
 }
 
 int cycle_restore (hashcat_ctx_t *hashcat_ctx)
@@ -570,35 +979,66 @@ int cycle_restore (hashcat_ctx_t *hashcat_ctx)
   if (restore_ctx->enabled == false) return 0;
 
   const mask_ctx_t     *mask_ctx     = hashcat_ctx->mask_ctx;
-  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
   const straight_ctx_t *straight_ctx = hashcat_ctx->straight_ctx;
+
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  // A u128 is two stores, so the position is read once and under the lock the device threads write
+  // it under. A torn read would put the file 2^64 positions off.
+
+  hc_thread_mutex_lock (status_ctx->mux_dispatcher);
+
+  const u128 words_cur = status_ctx->words_cur;
+
+  hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
 
   // no updates, no need to write
   if ((restore_ctx->masks_pos_prev == mask_ctx->masks_pos)
    && (restore_ctx->dicts_pos_prev == straight_ctx->dicts_pos)
-   && (restore_ctx->words_cur_prev == status_ctx->words_cur)) return 0;
-
-  restore_ctx->masks_pos_prev = mask_ctx->masks_pos;
-  restore_ctx->dicts_pos_prev = straight_ctx->dicts_pos;
-  restore_ctx->words_cur_prev = status_ctx->words_cur;
+   && (restore_ctx->words_cur_prev == words_cur)) return 0;
 
   const char *eff_restore_file = restore_ctx->eff_restore_file;
   const char *new_restore_file = restore_ctx->new_restore_file;
 
-  if (write_restore (hashcat_ctx) == -1) return -1;
+  // The last restore file stays until a new one is written in full, so a write that fails costs the
+  // progress since that file and not the session. The positions count as written only once they are,
+  // so a failed write is tried again at the next update even if the positions have not moved.
 
-  if (hc_path_exist (eff_restore_file) == true)
+  if (write_restore (hashcat_ctx, words_cur) == -1)
   {
-    if (unlink (eff_restore_file) == -1)
-    {
-      event_log_warning (hashcat_ctx, "Unlink file '%s': %s", eff_restore_file, strerror (errno));
-    }
+    unlink (new_restore_file);
+
+    return -1;
   }
 
+  restore_ctx->write_failed = false;
+
+  restore_ctx->masks_pos_prev = mask_ctx->masks_pos;
+  restore_ctx->dicts_pos_prev = straight_ctx->dicts_pos;
+  restore_ctx->words_cur_prev = words_cur;
+
+  // The new file takes the place of the last one in a single step, so a crash leaves one of the two
+  // and never neither. Deleting the last one first would leave a moment once a second with no restore
+  // file, and a kill or a power loss in that moment would lose the session. POSIX rename () replaces
+  // an existing file. Windows rename () refuses to, and MoveFileEx () is the call that does.
+
+  #if defined (_WIN)
+  if (MoveFileExA (new_restore_file, eff_restore_file, MOVEFILE_REPLACE_EXISTING) == 0)
+  {
+    event_log_warning (hashcat_ctx, "Rename file '%s' to '%s': error %d", new_restore_file, eff_restore_file, (int) GetLastError ());
+
+    return 0;
+  }
+  #else
   if (rename (new_restore_file, eff_restore_file) == -1)
   {
     event_log_warning (hashcat_ctx, "Rename file '%s' to '%s': %s", new_restore_file, eff_restore_file, strerror (errno));
+
+    return 0;
   }
+  #endif
+
+  restore_ctx->written = true;
 
   return 0;
 }
@@ -617,6 +1057,16 @@ void unlink_restore (hashcat_ctx_t *hashcat_ctx)
   }
 
   if (status_ctx->devices_status == STATUS_CRACKED)
+  {
+    unlink (restore_ctx->eff_restore_file);
+    unlink (restore_ctx->new_restore_file);
+  }
+
+  // A run that ends in STATUS_BYPASS was told to leave the last item of its queue, so nothing is
+  // left to continue. Its restore file would only resume the item it left. A stop asked for after
+  // the bypass clears run_main_level2 and ends the queue early, and then the file stays.
+
+  if ((status_ctx->devices_status == STATUS_BYPASS) && (status_ctx->run_main_level2 == true))
   {
     unlink (restore_ctx->eff_restore_file);
     unlink (restore_ctx->new_restore_file);
@@ -641,13 +1091,11 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
   const folder_config_t *folder_config = hashcat_ctx->folder_config;
   const user_options_t  *user_options  = hashcat_ctx->user_options;
 
-  const restore_data_t *rd = restore_ctx->rd;
-
   event_log_warning (hashcat_ctx, "A restore file holds the whole command line of the session it belongs to, and hashcat does");
   event_log_warning (hashcat_ctx, "not run it for you. What this one holds is below.");
   event_log_warning (hashcat_ctx, NULL);
 
-  bool pasteable = restore_str_is_pasteable (rd->cwd);
+  bool pasteable = restore_str_is_pasteable (restore_ctx->cwd);
 
   for (u32 i = 1; i < argc; i++)
   {
@@ -674,7 +1122,7 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
 
   if (pasteable == false)
   {
-    bool control = restore_str_has_control (rd->cwd);
+    bool control = restore_str_has_control (restore_ctx->cwd);
 
     for (u32 i = 1; i < argc; i++)
     {
@@ -695,9 +1143,9 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
     else
     {
       #if defined (_WIN)
-      event_log_warning (hashcat_ctx, "Part of it is text outside ASCII, or a %%, ! or double quote that cmd.exe would act on, so it");
-      event_log_warning (hashcat_ctx, "is not printed as a command line to run. Every argument is listed instead, with each byte");
-      event_log_warning (hashcat_ctx, "outside ASCII written as \\xNN.");
+      event_log_warning (hashcat_ctx, "Part of it is text outside ASCII, or a %%, !, double quote, $ or backtick that cmd.exe or");
+      event_log_warning (hashcat_ctx, "PowerShell would act on, so it is not printed as a command line to run. Every argument is");
+      event_log_warning (hashcat_ctx, "listed instead, with each byte outside ASCII written as \\xNN.");
       #else
       event_log_warning (hashcat_ctx, "Part of it is text outside ASCII, so it is not printed as a command line to run. Every");
       event_log_warning (hashcat_ctx, "argument is listed instead, with each byte outside ASCII written as \\xNN.");
@@ -706,9 +1154,15 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
 
     event_log_warning (hashcat_ctx, NULL);
 
-    char *cwd = restore_str_escape (rd->cwd);
+    // The directory can be up to HCBUFSIZ_TINY - 2 bytes and every byte can escape to four, which is
+    // more than the event log keeps of a message. It goes out with printf like the pasteable line
+    // below, so it is never cut.
 
-    event_log_warning (hashcat_ctx, "  directory    %s", cwd);
+    char *cwd = restore_str_escape (restore_ctx->cwd);
+
+    printf ("  directory    %s\n", cwd);
+
+    fflush (stdout);
 
     hcfree (cwd);
 
@@ -808,9 +1262,9 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
   // in colour on a terminal and cuts it at HCBUFSIZ_SMALL. Neither is wanted for a line whose whole
   // purpose is to be copied somewhere else intact.
 
-  if (strncmp (rd->cwd, folder_config->cwd, sizeof (rd->cwd)) != 0)
+  if (strcmp (restore_ctx->cwd, folder_config->cwd) != 0)
   {
-    char *cwd_quoted = restore_shell_quote (rd->cwd);
+    char *cwd_quoted = restore_shell_quote (restore_ctx->cwd);
 
     printf ("  cd %s\n", cwd_quoted);
 
@@ -836,7 +1290,7 @@ static void print_restore_command (hashcat_ctx_t *hashcat_ctx, const u32 argc, c
   event_log_warning (hashcat_ctx, NULL);
 }
 
-int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
+int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv, const char *install_folder, const char *shared_folder)
 {
   folder_config_t *folder_config = hashcat_ctx->folder_config;
   restore_ctx_t   *restore_ctx   = hashcat_ctx->restore_ctx;
@@ -877,7 +1331,7 @@ int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
   restore_ctx->argc = argc;
   restore_ctx->argv = argv;
 
-  if (init_restore (hashcat_ctx) == -1) return -1;
+  init_restore (hashcat_ctx);
 
   restore_ctx->enabled = true;
 
@@ -891,16 +1345,9 @@ int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
     const bool with_argv  = (user_options->restore == true);
     const bool with_chdir = (user_options->restore == false);
 
-    if (read_restore (hashcat_ctx, with_argv, with_chdir) == -1) return -1;
+    if (read_restore (hashcat_ctx, with_argv, with_chdir, install_folder, shared_folder) == -1) return -1;
 
     restore_data_t *rd = restore_ctx->rd;
-
-    if (rd->version < RESTORE_VERSION_MIN)
-    {
-      event_log_error (hashcat_ctx, "Incompatible restore-file version.");
-
-      return -1;
-    }
 
     if (user_options->restore == false)
     {
@@ -920,6 +1367,10 @@ int restore_ctx_init (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
   restore_ctx->dicts_pos_prev = -1;
   restore_ctx->words_cur_prev = -1;
 
+  restore_ctx->write_failed = false;
+
+  restore_ctx->written = false;
+
   return 0;
 }
 
@@ -931,6 +1382,7 @@ void restore_ctx_destroy (hashcat_ctx_t *hashcat_ctx)
 
   hcfree (restore_ctx->eff_restore_file);
   hcfree (restore_ctx->new_restore_file);
+  hcfree (restore_ctx->cwd);
 
   if ((restore_ctx->rd_argv_owned == true) && (restore_ctx->rd != NULL))
   {

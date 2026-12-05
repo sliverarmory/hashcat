@@ -36,8 +36,7 @@ static const char *const ZLIB_SONAMES[] =
 // recent one would refuse a library that can do everything hashcat wants. gzread and gzwrite are used
 // rather than gzfread and gzfwrite for the same reason, those two being 1.2.9 and later.
 //
-// gzbuffer only sets a buffer size and gzvprintf is only reached when writing a gzip file, which
-// nothing does, so neither is worth refusing a library over.
+// gzbuffer only sets a buffer size, so it is not worth refusing a library over.
 //
 // The 64 bit names are asked for directly. zlib's header turns gzopen into gzopen64 and gzseek into
 // gzseek64 through a macro when the build wants large files, and a macro is not something dlsym can
@@ -81,7 +80,6 @@ static const hc_dynlib_sym_t ZLIB_SYMS[] =
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzputc,        true),
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzgetc,        true),
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzgets,        true),
-  HC_DYNLIB_SYM (hc_zlib_lib_t, gzvprintf,     false),
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzeof,         true),
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzflush,       true),
   HC_DYNLIB_SYM (hc_zlib_lib_t, gzclose,       true),
@@ -149,6 +147,13 @@ const hc_zlib_lib_t *hc_zlib (void)
   return &zlib_lib;
 }
 
+HC_PLUGIN_API bool hc_zlib_available (void)
+{
+  const bool available = (hc_zlib () != NULL);
+
+  return available;
+}
+
 const char *hc_zlib_error (void)
 {
   hc_once (&zlib_once, zlib_load);
@@ -171,6 +176,43 @@ const char *hc_zlib_hint (void)
   #else
   return "install your distribution's zlib runtime package, named zlib1g on Debian and Ubuntu and zlib on Arch";
   #endif
+}
+
+// Streaming callers retain the inflater's window across bounded input and output buffers.
+
+i32 hc_inflate_init (hc_z_stream *stream)
+{
+  const hc_zlib_lib_t *z = NULL;
+
+  z = hc_zlib ();
+
+  if (z == NULL) return HC_Z_VERSION_ERROR;
+
+  const i32 rc = z->inflateInit2_ (stream, -HC_Z_MAX_WBITS, HC_ZLIB_VERSION, (i32) sizeof (hc_z_stream));
+
+  return rc;
+}
+
+i32 hc_inflate_step (hc_z_stream *stream)
+{
+  const hc_zlib_lib_t *z = NULL;
+
+  z = hc_zlib ();
+
+  if (z == NULL) return HC_Z_VERSION_ERROR;
+
+  const i32 rc = z->inflate (stream, HC_Z_NO_FLUSH);
+
+  return rc;
+}
+
+void hc_inflate_end (hc_z_stream *stream)
+{
+  const hc_zlib_lib_t *z = NULL;
+
+  z = hc_zlib ();
+
+  if (z != NULL) z->inflateEnd (stream);
 }
 
 // A raw deflate stream, which is what zlib calls a negative window size, decompressed in one call.

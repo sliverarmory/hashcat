@@ -5,6 +5,12 @@
 ## License.....: MIT
 ##
 
+# Every command below either decides what goes into the archive or writes it, so the first one that
+# fails ends the script. A build that runs this then stops, rather than carrying on with an archive
+# that is missing whatever failed to copy.
+
+set -e
+
 # The archive is named after the binary inside it. VERSION_TAG is what the build stamped into that
 # binary, so it is asked of the Makefile instead of being written out again here, where it said 7.1.2
 # whatever commit was actually built and an archive from any other commit carried the release name.
@@ -21,7 +27,22 @@ case "$VERSION_TAG" in
 esac
 
 export VERSION=${VERSION_TAG#v}
-export MAJOR=${VERSION%%.*}
+
+# The core library is named after the version of its interface, which is not the release version,
+# so that is asked of the Makefile as well.
+
+LIBRARY_VERSION=$(make -s library_version 2>/dev/null | tail -1)
+
+case "$LIBRARY_VERSION" in
+  [0-9]*) ;;
+  *)
+    echo "! the Makefile reported no library version, so the core library cannot be named. It said: $LIBRARY_VERSION"
+    exit 1
+    ;;
+esac
+
+export LIBRARY_LINUX=libhashcat.so.$LIBRARY_VERSION
+export LIBRARY_WIN=hashcat-$LIBRARY_VERSION.dll
 
 export IN=.
 export OUT=$HOME/xy/hashcat-$VERSION
@@ -30,7 +51,7 @@ export OUT=$HOME/xy/hashcat-$VERSION
 # plugins. A make that stopped early leaves some of them behind, and packing what is there produces
 # an archive that looks ordinary and cannot run, so the name of the missing one is said here instead
 
-for artifact in hashcat.bin hashcat.exe libhashcat.so.$MAJOR hashcat.dll; do
+for artifact in hashcat.bin hashcat.exe $LIBRARY_LINUX $LIBRARY_WIN; do
 
   if [ -f "$IN/$artifact" ]; then
     continue
@@ -45,7 +66,7 @@ done
 # that was renamed in the tree left an archive missing it and said nothing that stopped the build.
 # layouts became tables/layouts and that is exactly what happened.
 
-for folder in docs charsets tables masks bridges feeds modules rules extra tunings pcfg OpenCL; do
+for folder in docs charsets tables masks bridges feeds modules rules extra tunings pcfg tokensets OpenCL; do
 
   if [ -d "$IN/$folder" ]; then
     continue
@@ -58,6 +79,7 @@ done
 
 rm -rf $OUT
 rm -rf $OUT.7z
+rm -rf $OUT.zip
 
 mkdir -p $OUT
 
@@ -75,8 +97,8 @@ cp    $IN/hashcat.hcstat2               $OUT/
 # directory above every plugin, on Windows it is found beside hashcat.exe, so the archive is
 # unpacked and run with nothing set in the environment
 
-cp    $IN/libhashcat.so.$MAJOR          $OUT/
-cp    $IN/hashcat.dll                   $OUT/
+cp    $IN/$LIBRARY_LINUX                $OUT/
+cp    $IN/$LIBRARY_WIN                  $OUT/
 
 # The compressors, for the Windows package only. hashcat loads these at runtime, and a Linux or macOS
 # box gets them from the system, but Windows provides none of them. Without liblzma the package
@@ -114,6 +136,7 @@ cp -r $IN/modules                       $OUT/
 cp -r $IN/rules                         $OUT/
 cp -r $IN/extra                         $OUT/
 cp -r $IN/tunings                       $OUT/
+cp -r $IN/tokensets                     $OUT/
 
 # The PCFG rulesets, which are what -a 4 runs with no ruleset named. Not in the line ending passes
 # below: a ruleset is one .tar.xz and converting it is corrupting it.
@@ -217,10 +240,12 @@ chmod 755 $OUT/tunings
 chmod 644 $OUT/tunings/*
 chmod 755 $OUT/pcfg
 chmod 644 $OUT/pcfg/*
+chmod 755 $OUT/tokensets
+chmod 644 $OUT/tokensets/*
 chmod 644 $OUT/*.exe
 chmod 644 $OUT/*.dll
 chmod 755 $OUT/*.bin
-chmod 755 $OUT/libhashcat.so.$MAJOR
+chmod 755 $OUT/$LIBRARY_LINUX
 chmod 644 $OUT/hashcat.hcstat2
 chmod 755 $OUT/tools/*hashcat.pl
 chmod 755 $OUT/tools/*hashcat.py
@@ -232,3 +257,9 @@ if [ -n "$SOURCE_DATE_EPOCH" ]; then
 fi
 
 time 7z a -t7z -m0=lzma2:d31 -mx=9 -mmt=8 -ms=on $OUT.7z $OUT
+
+# The same tree as a zip, asked for in #4215: winget, the Windows package manager, installs portable
+# applications from zip archives only. Zip's deflate gets nowhere near lzma2 on the kernels, so this
+# archive is several times the size of the 7z, and it is packed beside it, not instead of it.
+
+time 7z a -tzip -mx=9 -mmt=8 $OUT.zip $OUT

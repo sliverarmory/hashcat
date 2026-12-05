@@ -7,7 +7,7 @@
 
 import hashlib
 
-from lib.test_helpers import split_hash_word
+from lib.test_helpers import split_hash_word, test_iteration_parameters
 
 # phpass, WordPress (MD5), Joomla (MD5), phpBB3 (MD5): 2^cost rounds of md5 over the last digest and
 # the password, starting from md5 of the salt and the password. A line being verified keeps its own
@@ -52,8 +52,24 @@ def encode64(raw):
   return out
 
 
-def module_constraints():
-  return [[0, 256], [8, 8], [0, 39], [8, 8], [-1, -1]]
+def module_test_properties():
+  return {
+    'constraints': {
+      'pure': {
+        'password_length': [0, 256],
+        'salt_length': [8, 8],
+      },
+      'optimized': {
+        'password_length': [0, 39],
+        'salt_length': [8, 8],
+      },
+      'combined_length': None,
+    },
+    'reduced': {'parameters': {'iterations': 2}},
+  }
+
+
+ITERATION_PARAMETERS = test_iteration_parameters(module_test_properties())
 
 
 def module_generate_hash(word, salt, iterations=None):

@@ -278,19 +278,20 @@ void pw_pre_add (hc_device_param_t *device_param, const u8 *pw_buf, const int pw
   }
 }
 
-void pw_base_add (pw_batch_t *batch, const u64 pws_max, const pw_pre_t *pw_pre)
+void pw_base_add (pw_batch_t *batch, const u64 pws_max, const u8 *base_buf, const int base_len, const int rule_idx)
 {
   if (batch->pws_base_cnt < pws_max)
   {
-    // Only the three fields build_debugdata () reads back out of this. The candidate itself reaches
-    // the batch through pw_add (), so copying pw_buf here would be a second copy of it.
+    // The fields rather than a pw_pre_t, because a candidate that goes straight into the batch never
+    // had one. Only these three are what build_debugdata () reads back, and the candidate itself
+    // reaches the batch through pw_add (), so copying pw_buf here would be a second copy of it.
 
     pw_pre_t *pw_base = batch->pws_base + batch->pws_base_cnt;
 
-    memcpy (pw_base->base_buf, pw_pre->base_buf, pw_pre->base_len);
+    memcpy (pw_base->base_buf, base_buf, base_len);
 
-    pw_base->base_len = pw_pre->base_len;
-    pw_base->rule_idx = pw_pre->rule_idx;
+    pw_base->base_len = base_len;
+    pw_base->rule_idx = rule_idx;
 
     batch->pws_base_cnt++;
   }
@@ -318,9 +319,27 @@ void pw_batch_reset (pw_batch_t *batch)
   batch->words_extra     = 0;
   batch->words_extra_amp = 0;
 
+  batch->runs.cnt = 0;
+
   batch->pws_idx[0].off = 0;
   batch->pws_idx[0].cnt = 0;
   batch->pws_idx[0].len = 0;
+}
+
+// Room for twice as many runs, see pw_runs_t. A table that cannot grow keeps the runs it has.
+
+bool pw_runs_grow (pw_runs_t *runs)
+{
+  const u32 max = (runs->max == 0) ? 16 : runs->max * 2;
+
+  pw_run_t *buf = (pw_run_t *) hcrealloc (runs->buf, (size_t) runs->max * sizeof (pw_run_t), (size_t) (max - runs->max) * sizeof (pw_run_t));
+
+  if (buf == NULL) return false;
+
+  runs->buf = buf;
+  runs->max = max;
+
+  return true;
 }
 
 void pw_add_zerocopy (pw_batch_t *batch, const u64 pws_max, u8 *out_buf, const int pw_len)

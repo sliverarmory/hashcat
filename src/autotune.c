@@ -136,10 +136,6 @@ static double try_run_kern (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devic
 
   device_param->kernel_threads = kernel_threads;
 
-  const double spin_damp_sav = device_param->spin_damp;
-
-  device_param->spin_damp = 0;
-
   // when a bridge replaced the loop kernel, that kernel is empty and timing it measures
   // nothing. time the bridge instead, which is the unit that actually does the work.
 
@@ -151,8 +147,6 @@ static double try_run_kern (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devic
   {
     run_kernel (hashcat_ctx, device_param, kern_run, 0, kernel_power_try, true, 0, true);
   }
-
-  device_param->spin_damp = spin_damp_sav;
 
   device_param->kernel_threads = kernel_threads_sav;
 
@@ -593,7 +587,13 @@ static u64 autotune_loop_work (hashcat_ctx_t *hashcat_ctx)
     {
       const u32 salt_iter = hashes->salts_buf[0].salt_iter;
 
-      if (salt_iter > 0) work = salt_iter;
+      // The loop phase runs itself once per salt repeat, which is the p of scrypt and the like, so
+      // the work is that many times the iteration count. This term counted the iterations only, so
+      // a mode with a p above 1 was sized against a fraction of the work it does.
+
+      const u32 salt_repeats = hashes->salts_buf[0].salt_repeats;
+
+      if (salt_iter > 0) work = (u64) salt_iter * (salt_repeats + 1);
     }
   }
   else
@@ -705,6 +705,35 @@ static void autotune2_run_init2 (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
   device_param->kernel_threads = threads_sav;
 }
 
+// The same for the third loop, which reads what INIT3 wrote, which in turn reads what the second
+// loop left. So this chains through the second loop's setup rather than repeating it.
+
+static void autotune2_run_init3 (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 accel, const u32 threads)
+{
+  const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
+
+  if ((hashconfig->kern_bits & KERN_BIT_INIT3) == 0) return;
+
+  autotune2_run_init2 (hashcat_ctx, device_param, accel, threads);
+
+  const u32 threads_sav = device_param->kernel_threads;
+
+  const u32 kernel_power_full = autotune_hardware_power (hashcat_ctx, device_param, threads) * accel;
+
+  const u32 kernel_power = autotune_kernel_power (hashcat_ctx, kernel_power_full);
+
+  device_param->kernel_threads = threads;
+
+  run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT3, 0, kernel_power, false, 0, true);
+
+  if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
+  {
+    run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3P, 0, kernel_power, false, 0, true);
+  }
+
+  device_param->kernel_threads = threads_sav;
+}
+
 // Time one launch of the second loop. Same shape as try_run, but naming the kernel rather than
 // asking find_tuning_function, which only ever answers with the first loop.
 
@@ -718,15 +747,40 @@ static double autotune2_loop2_msec (hashcat_ctx_t *hashcat_ctx, hc_device_param_
 
   const u32 kernel_power = autotune_kernel_power (hashcat_ctx, kernel_power_full);
 
-  const u32    threads_sav   = device_param->kernel_threads;
-  const double spin_damp_sav = device_param->spin_damp;
+  const u32 threads_sav = device_param->kernel_threads;
 
   device_param->kernel_threads = threads;
-  device_param->spin_damp      = 0;
 
   run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP2, 0, kernel_power, true, 0, true);
 
-  device_param->spin_damp      = spin_damp_sav;
+  device_param->kernel_threads = threads_sav;
+
+  const double msec = get_avg_exec_time (device_param, 1);
+
+  return msec;
+}
+
+// And the third loop. This is the second one again with the kernel changed, and so is the fit that
+// consumes it below. Three near-copies of one model is worth collapsing into a shared fitter, but
+// that is a change to this file's arithmetic and belongs in its own commit with its own before and
+// after on a loop2 mode, not inside the commit that adds the slot.
+
+static double autotune2_loop3_msec (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 accel, const u32 loops, const u32 threads)
+{
+  device_param->kernel_param.loop_pos = 0;
+  device_param->kernel_param.loop_cnt = loops;
+  device_param->kernel_param.il_cnt   = loops;
+
+  const u32 kernel_power_full = autotune_hardware_power (hashcat_ctx, device_param, threads) * accel;
+
+  const u32 kernel_power = autotune_kernel_power (hashcat_ctx, kernel_power_full);
+
+  const u32 threads_sav = device_param->kernel_threads;
+
+  device_param->kernel_threads = threads;
+
+  run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3, 0, kernel_power, true, 0, true);
+
   device_param->kernel_threads = threads_sav;
 
   const double msec = get_avg_exec_time (device_param, 1);
@@ -929,7 +983,7 @@ static void autotune2_solve (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
 
   if (hashconfig->kern_bits & KERN_BIT_LOOP2)
   {
-    if (hashes->salts_buf != NULL) work2 = (double) hashes->salts_buf[0].salt_iter2;
+    if (hashes->salts_buf != NULL) work2 = (double) hashes->salts_buf[0].salt_iter2 * (double) (hashes->salts_buf[0].salt_repeats + 1);
 
     if (work2 > 0)
     {
@@ -977,6 +1031,62 @@ static void autotune2_solve (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
     }
   }
 
+  // The third loop, fitted the same way again. A mode that chains three derivations, as Android FDE
+  // with a hardware bound key does, has a third of its work here and would otherwise be sized from
+  // the first loop alone.
+
+  double work3      = 0;
+  double per_accel3 = 0;
+  double per_loop3  = 0;
+  double base_msec3 = 0;
+
+  if (hashconfig->kern_bits & KERN_BIT_LOOP3)
+  {
+    if (hashes->salts_buf != NULL) work3 = (double) hashes->salts_buf[0].salt_iter3 * (double) (hashes->salts_buf[0].salt_repeats + 1);
+
+    if (work3 > 0)
+    {
+      autotune2_run_init3 (hashcat_ctx, device_param, a_cal, threads);
+
+      const double u_lo_min = autotune2_loop3_msec (hashcat_ctx, device_param, a_cal, loops_min, threads);
+
+      double u_cal = u_lo_min;
+
+      if (l_cal > loops_min)
+      {
+        u_cal = autotune2_loop3_msec (hashcat_ctx, device_param, a_cal, l_cal, threads);
+
+        const double slope3 = (u_cal - u_lo_min) / ((double) a_cal * (double) (l_cal - loops_min));
+
+        if (slope3 > 0) per_loop3 = slope3;
+      }
+
+      if (a_cal > a_lo)
+      {
+        const double u_acc = autotune2_loop3_msec (hashcat_ctx, device_param, a_lo, l_cal, threads);
+
+        const double per_unit3 = (u_cal - u_acc) / (double) (a_cal - a_lo);
+
+        if (per_unit3 > 0)
+        {
+          per_accel3 = per_unit3 - ((double) l_cal * per_loop3);
+          base_msec3 = u_cal - ((double) a_cal * per_unit3);
+        }
+      }
+
+      if (per_accel3 <= 0)
+      {
+        per_accel3 = (u_cal / (double) a_cal) - ((double) l_cal * per_loop3);
+        base_msec3 = 0;
+      }
+
+      if (per_accel3 < 0) per_accel3 = 0;
+      if (base_msec3 < 0) base_msec3 = 0;
+
+      if (verbose == true) event_log_info (hashcat_ctx, "AT2 loop3 A=%.3f F=%.5f P=%.5f W3=%.0f", base_msec3, per_accel3, per_loop3, work3);
+    }
+  }
+
   double best_rate  = 0;
   u32    best_accel = accel_min;
   u32    best_loops = loops_min;
@@ -1009,6 +1119,19 @@ static void autotune2_solve (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
         if (fit < (double) loops_min) break;
       }
 
+      if (per_loop3 > 0)
+      {
+        const double room3 = ((target_msec - base_msec3) / (double) accel) - per_accel3;
+
+        if (room3 <= 0) break;
+
+        const double fit3 = room3 / per_loop3;
+
+        if (fit3 < fit) fit = fit3;
+
+        if (fit < (double) loops_min) break;
+      }
+
       loops = (u32) fit;
 
       loops = autotune2_align_loops (loops, (u32) work, loops_min);
@@ -1022,9 +1145,14 @@ static void autotune2_solve (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
 
     if (msec_loop2 > target_msec) continue;
 
+    const double msec_loop3 = (work3 > 0) ? (base_msec3 + ((double) accel * (per_accel3 + ((double) loops * per_loop3)))) : 0;
+
+    if (msec_loop3 > target_msec) continue;
+
     double total = fixed_msec + ((work / (double) loops) * msec_loop);
 
     if (work2 > 0) total += (work2 / (double) loops) * msec_loop2;
+    if (work3 > 0) total += (work3 / (double) loops) * msec_loop3;
 
     if (total <= 0) continue;
 
@@ -1147,13 +1275,19 @@ static bool autotune_bridge_fixed (hashcat_ctx_t *hashcat_ctx, hc_device_param_t
 #define AUTOTUNE3_THREADS_NOQUERY 64
 #define AUTOTUNE3_WAVES            4
 
-static u32 autotune3_slot (hashcat_ctx_t *hashcat_ctx)
+// The grid accel is rounded to once the device is full, counted in waves. A single wave is under one
+// percent of a full launch on a large device, about as much as a card's clock changes between cold
+// and hot, so a grid that narrow lets a repeated command answer two ways.
+
+#define AUTOTUNE3_GRID_WAVES 16
+
+static u32 autotune3_slot (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param)
 {
   const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
 
   if (hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL) return HC_DEV_KERN_2;
 
-  if (is_opti_kernel_no_pcfg (hashcat_ctx) == true) return HC_DEV_KERN_1;
+  if (is_opti_kernel_no_pcfg (hashcat_ctx) == true) return run_kernel_slot (hashcat_ctx, device_param, KERN_RUN_1);
 
   return HC_DEV_KERN_4;
 }
@@ -1256,7 +1390,7 @@ static u32 autotune3_threads (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
 
 // A mode with a second loop stage runs the same loop count through both of them, and the second can
 // cost more per iteration. 15910's loop2 ran 145-184 ms launches where its first stage was tuned to
-// 92. So both are timed, and the slower one decides.
+// 92. So every stage the mode has is timed, and the slowest one decides.
 
 static double autotune3_time (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 accel, const u32 loops, const u32 threads)
 {
@@ -1269,6 +1403,13 @@ static double autotune3_time (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
     const double msec2 = try_run_times_kern (hashcat_ctx, device_param, KERN_RUN_LOOP2, accel, loops, threads, 2);
 
     msec = MAX (msec, msec2);
+  }
+
+  if ((hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL) && (hashconfig->kern_bits & KERN_BIT_LOOP3))
+  {
+    const double msec3 = try_run_times_kern (hashcat_ctx, device_param, KERN_RUN_LOOP3, accel, loops, threads, 2);
+
+    msec = MAX (msec, msec3);
   }
 
   return msec;
@@ -1359,7 +1500,7 @@ static void autotune3 (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_par
 {
   const bool verbose = (getenv ("HASHCAT_AUTOTUNE2_VERBOSE") != NULL);
 
-  const u32 slot = autotune3_slot (hashcat_ctx);
+  const u32 slot = autotune3_slot (hashcat_ctx, device_param);
 
   u32 wave_accel = 0;
 
@@ -1454,9 +1595,49 @@ static void autotune3 (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_par
 
   const bool at_limit = (accel >= accel_hi);
 
+  // Accel rounds to that grid rather than to single waves, and to the nearer of the two grid points,
+  // so the launch stays within half a grid of what was measured. On an RTX 4090 at hash-mode 0 the
+  // fit lands on 1780 on a cold card and 1767 on a hot one, which are 128 and 127 waves of 14, and
+  // both round to the same place. What the grid costs is launch duration rather than speed: the rate
+  // is flat to 0.2 percent from 32 waves to 128. A launch with no room for a coarse grid keeps the
+  // single wave one below, and so does one that stopped at its ceiling rather than at the target,
+  // because an accel that is already pinned repeats on its own and rounding it down only shortens
+  // the launch: 740 under OpenCL on the same card, where the grid would have taken 736.
+
+  const u32 grid = wave_accel * AUTOTUNE3_GRID_WAVES;
+
+  if ((at_limit == false) && (wave_accel > 1) && (accel >= (grid * 2)) && ((accel % grid) != 0))
+  {
+    const u32 accel_down = (accel / grid) * grid;
+
+    const u32 accel_up = accel_down + grid;
+
+    const double msec_up = (msec * (double) accel_up) / (double) accel;
+
+    const bool nearer_up = ((accel - accel_down) >= (accel_up - accel));
+
+    const bool fits_up = ((accel_up <= accel_hi) && (msec_up <= target_msec));
+
+    accel = ((nearer_up == true) && (fits_up == true)) ? accel_up : accel_down;
+
+    msec = autotune3_time (hashcat_ctx, device_param, accel, loops, threads);
+
+    // Rounding up moves the launch at most half a grid past what was measured, and the extrapolation
+    // above only has to hold over that. Where it does not, the launch runs past the target, so the
+    // grid point below is taken instead.
+
+    if ((msec > target_msec) && (accel != accel_down))
+    {
+      accel = accel_down;
+
+      msec = autotune3_time (hashcat_ctx, device_param, accel, loops, threads);
+    }
+  }
+
   // Once the device is full, a launch that ends in part of a wave leaves compute units idle while
   // that part runs. The whole waves above are taken when they still fit the target, and otherwise
-  // the launch ends at the whole waves below.
+  // the launch ends at the whole waves below. A launch the grid above has already rounded is a whole
+  // number of waves and passes through.
 
   if ((wave_accel > 1) && (accel > wave_accel) && ((accel % wave_accel) != 0))
   {
@@ -1506,6 +1687,305 @@ static void autotune3 (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_par
   out_accel[0]   = accel;
   out_loops[0]   = loops;
   out_threads[0] = threads;
+}
+
+// A module that can run its kernels in more than one way lists the ways in module_tune_variants (),
+// each with the kernel_accel it runs at and the loop launches one candidate costs in it. Each way is
+// timed on one launch of the loop kernel, all of them in turn, and the ways within
+// AUTOTUNE_VARIANT_CLOSE of the fastest once more, so that a clock still rising after the self-test
+// favours none of them. The fastest wins, unless another one within AUTOTUNE_VARIANT_SLACK of it holds
+// at most AUTOTUNE_VARIANT_FEWER of its candidates, which fills the device from a shorter wordlist and
+// loses less to the last launch of an attack. A count only a few percent smaller does neither, and the
+// timings cannot rank two such neighbours: on an RX 7900 XTX mode 8900 took 5760 candidates over 5928
+// that way and ran 2 percent slower.
+//
+// Before that, every way runs once at AUTOTUNE_VARIANT_PROBE times fewer loop iterations, and a way
+// below AUTOTUNE_VARIANT_DROP of the best of those is not timed further. A module can list ways that
+// are far from the best on a given device, and whole launches of those would only lengthen the start.
+//
+// Nor does the first round need whole launches. A way whose launch the probe puts above
+// AUTOTUNE_VARIANT_LONG milliseconds runs it with fewer loop iterations, as many as take about that
+// long but at least one in AUTOTUNE_VARIANT_CUT, and keeps its probe where the probe already ran
+// that long. Fewer iterations read slow, by 7.4 percent at most at a quarter of them on an RTX 4090
+// and an RX 7900 XTX, and the second round still times every way within AUTOTUNE_VARIANT_CLOSE of the
+// fastest on a whole launch. On an RX 7900 XTX mode 24000 spent 9 of its 14 seconds of autotune on
+// whole launches of ways at most 0.83 as fast as the one it picked.
+//
+// The loop kernel runs on the states the init kernel computes from the fake words, as in a real run.
+// What the self-test leaves behind is mostly zeros, and a kernel that takes its memory accesses from
+// its state can then walk a path no real run takes.
+
+#define AUTOTUNE_VARIANT_SLACK 0.02
+#define AUTOTUNE_VARIANT_FEWER 0.90
+#define AUTOTUNE_VARIANT_CLOSE 0.90
+#define AUTOTUNE_VARIANT_PROBE 16
+#define AUTOTUNE_VARIANT_DROP  0.50
+#define AUTOTUNE_VARIANT_LONG  100
+#define AUTOTUNE_VARIANT_CUT   4
+
+// Candidates per millisecond of a whole run, from the time of one loop launch. The count is the one
+// the launch held, which an association attack trims to the number of salts whatever kernel_accel
+// asks for.
+
+static double autotune_variant_rate (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const tune_variant_t *variant, const u32 kernel_threads, const double msec)
+{
+  const u32 kernel_power = autotune_kernel_power (hashcat_ctx, autotune_hardware_power (hashcat_ctx, device_param, kernel_threads) * variant->kernel_accel);
+
+  const double msec_run = msec * variant->loop_launches;
+
+  const double rate = (msec_run > 0) ? (kernel_power / msec_run) : 0;
+
+  return rate;
+}
+
+static int autotune_variants (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 kernel_loops, const u32 kernel_threads, const u32 kernel_threads_max, const u32 kernel_power_max, u32 *kernel_accel, bool *kernel_accel_timed)
+{
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const hashes_t             *hashes             = hashcat_ctx->hashes;
+  const module_ctx_t         *module_ctx         = hashcat_ctx->module_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (module_ctx->module_tune_variants == MODULE_DEFAULT) return 0;
+
+  tune_variant_t variants[TUNE_VARIANTS_MAX];
+
+  const u32 variants_cnt = module_ctx->module_tune_variants (hashconfig, user_options, user_options_extra, hashes, device_param, variants, TUNE_VARIANTS_MAX);
+
+  if (variants_cnt == 0) return 0;
+
+  // One way needs no timing, but its count still has to be the one that runs. backend.c sets the
+  // way from variants[0] and leaves the count at the tuning-db pin, while the buffers were sized for
+  // the list. A module whose tuning-db block cannot yet see the backend's own buffers pins more than
+  // its list holds, and launching the pin then writes past the parts. The warmup below still runs,
+  // because nothing has been timed.
+
+  if (variants_cnt == 1)
+  {
+    *kernel_accel = variants[0].kernel_accel;
+
+    return 0;
+  }
+
+  // The loop kernel of the first phase the variants govern is what gets timed, and the init kernels
+  // up to that phase run first so that it starts from the state they hand it.
+
+  const u32 loop_phases = variants[0].loop_phases;
+
+  u32 kern_run_loop = KERN_RUN_2;
+
+  if ((loop_phases & 1) == 0)
+  {
+    kern_run_loop = ((loop_phases & 2) != 0) ? KERN_RUN_LOOP2 : KERN_RUN_LOOP3;
+  }
+
+  const u32 kernel_threads_sav = device_param->kernel_threads;
+
+  device_param->kernel_threads = MIN (device_param->kernel_wgs[run_kernel_slot (hashcat_ctx, device_param, KERN_RUN_1)], kernel_threads_max);
+
+  int rc_init = run_kernel (hashcat_ctx, device_param, KERN_RUN_1, 0, kernel_power_max, false, 0, true);
+
+  if ((rc_init == 0) && (kern_run_loop != KERN_RUN_2) && ((hashconfig->kern_bits & KERN_BIT_INIT2) != 0))
+  {
+    device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_INIT2], kernel_threads_max);
+
+    rc_init = run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT2, 0, kernel_power_max, false, 0, true);
+  }
+
+  if ((rc_init == 0) && (kern_run_loop == KERN_RUN_LOOP3) && ((hashconfig->kern_bits & KERN_BIT_INIT3) != 0))
+  {
+    device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_INIT3], kernel_threads_max);
+
+    rc_init = run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT3, 0, kernel_power_max, false, 0, true);
+  }
+
+  device_param->kernel_threads = kernel_threads_sav;
+
+  if (rc_init == -1) return -1;
+
+  const u32 module_tune_sav = device_param->kernel_param.module_tune;
+  const u32 loop_phases_sav = device_param->kernel_loop_phases;
+  const u32 loop_lanes_sav  = device_param->kernel_loop_lanes;
+
+  const u32 kernel_loops_probe = MAX (kernel_loops / AUTOTUNE_VARIANT_PROBE, 1);
+
+  const double probe_scale = (double) kernel_loops / kernel_loops_probe;
+
+  double rate_probe[TUNE_VARIANTS_MAX];
+  double msec_probe[TUNE_VARIANTS_MAX];
+
+  double rate_probe_best = 0;
+
+  for (u32 i = 0; i < variants_cnt; i++)
+  {
+    device_param->kernel_param.module_tune = variants[i].module_tune;
+    device_param->kernel_loop_phases       = variants[i].loop_phases;
+    device_param->kernel_loop_lanes        = variants[i].loop_lanes;
+
+    msec_probe[i] = try_run_kern (hashcat_ctx, device_param, kern_run_loop, variants[i].kernel_accel, kernel_loops_probe, kernel_threads);
+
+    rate_probe[i] = autotune_variant_rate (hashcat_ctx, device_param, &variants[i], kernel_threads, msec_probe[i] * probe_scale);
+
+    rate_probe_best = MAX (rate_probe_best, rate_probe[i]);
+
+    // run_kernel () puts an untimed launch before every autotune timing, which here would double the
+    // whole pass. The first probe keeps it for the kernel's first launch, and from then on the loop
+    // kernel runs back to back.
+
+    device_param->at_warm = true;
+  }
+
+  bool keep[TUNE_VARIANTS_MAX];
+
+  for (u32 i = 0; i < variants_cnt; i++) keep[i] = (rate_probe[i] >= (rate_probe_best * AUTOTUNE_VARIANT_DROP));
+
+  double rate[TUNE_VARIANTS_MAX];
+
+  double rate_best = 0;
+
+  const u32 kernel_loops_cut = MAX (kernel_loops / AUTOTUNE_VARIANT_CUT, 1);
+
+  for (u32 round = 0; round < 2; round++)
+  {
+    const double rate_close = rate_best * AUTOTUNE_VARIANT_CLOSE;
+
+    for (u32 i = 0; i < variants_cnt; i++)
+    {
+      if (keep[i] == false) continue;
+
+      if ((round == 1) && (rate[i] < rate_close)) continue;
+
+      device_param->kernel_param.module_tune = variants[i].module_tune;
+      device_param->kernel_loop_phases       = variants[i].loop_phases;
+      device_param->kernel_loop_lanes        = variants[i].loop_lanes;
+
+      u32 kernel_loops_run = kernel_loops;
+
+      const double msec_full = msec_probe[i] * probe_scale;
+
+      if ((round == 0) && (msec_full > AUTOTUNE_VARIANT_LONG))
+      {
+        if (msec_probe[i] >= AUTOTUNE_VARIANT_LONG)
+        {
+          rate[i] = rate_probe[i];
+
+          rate_best = MAX (rate_best, rate[i]);
+
+          continue;
+        }
+
+        const u32 kernel_loops_long = (u32) (kernel_loops * (AUTOTUNE_VARIANT_LONG / msec_full));
+
+        kernel_loops_run = MAX (kernel_loops_long, kernel_loops_cut);
+      }
+
+      const double exec_msec = try_run_kern (hashcat_ctx, device_param, kern_run_loop, variants[i].kernel_accel, kernel_loops_run, kernel_threads);
+
+      const double exec_rate = autotune_variant_rate (hashcat_ctx, device_param, &variants[i], kernel_threads, exec_msec * ((double) kernel_loops / kernel_loops_run));
+
+      rate[i] = (round == 0) ? exec_rate : MAX (rate[i], exec_rate);
+
+      rate_best = MAX (rate_best, rate[i]);
+    }
+  }
+
+  device_param->kernel_param.module_tune = module_tune_sav;
+  device_param->kernel_loop_phases       = loop_phases_sav;
+  device_param->kernel_loop_lanes        = loop_lanes_sav;
+
+  device_param->at_warm = false;
+
+  u32 best = 0;
+
+  for (u32 i = 0; i < variants_cnt; i++)
+  {
+    if (keep[i] == false) rate[i] = 0;
+
+    if (rate[i] > rate[best]) best = i;
+  }
+
+  // a launch that failed to time leaves the setting backend.c made
+
+  if (rate[best] == 0) return 0;
+
+  u32 pick = best;
+
+  for (u32 i = 0; i < variants_cnt; i++)
+  {
+    if (rate[i] < (rate[best] * (1.0 - AUTOTUNE_VARIANT_SLACK))) continue;
+
+    if ((i != best) && (variants[i].kernel_accel > (variants[best].kernel_accel * AUTOTUNE_VARIANT_FEWER))) continue;
+
+    if (variants[i].kernel_accel > variants[pick].kernel_accel) continue;
+
+    if ((variants[i].kernel_accel == variants[pick].kernel_accel) && (rate[i] <= rate[pick])) continue;
+
+    pick = i;
+  }
+
+  device_param->kernel_param.module_tune = variants[pick].module_tune;
+  device_param->kernel_loop_phases       = variants[pick].loop_phases;
+  device_param->kernel_loop_lanes        = variants[pick].loop_lanes;
+
+  *kernel_accel = variants[pick].kernel_accel;
+
+  *kernel_accel_timed = true;
+
+  return 0;
+}
+
+// A device that sweeps tests many salts in one launch, see module_salt_sweep (). A launch over every
+// live salt of a long list then runs past the target even at the smallest accel and loops. On an RTX
+// 4090, 2811 took 900 ms a launch at a million salts. At three million its smallest launch passed the
+// watchdog limit checked below, and the device was skipped. So autotune times its launches over a
+// group of the live salts, and salt_sweep_launch () starts the attack with that group.
+//
+// The group holds as many salts as the smallest launch tests in a 64th of the target, which leaves the
+// search room to grow accel and loops. It grows from SWEEP_GROUP_FIRST, each step sized from the launch
+// before it, at the thread count autotune3 () starts from. A list whose smallest launch fits that time
+// keeps all its live salts in one group, as before. With -n, -u and -T all given nothing else is tuned,
+// and the group fills the target itself.
+
+#define AUTOTUNE_SWEEP_ROOM 64
+
+static void autotune_sweep_group (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 accel_min, const u32 accel_max, const u32 loops_min, const u32 loops_max, const u32 threads_min, const u32 threads_max, const double target_msec)
+{
+  const bool fixed = (accel_min == accel_max) && (loops_min == loops_max) && (threads_min == threads_max);
+
+  const double goal_msec = (fixed == true) ? target_msec : target_msec / AUTOTUNE_SWEEP_ROOM;
+
+  u32 wave_accel = 0;
+
+  const u32 threads = (fixed == true) ? threads_min : autotune3_threads (hashcat_ctx, device_param, autotune3_slot (hashcat_ctx, device_param), threads_min, threads_max, &wave_accel);
+
+  const u32 live_cnt = device_param->sweep_live_cnt;
+
+  u32 group_cnt = MIN (live_cnt, SWEEP_GROUP_FIRST);
+
+  for (u32 i = 0; i < 8; i++)
+  {
+    if (group_cnt >= live_cnt) break;
+
+    device_param->kernel_param.salts_cnt = group_cnt;
+
+    const double msec = try_run (hashcat_ctx, device_param, accel_min, loops_min, threads);
+
+    if (msec <= 0) break;
+
+    const double factor = MIN ((goal_msec * AUTOTUNE3_GROW_MARGIN) / msec, (double) AUTOTUNE3_GROW_STEP);
+
+    if (factor < 1.03) break;
+
+    const double next_d = (double) group_cnt * factor;
+
+    group_cnt = (next_d >= (double) live_cnt) ? live_cnt : (u32) next_d;
+  }
+
+  device_param->kernel_param.salts_cnt = group_cnt;
+
+  device_param->sweep_group_tuned = group_cnt;
+  device_param->sweep_group_cnt   = group_cnt;
+  device_param->sweep_group_work  = 0;
 }
 
 static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
@@ -1645,6 +2125,39 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
   if (run_kernel_atinit (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_BUF], kernel_power_max) == -1) return -1;
 
+  // Every launch below runs over the group, see autotune_sweep_group ().
+
+  if (device_param->salt_sweep == true)
+  {
+    autotune_sweep_group (hashcat_ctx, device_param, kernel_accel_min, kernel_accel_max, kernel_loops_min, kernel_loops_max, kernel_threads_min, kernel_threads_max, target_msec);
+  }
+
+  // A module that lists the ways it can run decides kernel_accel by timing them, see
+  // autotune_variants (). From there it is tuned as if -n had been given.
+
+  device_param->at_rc = -7;
+
+  u32  variant_accel = 0;
+  bool variant_timed = false;
+
+  if (autotune_variants (hashcat_ctx, device_param, kernel_loops, kernel_threads, kernel_threads_max, kernel_power_max, &variant_accel, &variant_timed) == -1) return -1;
+
+  if (variant_accel > 0)
+  {
+    kernel_accel_min = variant_accel;
+    kernel_accel_max = variant_accel;
+
+    kernel_accel = variant_accel;
+
+    // what --force falls back to if autotune fails from here has to be the way picked
+
+    if (user_options->force == true)
+    {
+      device_param->kernel_accel = variant_accel;
+      device_param->kernel_power = device_param->hardware_power * variant_accel;
+    }
+  }
+
   // in this case the user specified a fixed -n and -u on the commandline
   // no way to tune anything
   // but we need to run a few caching rounds
@@ -1660,8 +2173,10 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
     // A unit the bridge sized is not warmed up either. Its launches go to the bridge's hardware, which
     // has no kernel cache to fill, and at a high iteration count each of the four is a full launch.
+    // Nor is a way autotune_variants () timed: it has just run the loop kernel in that way. A way it
+    // adopted without timing, which is the single way case, still needs the warmup.
 
-    if ((hashconfig->warmup_disable == false) && (bridge_fixed == false))
+    if ((hashconfig->warmup_disable == false) && (bridge_fixed == false) && (variant_timed == false))
     {
       try_run (hashcat_ctx, device_param, kernel_accel, kernel_loops, kernel_threads);
       try_run (hashcat_ctx, device_param, kernel_accel, kernel_loops, kernel_threads);
@@ -1721,7 +2236,7 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
     {
       const u32 kernel_threads_sav = device_param->kernel_threads;
 
-      device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_1], kernel_threads_max);
+      device_param->kernel_threads = MIN (device_param->kernel_wgs[run_kernel_slot (hashcat_ctx, device_param, KERN_RUN_1)], kernel_threads_max);
 
       run_kernel (hashcat_ctx, device_param, KERN_RUN_1, 0, kernel_power_max, false, 0, true);
 
@@ -1732,7 +2247,8 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
         run_kernel (hashcat_ctx, device_param, KERN_RUN_2P, 0, kernel_power_max, false, 0, true);
       }
 
-      // autotune v3 times the second loop stage as well, so it gets the state the real run hands it
+      // autotune v3 times the second and third loop stages as well, so they get the state the real
+      // run hands them
 
       if (hashconfig->kern_bits & KERN_BIT_INIT2)
       {
@@ -1746,6 +2262,20 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
         device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_LOOP2P], kernel_threads_max);
 
         run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP2P, 0, kernel_power_max, false, 0, true);
+      }
+
+      if (hashconfig->kern_bits & KERN_BIT_INIT3)
+      {
+        device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_INIT3], kernel_threads_max);
+
+        run_kernel (hashcat_ctx, device_param, KERN_RUN_INIT3, 0, kernel_power_max, false, 0, true);
+      }
+
+      if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
+      {
+        device_param->kernel_threads = MIN (device_param->kernel_wgs[HC_DEV_KERN_LOOP3P], kernel_threads_max);
+
+        run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3P, 0, kernel_power_max, false, 0, true);
       }
 
       device_param->kernel_threads = kernel_threads_sav;
@@ -1877,8 +2407,11 @@ static int autotune (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param
 
   device_param->exec_pos = 0;
 
-  memset (device_param->exec_msec,    0, sizeof (device_param->exec_msec));
-  memset (device_param->exec_us_prev, 0, sizeof (device_param->exec_us_prev));
+  memset (device_param->exec_msec, 0, sizeof (device_param->exec_msec));
+
+  memset (device_param->exec_us_prev,       0, sizeof (device_param->exec_us_prev));
+  memset (device_param->exec_loops_prev,    0, sizeof (device_param->exec_loops_prev));
+  memset (device_param->exec_us_prev_shape, 0, sizeof (device_param->exec_us_prev_shape));
 
   // store
 
